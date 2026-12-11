@@ -1,0 +1,21 @@
+[package]
+name = "atse-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE storage engine: streaming writer, memory-mapped reader, partial reads, integrity verification."
+
+[dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
+atse-compression.workspace = true
+atse-nra.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+memmap2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dev-dependencies.half]
+workspace = true

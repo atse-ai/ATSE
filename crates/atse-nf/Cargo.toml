@@ -1,0 +1,18 @@
+[package]
+name = "atse-nf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE-NF research: experimental neural-network weight encodings (not a stable API)."
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+
+[dev-dependencies.atse-storage]
+workspace = true
+[dev-dependencies.atse-core]
+workspace = true

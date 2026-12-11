@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "atse"
+version = "0.1.0"
+description = "Adaptive Tensor Storage & Execution"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+convert = ["safetensors>=0.4"]
+test = ["pytest>=7"]
+local = ["huggingface_hub>=0.23", "safetensors>=0.4", "fastapi>=0.110", "uvicorn>=0.29"]
+app = ["pywebview>=5"]
+
+[project.scripts]
+atse = "atse.cli:main"
+atse-local = "atse_local.cli:main"
+
+[tool.maturin]
+manifest-path = "../crates/atse-python/Cargo.toml"
+module-name = "atse._atse"
+python-source = "."
+features = ["pyo3/extension-module"]
+python-packages = ["atse_local"]

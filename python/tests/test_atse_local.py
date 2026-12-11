@@ -1,0 +1,176 @@
+"""atse-local CLI: store, catalog, quant menu, downloads (local HTTP server), convert of a tiny model.
+CPU only: no model is loaded on a GPU."""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import threading
+
+import pytest
+
+from atse_local import catalog as K
+from atse_local import cli, download, hw, store
+from atse_local import quants as Q
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATSE_HOME", str(tmp_path / "home"))
+    return tmp_path / "home"
+
+
+def test_refs_and_store(tmp_path):
+    assert store.parse_ref("Qwen3-8B:b4") == ("qwen3-8b", "b4")
+    assert store.parse_ref("tiny") == ("tiny", None)
+    for bad in ("../x", "a/b:c", "x:..", ""):
+        with pytest.raises(ValueError):
+            store.parse_ref(bad)
+    assert store.slug("Qwen/Qwen4-8B-Instruct") == "qwen4-8b-instruct"
+    for q in ("b4", "int8"):
+        p = store.model_path("m", q)
+        os.makedirs(os.path.dirname(p))
+        open(p, "wb").write(b"x" * 10)
+        store.write_meta("m", q, {"kind": "test"})
+    assert [f"{m['name']}:{m['quant']}" for m in store.installed()] == ["m:b4", "m:int8"]
+    with pytest.raises(SystemExit):
+        store.resolve("m")                      # two quants: must say which
+    assert store.resolve("m:b4").endswith("model.atse")
+    with pytest.raises(SystemExit):
+        store.resolve("other")
+    assert store.remove("m:int8") == ["m:int8"]
+    assert store.resolve("m").endswith(os.path.join("b4", "model.atse"))
+    assert store.remove("m") == ["m:b4"] and store.installed() == []
+
+
+def test_catalog():
+    cat = K.load()
+    assert any(r["ref"] == "qwen3-8b:b4" for r in K.rows(cat))
+    bad = {"models": [{"name": "x", "title": "X", "published": True, "quants": {"q": {"repo": "a/b"}}}]}
+    with pytest.raises(ValueError):
+        K.validate(bad)
+    with pytest.raises(SystemExit):
+        K.find(cat, "nope", None)
+    m, q, e = K.find(cat, "qwen3-8b", None)
+    assert q == "b4" and e["file"].endswith(".atse")
+
+
+CFG8B = cli.EXAMPLES["~8B"]
+
+
+def test_quant_sizes_and_recommend():
+    s = Q.model_shape(CFG8B)
+    assert 7e9 < s["params"] < 9e9
+    sizes = {r["quant"]: r["weights_mib"] for r in Q.table(s)}
+    assert sizes["bf16"] > sizes["int8"] > sizes["int4-g64"] > sizes["int4"] > sizes["vq2"]
+    assert 14_000 < sizes["bf16"] < 17_500
+    assert Q.recommend(s, 16_000) == "int8"
+    assert Q.recommend(s, 8_000) in ("int4-g64", "mixed-4.5", "int4-g32", "int4")
+    assert Q.recommend(s, 2_000) == "int4"                     # nothing fits: smallest it can make
+    assert Q.recommend(s, 2_000, can_calibrate=True) == "vq2"
+    assert Q.recommend(Q.model_shape(cli.EXAMPLES["~1.7B"]), 16_000) == "bf16"
+
+
+def test_nvidia_smi_parse_and_device():
+    g = hw.parse_nvidia_smi("0, NVIDIA GeForce RTX 5070 Ti, 16303, 13000, 12.0\n1, GTX 1660 Ti, 6144, 5900, 7.5\n")
+    assert [x["free_mib"] for x in g] == [13000, 5900]
+    rep = {"gpus": g, "backends": {"cuda": True, "portable": False, "cpu": True}, "ram": {"free_mib": 1}}
+    assert cli.best_device(rep) == ("cuda", 0, 13000)
+    rep2 = {"gpus": [], "backends": {"cuda": False, "portable": True, "cpu": True}, "ram": {"free_mib": 1}}
+    assert cli.best_device(rep2)[0] == "portable"
+    a = cli.build_parser().parse_args(["run", "x.atse", "--context", "8192"])
+    assert cli.run_command("x.atse", a, rep)[1:5] == ["-m", "atse", "chat", "x.atse"]
+    with pytest.raises(SystemExit):
+        cli.run_command("x.atse", a, {"gpus": [], "backends": {"cuda": False, "portable": False, "cpu": True},
+                                      "ram": {"free_mib": 1}})
+
+
+class _Range(http.server.BaseHTTPRequestHandler):
+    data = b""
+
+    def do_GET(self):  # noqa: N802
+        rng = self.headers.get("Range")
+        body, code = self.data, 200
+        if rng:
+            start = int(rng.split("=")[1].split("-")[0])
+            if start >= len(self.data):
+                self.send_response(416)
+                self.end_headers()
+                return
+            body, code = self.data[start:], 206
+        if self.path.endswith("/missing"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture()
+def server():
+    _Range.data = os.urandom(3 * download.CHUNK + 123)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Range)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", _Range.data
+    srv.shutdown()
+
+
+def test_download_resume_and_hash(tmp_path, server):
+    url, data = server
+    sha = hashlib.sha256(data).hexdigest()
+    dst = str(tmp_path / "d" / "m.atse")
+    os.makedirs(os.path.dirname(dst))
+    open(dst + ".part", "wb").write(data[:download.CHUNK + 7])          # an interrupted download
+    download.fetch(url + "/m.atse", dst, sha, len(data), token="", out=open(os.devnull, "w"))
+    assert open(dst, "rb").read() == data and not os.path.exists(dst + ".part")
+    dst2 = str(tmp_path / "bad.atse")
+    with pytest.raises(SystemExit, match="sha256"):
+        download.fetch(url + "/m.atse", dst2, "0" * 64, None, token="", out=open(os.devnull, "w"))
+    assert not os.path.exists(dst2) and not os.path.exists(dst2 + ".part")
+    with pytest.raises(SystemExit, match="not found"):
+        download.fetch(url + "/missing", str(tmp_path / "x"), None, None, token="", out=open(os.devnull, "w"))
+    assert download.hf_url("org/m", "a b.atse").endswith("/org/m/resolve/main/a%20b.atse")
+
+
+def test_pull_from_catalog(tmp_path, server, monkeypatch, capsys):
+    url, data = server
+    monkeypatch.setenv("HF_ENDPOINT", url)
+    cat = {"models": [{"name": "tiny", "title": "Tiny", "license": "apache-2.0", "quants": {
+        "q4": {"repo": "org/tiny", "file": "tiny.atse", "sha256": hashlib.sha256(data).hexdigest(),
+               "bytes": len(data)}}}]}
+    cp = tmp_path / "cat.json"
+    cp.write_text(json.dumps(cat))
+    assert cli.main(["pull", "tiny", "--catalog", str(cp)]) == 0
+    assert store.resolve("tiny:q4") and store.installed()[0]["kind"] == "catalog"
+    assert cli.main(["list"]) == 0 and "tiny:q4" in capsys.readouterr().out
+
+
+def _tiny_hf(d):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(0)
+    cfg = transformers.Qwen3Config(hidden_size=64, intermediate_size=160, num_hidden_layers=2, num_attention_heads=4,
+                                   num_key_value_heads=2, vocab_size=512, head_dim=16, tie_word_embeddings=True,
+                                   max_position_embeddings=512)
+    transformers.Qwen3ForCausalLM(cfg).to(torch.bfloat16).save_pretrained(d)
+    return str(d)
+
+
+@pytest.mark.parametrize("quant", ["bf16", "int4-g64", "mixed-4.5"])
+def test_convert_tiny(tmp_path, quant):
+    from atse_local import convert as C
+    src = _tiny_hf(tmp_path / "hf")
+    # the tiny tensors are below the converter's quantization size floor, so this checks the path, not the codes
+    dst = C.run(src, quant, "tiny", log=lambda *a: None)
+    assert os.path.isfile(dst) and store.installed()[0]["quant"] == quant
+    with pytest.raises(SystemExit, match="already installed"):
+        C.run(src, quant, "tiny", log=lambda *a: None)
+    with pytest.raises(SystemExit, match="no .safetensors"):
+        os.makedirs(tmp_path / "empty")
+        C.check_source(str(tmp_path / "empty"))

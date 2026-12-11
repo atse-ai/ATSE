@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # CPU only: GitHub runners have no GPU. GPU tests skip themselves when no CUDA engine is found.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            portable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rust tests
+        run: cargo test --workspace --release
+
+      - name: Portable engine builds
+        run: cargo build --release --manifest-path portable/Cargo.toml
+
+      - name: Python package and tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install maturin pytest
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          cd python
+          maturin build --release --out dist
+          pip install "$(ls dist/*.whl)[local,convert]"
+          python -m pytest tests -q

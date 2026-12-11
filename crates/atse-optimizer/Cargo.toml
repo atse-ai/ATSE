@@ -1,0 +1,9 @@
+[package]
+name = "atse-optimizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE optimizer: per-tensor scheme selection under a byte budget."
+
+[dependencies]
+thiserror.workspace = true

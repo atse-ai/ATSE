@@ -1,0 +1,18 @@
+[package]
+name = "atse-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE runtime: native transformer inference over ATSE storage and the CUDA backend."
+
+[dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
+atse-storage.workspace = true
+atse-shards.workspace = true
+atse-compression.workspace = true
+atse-cuda.workspace = true
+atse-nra.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+half.workspace = true

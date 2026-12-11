@@ -1,0 +1,24 @@
+[package]
+name = "atse-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyO3 bindings for ATSE (built with maturin from python/)."
+
+[lib]
+name = "_atse"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
+atse-storage.workspace = true
+atse-shards.workspace = true
+atse-convert.workspace = true
+atse-compression.workspace = true
+atse-memory.workspace = true
+atse-runtime.workspace = true
+atse-cuda.workspace = true
+atse-optimizer.workspace = true
+atse-nra.workspace = true
+pyo3 = "0.30"

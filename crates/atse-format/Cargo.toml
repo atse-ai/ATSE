@@ -1,0 +1,11 @@
+[package]
+name = "atse-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE binary format: header, index, encoding/decoding and structural validation. No I/O."
+
+[dependencies]
+atse-core.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true

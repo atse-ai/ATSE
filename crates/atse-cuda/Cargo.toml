@@ -1,0 +1,16 @@
+[package]
+name = "atse-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe, runtime-loaded bindings to the optional ATSE CUDA backend (C ABI v2)."
+
+[dependencies]
+libloading = "0.8"
+thiserror.workspace = true
+
+[dev-dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
+atse-compression.workspace = true
+half.workspace = true

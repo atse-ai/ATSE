@@ -1,0 +1,15 @@
+[package]
+name = "atse-compression"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE compression engine: lossless block codecs and group-wise quantization."
+
+[dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+lz4_flex.workspace = true
+half.workspace = true
+atse-nf.workspace = true

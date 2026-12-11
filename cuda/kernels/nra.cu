@@ -1,0 +1,3391 @@
+// ATSE-NRA weight kernels (ABI v6, Phase 3 vectorized SSF/SSFG kernels; docs/formats/NRA_EXECUTION.md, BINARY_FORMAT.md v0.1).
+//
+// Device data of one NRA linear:
+//   words : the stored bit fields, exactly as in the payload
+//           SSF/SSFG: codes rows x wpr u32 (wpr = ceil(cols*bits/32)), then SSFG modifiers rows x mpr u32
+//           SBE     : planes K x rows x cols/32 u32
+//   aux   : f32 fields decoded from LS16 by the loader (exact: LS16 -> f64 -> f32, as the reference)
+//           SSF/SSFG: r[rows], c[cols], table[L], (SSFG) modifier table[16]
+//           SBE     : c[cols], alpha[rows*K]
+// The GEMV evaluates every weight in registers in the canonical order of
+// MATHEMATICAL_SPEC §3 (s = r_i*c_j [*m]; w = s*phi[q]  |  w = c_j * sum_t(+-alpha_t))
+// and multiplies it with x; no reconstructed matrix is written to memory.
+// The dequant kernel writes bf16 rows for the prefill tiles (an explicit conversion).
+#include <atomic>
+#include <cstdlib>
+#include <type_traits>
+
+#include <cuda_bf16.h>
+
+#include "../src/context.hpp"
+
+using atse::cuda::dptr;
+using atse::cuda::launch_status;
+using atse::cuda::set_error;
+
+namespace {
+
+enum { NRA_SSF = 1, NRA_SSFG = 2, NRA_SBE = 3, NRA_ECSQ = 4 };
+
+struct NraView {
+    const uint32_t* words;
+    const float* aux;
+    int rows, cols, kind, bits, group;
+    int wpr;   // code words per row (SSF/SSFG) or cols/32 (SBE)
+    int mpr;   // modifier words per row (SSFG)
+    int planar;   // Gen 1 (opt-in ATSE_B5_PLANAR=1, engine relayout at load): b5 rows stored as a 4-bit plane
+                  // (cols/8 words, b4 layout) then a bit-4 plane (cols/32 words); same wpr. GPU-only kinds 9 / 10.
+};
+
+__host__ NraView make_nra(uint64_t words, uint64_t aux, int rows, int cols, int kind, int bits, int group) {
+    NraView v{};
+    v.words = dptr<uint32_t>(words);
+    v.aux = dptr<float>(aux);
+    v.planar = kind >= 8;
+    if (kind >= 8) kind -= 8;   // 9 / 10 = planar SSF / SSFG
+    v.rows = rows; v.cols = cols; v.kind = kind; v.bits = bits; v.group = group;
+    if (kind == NRA_SBE) {
+        v.wpr = cols / 32;
+    } else {
+        v.wpr = (int)(((int64_t)cols * bits + 31) / 32);
+        v.mpr = kind == NRA_SSFG ? ((cols / group) * 4 + 31) / 32 : 0;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t getbits(const uint32_t* row, int j, int b) {
+    int p = j * b, w = p >> 5, o = p & 31;
+    uint32_t x = row[w] >> o;
+    if (o + b > 32) x |= row[w + 1] << (32 - o);
+    return x & ((1u << b) - 1u);
+}
+
+// Canonical value of element (i, j).
+__device__ __forceinline__ float nra_value(const NraView& v, int i, int j) {
+    if (v.kind == NRA_SBE) {
+        const float* c = v.aux;
+        const float* alpha = v.aux + v.cols + (size_t)i * v.bits;
+        float lv = 0.f;
+        for (int t = 0; t < v.bits; ++t) {
+            uint32_t w = v.words[((size_t)t * v.rows + i) * v.wpr + (j >> 5)];
+            lv += ((w >> (j & 31)) & 1u) ? alpha[t] : -alpha[t];
+        }
+        return c[j] * lv;
+    }
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* tbl = c + v.cols;
+    const uint32_t* rowp = v.words + (size_t)i * v.wpr;
+    uint32_t q = v.planar ? getbits(rowp, j, 4) | (((rowp[v.cols / 8 + (j >> 5)] >> (j & 31)) & 1u) << 4)
+                          : getbits(rowp, j, v.bits);
+    float s = r[i] * c[j];
+    if (v.kind == NRA_SSFG) {
+        const float* mt = tbl + (1 << v.bits);
+        const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+        s *= mt[getbits(mods, j / v.group, 4)];
+    }
+    return s * tbl[q];
+}
+
+__global__ void k_nra_dequant(NraView v, __nv_bfloat16* out, int row0, int nrows) {
+    uint64_t n = (uint64_t)nrows * v.cols;
+    for (uint64_t e = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; e < n; e += (uint64_t)gridDim.x * blockDim.x) {
+        int i = row0 + (int)(e / v.cols), j = (int)(e % v.cols);
+        out[e] = __float2bfloat16(nra_value(v, i, j));
+    }
+}
+
+// One warp per output row; lanes stride over columns; MT tokens per pass.
+template <int MT>
+__global__ void k_nra_gemv(NraView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+        for (int j = lane; j < K; j += 32) {
+            const float w = nra_value(v, i, j);
+#pragma unroll
+            for (int t = 0; t < MT; ++t)
+                if (m0 + t < m_total) acc[t] += w * x[(uint64_t)(m0 + t) * K + j];
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + t < m_total) y[(uint64_t)(m0 + t) * v.rows + i] = a;
+        }
+    }
+}
+
+// Fast path (Phase 1, v2): SSF / SSFG with B in {2, 3, 4}. Lanes stay column-strided
+// (j = g0 + lane + 32 t), so x, c and the code words are read coalesced, as in the generic
+// kernel; what moves out of the inner loop: the state table (shared memory), the SSFG
+// modifier and the row scale (once per group per lane / once per row), and the bit
+// extraction (compile-time B; no straddle branch when B divides 32).
+//   y_i = r_i * sum_groups m_g * sum_{j in g} phi[q_ij] * c_j * x_j
+// (v1 of this kernel gave each lane 32 consecutive weights: 2.8x slower, uncoalesced x/c loads.)
+template <int B>
+__device__ __forceinline__ uint32_t getbits_t(const uint32_t* row, int j) {
+    const int p = j * B, w = p >> 5, o = p & 31;
+    uint32_t x = row[w] >> o;
+    if ((32 % B) != 0 && o + B > 32) x |= row[w + 1] << (32 - o);
+    return x & ((1u << B) - 1u);
+}
+
+template <int B, int MT>
+__global__ void k_nra_gemv_fast(NraView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    __shared__ float tbl[1 << B];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    if (threadIdx.x < (1 << B)) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[(1 << B) + threadIdx.x];
+    __syncthreads();
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    const int G = v.kind == NRA_SSFG ? v.group : K;
+    const uint32_t* row = v.words + (size_t)i * v.wpr;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+        for (int g0 = 0; g0 < K; g0 += G) {
+            float part[MT];
+#pragma unroll
+            for (int t = 0; t < MT; ++t) part[t] = 0.f;
+            for (int j = g0 + lane; j < g0 + G; j += 32) {
+                const float cw = tbl[getbits_t<B>(row, j)] * c[j];
+#pragma unroll
+                for (int t = 0; t < MT; ++t)
+                    if (m0 + t < m_total) part[t] += cw * x[(uint64_t)(m0 + t) * K + j];
+            }
+            const float mm = v.kind == NRA_SSFG ? mt[getbits(mods, g0 / G, 4)] : 1.f;
+#pragma unroll
+            for (int t = 0; t < MT; ++t) acc[t] += mm * part[t];
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + t < m_total) y[(uint64_t)(m0 + t) * v.rows + i] = r[i] * a;
+        }
+    }
+}
+
+template <int MT>
+void launch_nra_gemv(const NraView& v, dim3 grid, int threads, cudaStream_t st, const float* x, float* y, int m) {
+    const bool fast = (v.kind == NRA_SSF || v.kind == NRA_SSFG) && v.bits >= 2 && v.bits <= 4;
+    if (fast && v.bits == 2) k_nra_gemv_fast<2, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else if (fast && v.bits == 3) k_nra_gemv_fast<3, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else if (fast && v.bits == 4) k_nra_gemv_fast<4, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else k_nra_gemv<MT><<<grid, threads, 0, st>>>(v, x, y, m);
+}
+
+// ---- Phase 3 (ABI v9, same entry points): word-vectorized SSF / SSFG kernels -----------
+// The v2 fast GEMV gives lane l columns l, l+32, ... and so issues one 32-bit code-word load,
+// one c load and one x load per weight. Here (as in the int4 qgemv) each lane takes 8
+// consecutive columns: their 8*B code bits come from one or two 32-bit loads, c and x from
+// two 16-byte loads each. 8 | group (group % 32 == 0), so a lane's 8 columns share one SSFG
+// modifier. Per row:
+//   y_i = r_i * sum_lanes m_g(lane) * sum_{e<8} (phi[q_ij] * c_j) * x_j      (j = 8 lane' + e)
+// Only the floating-point summation order differs from v2 (the weights are the same).
+// Requirements (checked by the launcher, else v2 runs): cols % 8 == 0 (implied by
+// cols % 32 == 0), 16-byte aligned x and c.
+// 8 codes need 8*B bits: a u32 for B <= 4, a u64 for B = 5 (Phase 4). With c0 % 8 == 0 the bit
+// offset o is a multiple of 8*B mod 32, so o + 8*B <= 64 and two 32-bit loads always suffice.
+template <int B>
+using Codes8T = typename std::conditional<(8 * B > 32), uint64_t, uint32_t>::type;
+
+template <int B>
+__device__ __forceinline__ Codes8T<B> codes8(const uint32_t* __restrict__ row, int c0) {
+    static_assert(B >= 1 && B <= 5, "codes8: B in 1..5");
+    const int p = c0 * B, w = p >> 5, o = p & 31;
+    uint64_t bits = __ldg(row + w);
+    if (o + 8 * B > 32) bits |= (uint64_t)__ldg(row + w + 1) << 32;
+    return (Codes8T<B>)(bits >> o);    // the low 8*B bits are the 8 codes, code e at bits [B e, B e + B)
+}
+
+template <int B, int MT>
+__global__ void k_nra_gemv_vec(NraView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    __shared__ float tbl[1 << B];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    if (threadIdx.x < (1 << B)) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[(1 << B) + threadIdx.x];
+    __syncthreads();
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    const uint32_t* row = v.words + (size_t)i * v.wpr;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+        for (int c0 = lane * 8; c0 < K; c0 += 256) {
+            const auto q = codes8<B>(row, c0);
+            const float4 ca = __ldg(reinterpret_cast<const float4*>(c + c0));
+            const float4 cb = __ldg(reinterpret_cast<const float4*>(c + c0 + 4));
+            constexpr uint32_t M = (1u << B) - 1u;
+            float cw[8];
+            cw[0] = tbl[q & M] * ca.x;
+            cw[1] = tbl[(q >> B) & M] * ca.y;
+            cw[2] = tbl[(q >> (2 * B)) & M] * ca.z;
+            cw[3] = tbl[(q >> (3 * B)) & M] * ca.w;
+            cw[4] = tbl[(q >> (4 * B)) & M] * cb.x;
+            cw[5] = tbl[(q >> (5 * B)) & M] * cb.y;
+            cw[6] = tbl[(q >> (6 * B)) & M] * cb.z;
+            cw[7] = tbl[(q >> (7 * B)) & M] * cb.w;
+            const float mm = ssfg ? mt[getbits(mods, c0 / v.group, 4)] : 1.f;
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                if (MT == 1 || m0 + t < m_total) {
+                    const float* xr = x + (uint64_t)(m0 + t) * K + c0;
+                    const float4 xa = *reinterpret_cast<const float4*>(xr);
+                    const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+                    const float part = cw[0] * xa.x + cw[1] * xa.y + cw[2] * xa.z + cw[3] * xa.w + cw[4] * xb.x +
+                                       cw[5] * xb.y + cw[6] * xb.z + cw[7] * xb.w;
+                    acc[t] += mm * part;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + t < m_total) y[(uint64_t)(m0 + t) * v.rows + i] = r[i] * a;
+        }
+    }
+}
+
+// bf16 prefill tiles, 8 consecutive elements per thread (one or two code-word loads, one
+// 16-byte store). Each value is computed exactly as nra_value (s = r_i * c_j [* m]; s * phi[q]),
+// so the output is bit-identical to k_nra_dequant.
+template <int B>
+__global__ void k_nra_dequant_vec(NraView v, __nv_bfloat16* __restrict__ out, int row0, int nrows) {
+    __shared__ float tbl[1 << B];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    if (threadIdx.x < (1 << B)) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[(1 << B) + threadIdx.x];
+    __syncthreads();
+    const int per_row = v.cols / 8;
+    const uint64_t n = (uint64_t)nrows * per_row;
+    constexpr uint32_t M = (1u << B) - 1u;
+    for (uint64_t e = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; e < n; e += (uint64_t)gridDim.x * blockDim.x) {
+        const int li = (int)(e / per_row), c0 = (int)(e % per_row) * 8;
+        const int i = row0 + li;
+        const auto q = codes8<B>(v.words + (size_t)i * v.wpr, c0);
+        float mm = 1.f;
+        if (v.kind == NRA_SSFG) mm = mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr, c0 / v.group, 4)];
+        const float ri = r[i];
+        __align__(16) __nv_bfloat16 o[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            float s = ri * c[c0 + t];
+            if (v.kind == NRA_SSFG) s *= mm;
+            o[t] = __float2bfloat16(s * tbl[(q >> (B * t)) & M]);
+        }
+        *reinterpret_cast<uint4*>(out + (uint64_t)li * v.cols + c0) = *reinterpret_cast<const uint4*>(o);
+    }
+}
+
+// Planar b5 (NraView::planar) bf16 rows, 8 consecutive elements per thread: one nibble word and one bit-4 word;
+// each value computed exactly as nra_value (canonical order), so the output equals the packed-b5 dequant bit for bit.
+__global__ void k_nra_dequant_p5(NraView v, __nv_bfloat16* __restrict__ out, int row0, int nrows) {
+    __shared__ float tbl[32];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    if (threadIdx.x < 32) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[32 + threadIdx.x];
+    __syncthreads();
+    const int per_row = v.cols / 8;
+    const uint64_t n = (uint64_t)nrows * per_row;
+    for (uint64_t e = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; e < n; e += (uint64_t)gridDim.x * blockDim.x) {
+        const int li = (int)(e / per_row), c0 = (int)(e % per_row) * 8;
+        const int i = row0 + li;
+        const uint32_t* rowp = v.words + (size_t)i * v.wpr;
+        const uint32_t nib = rowp[c0 >> 3];
+        const uint32_t hb = rowp[v.cols / 8 + (c0 >> 5)] >> (c0 & 31);
+        float mm = 1.f;
+        if (v.kind == NRA_SSFG) mm = mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr, c0 / v.group, 4)];
+        const float ri = r[i];
+        __align__(16) __nv_bfloat16 o[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            float s = ri * c[c0 + t];
+            if (v.kind == NRA_SSFG) s *= mm;
+            o[t] = __float2bfloat16(s * tbl[((nib >> (4 * t)) & 15u) | (((hb >> t) & 1u) << 4)]);
+        }
+        *reinterpret_cast<uint4*>(out + (uint64_t)li * v.cols + c0) = *reinterpret_cast<const uint4*>(o);
+    }
+}
+
+// Which SSF/SSFG kernels run: ATSE_NRA_KERNEL = generic | v2 | v3 (default v3); the older
+// ATSE_NRA_GENERIC=1 still forces generic. Read once per process (A/B measurements).
+int nra_kernel_choice() {
+    static const int k = [] {
+        if (getenv("ATSE_NRA_GENERIC")) return 0;
+        const char* s = getenv("ATSE_NRA_KERNEL");
+        if (!s) return 6;   // default (Phase 4B): v6 for single-token SSF/SSFG, v3 for everything else
+        if (s[0] == 'g') return 0;
+        if (s[0] == 'v' && s[1] == '2') return 2;
+        if (s[0] == 'v' && s[1] == '4') return 4;
+        if (s[0] == 'v' && s[1] == '5') return 5;
+        if (s[0] == 'v' && s[1] == '6') return 6;
+        if (s[0] == 'v' && s[1] == '7') return 7;   // opt-in int8 dp4a b4 single-token GEMV (approximate)
+        return 3;
+    }();
+    return k;
+}
+
+bool vec_ok(const NraView& v, const void* x) {
+    const uintptr_t cx = reinterpret_cast<uintptr_t>(v.aux + v.rows);
+    return (v.kind == NRA_SSF || v.kind == NRA_SSFG) && v.bits >= 2 && v.bits <= 5 && v.cols % 8 == 0 &&
+           (cx & 15) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
+}
+
+template <int MT>
+void launch_nra_gemv_vec(const NraView& v, dim3 grid, int threads, cudaStream_t st, const float* x, float* y, int m) {
+    if (v.bits == 2) k_nra_gemv_vec<2, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else if (v.bits == 3) k_nra_gemv_vec<3, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else if (v.bits == 4) k_nra_gemv_vec<4, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else k_nra_gemv_vec<5, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+}
+
+// ---- Phase 4 (v4): SSF / SSFG single-token GEMV with x*c in shared memory and 4 rows / warp ----
+// v3 reads both c_j and x_j for every weight of every row (2 x 4 bytes of activation traffic per
+// weight, twice int4's). v4 computes xc_j = x_j * c_j once per CTA into shared memory, and each
+// warp evaluates ROWS rows from one shared read of xc:
+//   y_i = r_i * sum_g m_ig * sum_{j in g} phi[q_ij] * xc_j
+// The weights and fields are the same as v3; the product order (phi*(c*x) instead of (phi*c)*x)
+// differs, so results agree with the CPU product within the floating-point bound, not bit for bit.
+// CTA = 4 warps x ROWS rows; dynamic shared memory = cols floats (opt-in above 48 KiB).
+template <int B, int ROWS>
+__global__ void __launch_bounds__(128) k_nra_gemv_v4(NraView v, const float* __restrict__ x, float* __restrict__ y) {
+    extern __shared__ float4 xc4[];
+    float* xc = reinterpret_cast<float*>(xc4);
+    __shared__ float tbl[1 << B];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    const int K = v.cols;
+    if (threadIdx.x < (1 << B)) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[(1 << B) + threadIdx.x];
+    for (int j = threadIdx.x * 4; j < K; j += blockDim.x * 4) {
+        const float4 a = __ldg(reinterpret_cast<const float4*>(x + j));
+        const float4 b = __ldg(reinterpret_cast<const float4*>(c + j));
+        xc4[j / 4] = make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+    }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    const int i0 = (blockIdx.x * (blockDim.x / 32) + warp) * ROWS;
+    if (i0 >= v.rows) return;
+    const bool ssfg = v.kind == NRA_SSFG;
+    constexpr uint32_t M = (1u << B) - 1u;
+    float acc[ROWS];
+#pragma unroll
+    for (int t = 0; t < ROWS; ++t) acc[t] = 0.f;
+    for (int c0 = lane * 8; c0 < K; c0 += 256) {
+        const float4 xa = reinterpret_cast<const float4*>(xc)[c0 / 4];
+        const float4 xb = reinterpret_cast<const float4*>(xc)[c0 / 4 + 1];
+#pragma unroll
+        for (int t = 0; t < ROWS; ++t) {
+            const int i = i0 + t;
+            if (i < v.rows) {
+                const auto q = codes8<B>(v.words + (size_t)i * v.wpr, c0);
+                const float part = tbl[q & M] * xa.x + tbl[(q >> B) & M] * xa.y + tbl[(q >> (2 * B)) & M] * xa.z +
+                                   tbl[(q >> (3 * B)) & M] * xa.w + tbl[(q >> (4 * B)) & M] * xb.x +
+                                   tbl[(q >> (5 * B)) & M] * xb.y + tbl[(q >> (6 * B)) & M] * xb.z +
+                                   tbl[(q >> (7 * B)) & M] * xb.w;
+                const float mm =
+                    ssfg ? mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr, c0 / v.group, 4)] : 1.f;
+                acc[t] += mm * part;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < ROWS; ++t) {
+        float a = acc[t];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (lane == 0 && i0 + t < v.rows) y[i0 + t] = r[i0 + t] * a;
+    }
+}
+
+constexpr int NRA_V4_ROWS = 4;
+
+// true if launched (m == 1, vectorizable, xc fits in shared memory on this device)
+bool launch_nra_gemv_v4(const NraView& v, int device, cudaStream_t st, const float* x, float* y) {
+    static std::atomic<int> optin_cache[64];
+    static std::atomic<int> attr_done[64];
+    const int dev = device >= 0 && device < 64 ? device : 0;
+    int optin = optin_cache[dev].load(std::memory_order_relaxed);
+    if (optin == 0) {
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        optin_cache[dev].store(optin, std::memory_order_relaxed);
+    }
+    const size_t bytes = (size_t)v.cols * 4;
+    if ((int)bytes + 256 > optin) return false;
+    if (bytes > 40 * 1024 && attr_done[dev].load(std::memory_order_relaxed) == 0) {
+        cudaFuncSetAttribute(k_nra_gemv_v4<2, NRA_V4_ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, optin - 256);
+        cudaFuncSetAttribute(k_nra_gemv_v4<3, NRA_V4_ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, optin - 256);
+        cudaFuncSetAttribute(k_nra_gemv_v4<4, NRA_V4_ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, optin - 256);
+        attr_done[dev].store(1, std::memory_order_relaxed);
+    }
+    const int per_cta = 4 * NRA_V4_ROWS;
+    const dim3 grid((v.rows + per_cta - 1) / per_cta);
+    if (v.bits == 2) k_nra_gemv_v4<2, NRA_V4_ROWS><<<grid, 128, bytes, st>>>(v, x, y);
+    else if (v.bits == 3) k_nra_gemv_v4<3, NRA_V4_ROWS><<<grid, 128, bytes, st>>>(v, x, y);
+    else k_nra_gemv_v4<4, NRA_V4_ROWS><<<grid, 128, bytes, st>>>(v, x, y);
+    return true;
+}
+
+// ---- Phase 4 (v5): v3 with multi-state table entries --------------------------------------
+// v3 performs one shared-memory table lookup per weight. v5 looks up several states at once:
+//   B = 4: 256-entry float2 table indexed by a code byte (2 states per load)
+//   B = 3: 64-entry float2 table indexed by 6 bits (2 states per load)
+//   B = 2: 256-entry float4 table indexed by a code byte (4 states per load)
+// Same weights, same lane mapping and the same arithmetic order as v3 ((phi * c) * x summed
+// in the same order), so results are bit-identical to v3.
+template <int B>
+__device__ __forceinline__ void phi8(const void* tab, uint32_t q, float (&f)[8]) {
+    if constexpr (B == 2) {
+        const float4* t = reinterpret_cast<const float4*>(tab);
+        const float4 a = t[q & 255u], b = t[(q >> 8) & 255u];
+        f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+    } else if constexpr (B == 3) {
+        const float2* t = reinterpret_cast<const float2*>(tab);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 a = t[(q >> (6 * p)) & 63u];
+            f[2 * p] = a.x;
+            f[2 * p + 1] = a.y;
+        }
+    } else {
+        const float2* t = reinterpret_cast<const float2*>(tab);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 a = t[(q >> (8 * p)) & 255u];
+            f[2 * p] = a.x;
+            f[2 * p + 1] = a.y;
+        }
+    }
+}
+
+template <int B, int MT>
+__global__ void k_nra_gemv_v5(NraView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    // B=2: 256 x float4 (4 KiB); B=3: 64 x float2; B=4: 256 x float2 (2 KiB)
+    __shared__ __align__(16) float tabmem[1024];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* c = r + v.rows;
+    const float* atbl = c + v.cols;
+    constexpr int L = 1 << B;
+    constexpr int PER = B == 2 ? 4 : 2;                   // states per entry
+    constexpr int BITS = PER * B;                         // index bits per entry
+    constexpr int ENTRIES = 1 << BITS;
+    for (int e = threadIdx.x; e < ENTRIES; e += blockDim.x)
+        for (int t = 0; t < PER; ++t) tabmem[e * PER + t] = atbl[(e >> (B * t)) & (L - 1)];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[L + threadIdx.x];
+    __syncthreads();
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    const uint32_t* row = v.words + (size_t)i * v.wpr;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) acc[t] = 0.f;
+        for (int c0 = lane * 8; c0 < K; c0 += 256) {
+            const auto q = codes8<B>(row, c0);
+            const float4 ca = __ldg(reinterpret_cast<const float4*>(c + c0));
+            const float4 cb = __ldg(reinterpret_cast<const float4*>(c + c0 + 4));
+            float f[8];
+            phi8<B>(tabmem, q, f);
+            float cw[8];
+            cw[0] = f[0] * ca.x; cw[1] = f[1] * ca.y; cw[2] = f[2] * ca.z; cw[3] = f[3] * ca.w;
+            cw[4] = f[4] * cb.x; cw[5] = f[5] * cb.y; cw[6] = f[6] * cb.z; cw[7] = f[7] * cb.w;
+            const float mm = ssfg ? mt[getbits(mods, c0 / v.group, 4)] : 1.f;
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                if (MT == 1 || m0 + t < m_total) {
+                    const float* xr = x + (uint64_t)(m0 + t) * K + c0;
+                    const float4 xa = *reinterpret_cast<const float4*>(xr);
+                    const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+                    const float part = cw[0] * xa.x + cw[1] * xa.y + cw[2] * xa.z + cw[3] * xa.w + cw[4] * xb.x +
+                                       cw[5] * xb.y + cw[6] * xb.z + cw[7] * xb.w;
+                    acc[t] += mm * part;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + t < m_total) y[(uint64_t)(m0 + t) * v.rows + i] = r[i] * a;
+        }
+    }
+}
+
+template <int MT>
+void launch_nra_gemv_v5(const NraView& v, dim3 grid, int threads, cudaStream_t st, const float* x, float* y, int m) {
+    if (v.bits == 2) k_nra_gemv_v5<2, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else if (v.bits == 3) k_nra_gemv_v5<3, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+    else k_nra_gemv_v5<4, MT><<<grid, threads, 0, st>>>(v, x, y, m);
+}
+
+// ---- Phase 4 (v6, ABI v11): single-token SSF / SSFG GEMV on a precomputed xc = x * c --------
+// v3 makes every row reload the whole c vector next to x (twice int4's activation traffic per
+// weight; at Qwen3-8B, 4,096 rows x 16 KiB of c ~ 64 MB of L1/L2 traffic per GEMV, against 8 MB
+// of weights). v6 runs a tiny kernel that writes xc_j = x_j * c_j once into a caller-provided
+// buffer; the GEMV then reads xc exactly as int4's GEMV reads x:
+//   y_i = r_i * sum_g m_ig * sum_{j in g} phi[q_ij] * xc_j
+// Same weights; the product order differs from v3 (phi * (c * x)), so results agree with the CPU
+// product within the floating-point bound, not bit for bit.
+__global__ void k_nra_xc(const float* __restrict__ x, const float* __restrict__ c, float* __restrict__ xc, int K) {
+    const int j = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (j < K) {
+        const float4 a = __ldg(reinterpret_cast<const float4*>(x + j));
+        const float4 b = __ldg(reinterpret_cast<const float4*>(c + j));
+        *reinterpret_cast<float4*>(xc + j) = make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+    }
+}
+
+template <int B>
+__global__ void k_nra_gemv_xc(NraView v, const float* __restrict__ xc, float* __restrict__ y) {
+    __shared__ float tbl[1 << B];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    if (threadIdx.x < (1 << B)) tbl[threadIdx.x] = atbl[threadIdx.x];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[(1 << B) + threadIdx.x];
+    __syncthreads();
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    const uint32_t* row = v.words + (size_t)i * v.wpr;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    constexpr uint32_t M = (1u << B) - 1u;
+    float acc = 0.f;
+    for (int c0 = lane * 8; c0 < K; c0 += 256) {
+        const auto q = codes8<B>(row, c0);
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(xc + c0));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(xc + c0 + 4));
+        const float part = tbl[q & M] * xa.x + tbl[(q >> B) & M] * xa.y + tbl[(q >> (2 * B)) & M] * xa.z +
+                           tbl[(q >> (3 * B)) & M] * xa.w + tbl[(q >> (4 * B)) & M] * xb.x +
+                           tbl[(q >> (5 * B)) & M] * xb.y + tbl[(q >> (6 * B)) & M] * xb.z +
+                           tbl[(q >> (7 * B)) & M] * xb.w;
+        const float mm = ssfg ? mt[getbits(mods, c0 / v.group, 4)] : 1.f;
+        acc += mm * part;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) y[i] = r[i] * acc;
+}
+
+// ---- Gen 1 Track 1.3 (v7, opt-in ATSE_NRA_KERNEL=v7): IQ4_NL-style int8 single-token SSF/SSFG b4 GEMV ----
+// llama.cpp's IQ4_NL decode (a fixed non-uniform 16-level table) quantizes x to int8 once per token (q8_1: one
+// scale per 32 values), expands 4-bit codes to int8 through a 16-entry table held in registers (byte-permute),
+// and multiplies with dp4a (4 int8 MACs per instruction). SSF/SSFG b4 has the same structure:
+//   w_ij = r_i * c_j * m_ig * phi[q_ij]  =>  y_i = r_i * t_phi * sum_b m_ig(b) * s_b * sum_{j in b} phi8[q_ij] * xq_j
+// with xc = x * c (c folded into the activation, as v6), xq = round(xc / s_b) per 32-block b (s_b = amax_b / 127),
+// phi8 = round(phi / t_phi), t_phi = max|phi| / 127. APPROXIMATE: both roundings add error relative to v6
+// (int8 activations and an int8 level table); it must be measured (log-prob drift, perplexity) before any use.
+// Scratch: the caller's xc buffer (K floats = 4K bytes) holds xq (K int8) then the K/32 block scales (f32).
+__global__ void k_nra_xq(const float* __restrict__ x, const float* __restrict__ c, int8_t* __restrict__ xq,
+                         float* __restrict__ sx, int K) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;       // one warp = one 32-block
+    const float v = j < K ? __ldg(x + j) * __ldg(c + j) : 0.f;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s = a / 127.f;
+    if (j < K) {
+        xq[j] = (int8_t)__float2int_rn(s > 0.f ? v / s : 0.f);
+        if ((threadIdx.x & 31) == 0) sx[j >> 5] = s;
+    }
+}
+
+// 4 codes (low 16 bits of q, code k at bits [4k, 4k+4)) -> 4 int8 table entries packed in one int.
+// t0..t3 hold table entries 0-3, 4-7, 8-11, 12-15. __byte_perm selector nibbles use 3 bits (bit 3 = sign mode, kept 0).
+__device__ __forceinline__ int lut16(uint32_t q, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    const uint32_t s = q & 0x7777u;
+    const uint32_t lo = __byte_perm(t0, t1, s);                // entries 0..7
+    const uint32_t hi = __byte_perm(t2, t3, s);                // entries 8..15
+    const uint32_t s2 = 0x3210u | (((q >> 3) & 0x1111u) << 2);  // byte k from lo (k) or hi (k + 4)
+    return (int)__byte_perm(lo, hi, s2);
+}
+
+__global__ void k_nra_gemv_dp4a(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx,
+                                float* __restrict__ y) {
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    // int8 level table in registers (every thread computes it from the 16 f32 levels; L1-cached)
+    float tmax = 0.f;
+    for (int e = 0; e < 16; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[4];
+    for (int w = 0; w < 4; ++w) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int e = w * 4 + b;
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + e) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w] = p;
+    }
+    __shared__ float mt[16];
+    if (v.kind == NRA_SSFG && threadIdx.x < 16) mt[threadIdx.x] = atbl[16 + threadIdx.x];
+    __syncthreads();
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    const uint32_t* row = v.words + (size_t)i * v.wpr;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    float acc = 0.f;
+    for (int c0 = lane * 8; c0 < K; c0 += 256) {
+        const uint32_t q = __ldg(row + (c0 >> 3));            // b4: 8 codes per word, column c0 at bits 0..3
+        const int2 xv = __ldg(reinterpret_cast<const int2*>(xq + c0));
+        int isum = __dp4a(lut16(q, t[0], t[1], t[2], t[3]), xv.x, 0);
+        isum = __dp4a(lut16(q >> 16, t[0], t[1], t[2], t[3]), xv.y, isum);
+        const float mm = ssfg ? mt[getbits(mods, c0 / v.group, 4)] : 1.f;
+        acc += mm * __ldg(sx + (c0 >> 5)) * (float)isum;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) y[i] = r[i] * tphi * acc;
+}
+
+// ---- Gen 1 D2 (opt-in ATSE_DECODE=q8): int8 single-token SSF / SSFG b4 GEMV, after llama.cpp's mmvq ---------------
+// Same scheme as v7 / MMQ (approximate; the activations come from k_mmq_xq, i.e. nra_mmq_quant with m = 1):
+//   y_i = r_i * t_phi * sum_b m_ig(b) * s_b * sum_{j in b} phi8[q_ij] * xq_j
+// What differs from v7 is the memory access: each lane owns whole 32-blocks. Per block and row it issues ONE 128-bit
+// code load (4 words = 32 b4 codes), two 128-bit int8 activation loads and one block scale (shared by the R rows of
+// the warp), 8 dp4a through lut16, and one f32 FMA; v7 issued one 32-bit code load and one 8-byte activation load per
+// 8 weights, plus a modifier lookup and a block-scale load per 8 weights. R rows per warp reuse the activation registers.
+// Rows: y[il] = row (row0 + il), il < nrows (a row range, as the fused-projection parts use it).
+// Requirements (checked by the entry point): bits 4, SSF / SSFG, k % 32 == 0, SSFG group % 32 == 0, 16-byte aligned
+// words / xq. The int32 sum never spans more than one 32-block (as llama.cpp and MMQ).
+// Per-warp residual level table (lane e < NT owns level e): t2 and the packed int8 words of phir8.
+template <int NT>
+__device__ __forceinline__ float table_residual(float lv, float tphi, int q8l, uint32_t (&tr)[NT / 4]) {
+    const int tl = threadIdx.x & 31;
+    const float err = tl < NT ? lv - tphi * (float)q8l : 0.f;
+    float em = fabsf(err);
+    for (int o = 16; o > 0; o >>= 1) em = fmaxf(em, __shfl_xor_sync(0xffffffff, em, o));
+    const float t2 = em / 127.f;
+    const int qr = tl < NT && t2 > 0.f ? __float2int_rn(err / t2) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)qr << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+#pragma unroll
+    for (int w = 0; w < NT / 4; ++w) tr[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    return t2;
+}
+
+template <int R>
+__device__ __forceinline__ void q8_body_b4(const NraView& v, const int8_t* __restrict__ xq,
+                                           const float* __restrict__ sx, float* __restrict__ y, int row0, int nrows,
+                                           int gshift, int blk, const int8_t* __restrict__ xq2 = nullptr,
+                                           const float* __restrict__ sx2 = nullptr, bool tres = false) {
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    // int8 level table, built per warp: lane e < 16 converts entry e (same values as v7 / MMQ: t_phi = max|phi| / 127,
+    // phi8 = rn(phi / t_phi)), then the 4 packed words are gathered by shuffles. (A per-thread loop of 16 loads and 16
+    // divisions made this prologue a visible cost in the small 0.6B GEMVs.)
+    const int tl = threadIdx.x & 31;
+    const float lv = tl < 16 ? __ldg(atbl + tl) : 0.f;
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = tl < 16 && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    uint32_t t[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) t[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    uint32_t tr[4] = {0, 0, 0, 0};
+    const float t2 = tres ? table_residual<16>(lv, tphi, q8l, tr) : 0.f;
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[16 + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int warp = blk * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    const int il0 = warp * R;
+    if (il0 >= nrows) return;
+    const int KB = v.cols / 32;
+    const uint32_t* rowp[R];
+    const uint32_t* modp[R];
+#pragma unroll
+    for (int e = 0; e < R; ++e) {
+        const int i = row0 + min(il0 + e, nrows - 1);   // rows past the range repeat the last one (not written)
+        rowp[e] = v.words + (size_t)i * v.wpr;
+        modp[e] = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    }
+    float acc[R], accr[R];
+#pragma unroll
+    for (int e = 0; e < R; ++e) { acc[e] = 0.f; accr[e] = 0.f; }
+#pragma unroll 4
+    for (int b = lane; b < KB; b += 32) {
+        const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32));
+        const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32 + 16));
+        const float s = __ldg(sx + b);
+        int4 ya = make_int4(0, 0, 0, 0), yb = make_int4(0, 0, 0, 0);
+        float s2 = 0.f;
+        if (xq2) {   // residual activations (ATSE_DECODE_Q8_RES=1)
+            ya = __ldg(reinterpret_cast<const int4*>(xq2 + (size_t)b * 32));
+            yb = __ldg(reinterpret_cast<const int4*>(xq2 + (size_t)b * 32 + 16));
+            s2 = __ldg(sx2 + b);
+        }
+#pragma unroll
+        for (int e = 0; e < R; ++e) {
+            const uint4 q = __ldg(reinterpret_cast<const uint4*>(rowp[e] + b * 4));
+            const int l[8] = {lut16(q.x, t[0], t[1], t[2], t[3]), lut16(q.x >> 16, t[0], t[1], t[2], t[3]),
+                              lut16(q.y, t[0], t[1], t[2], t[3]), lut16(q.y >> 16, t[0], t[1], t[2], t[3]),
+                              lut16(q.z, t[0], t[1], t[2], t[3]), lut16(q.z >> 16, t[0], t[1], t[2], t[3]),
+                              lut16(q.w, t[0], t[1], t[2], t[3]), lut16(q.w >> 16, t[0], t[1], t[2], t[3])};
+            int isum = __dp4a(l[0], xa.x, 0);
+            isum = __dp4a(l[1], xa.y, isum);
+            isum = __dp4a(l[2], xa.z, isum);
+            isum = __dp4a(l[3], xa.w, isum);
+            isum = __dp4a(l[4], xb.x, isum);
+            isum = __dp4a(l[5], xb.y, isum);
+            isum = __dp4a(l[6], xb.z, isum);
+            isum = __dp4a(l[7], xb.w, isum);
+            // group of block b: b >> gshift when group / 32 is a power of two (no integer division in the loop)
+            const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+            const float mm = ssfg ? mt[getbits(modp[e], gi, 4)] : 1.f;
+            if (xq2) {
+                int i2 = __dp4a(l[0], ya.x, 0);
+                i2 = __dp4a(l[1], ya.y, i2);
+                i2 = __dp4a(l[2], ya.z, i2);
+                i2 = __dp4a(l[3], ya.w, i2);
+                i2 = __dp4a(l[4], yb.x, i2);
+                i2 = __dp4a(l[5], yb.y, i2);
+                i2 = __dp4a(l[6], yb.z, i2);
+                i2 = __dp4a(l[7], yb.w, i2);
+                acc[e] += mm * (s * (float)isum + s2 * (float)i2);
+                if (tres) {   // residual level table: phir8 * xq1
+                    const int lr[8] = {lut16(q.x, tr[0], tr[1], tr[2], tr[3]), lut16(q.x >> 16, tr[0], tr[1], tr[2], tr[3]),
+                                       lut16(q.y, tr[0], tr[1], tr[2], tr[3]), lut16(q.y >> 16, tr[0], tr[1], tr[2], tr[3]),
+                                       lut16(q.z, tr[0], tr[1], tr[2], tr[3]), lut16(q.z >> 16, tr[0], tr[1], tr[2], tr[3]),
+                                       lut16(q.w, tr[0], tr[1], tr[2], tr[3]), lut16(q.w >> 16, tr[0], tr[1], tr[2], tr[3])};
+                    int ir = __dp4a(lr[0], xa.x, 0);
+                    ir = __dp4a(lr[1], xa.y, ir);
+                    ir = __dp4a(lr[2], xa.z, ir);
+                    ir = __dp4a(lr[3], xa.w, ir);
+                    ir = __dp4a(lr[4], xb.x, ir);
+                    ir = __dp4a(lr[5], xb.y, ir);
+                    ir = __dp4a(lr[6], xb.z, ir);
+                    ir = __dp4a(lr[7], xb.w, ir);
+                    accr[e] += mm * s * (float)ir;
+                }
+            } else {
+                acc[e] += (mm * s) * (float)isum;
+            }
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < R; ++e) {
+        float a = acc[e], ar = accr[e];
+        for (int o = 16; o > 0; o >>= 1) {
+            a += __shfl_xor_sync(0xffffffff, a, o);
+            ar += __shfl_xor_sync(0xffffffff, ar, o);
+        }
+        if (lane == 0 && il0 + e < nrows) y[il0 + e] = r[row0 + il0 + e] * (tphi * a + t2 * ar);
+    }
+}
+
+// b5 variant (same scheme, 32-entry int8 table). A b5 32-block is 20 bytes (not 16-byte aligned), so each lane owns
+// 4 consecutive blocks (128 columns = 80 bytes = five aligned 128-bit loads); codes are unpacked 8 at a time from a
+// 64-bit window, and the 32-entry table lookup is two lut16 (entries 0-15 / 16-31) plus a byte select on bit 4.
+// One row per warp. Requirements: bits 5, SSF / SSFG, k % 128 == 0, SSFG group % 32 == 0, 16-byte aligned words.
+__device__ __forceinline__ int lut32(uint32_t nib, uint32_t hi_spread, const uint32_t (&t)[8]) {
+    const uint32_t lo = (uint32_t)lut16(nib, t[0], t[1], t[2], t[3]);
+    const uint32_t hi = (uint32_t)lut16(nib, t[4], t[5], t[6], t[7]);
+    return (int)__byte_perm(lo, hi, 0x3210u | (hi_spread << 2));   // byte k from hi when bit 4 of code k is set
+}
+
+template <int R>
+__device__ __forceinline__ void q8_body_b5(const NraView& v, const int8_t* __restrict__ xq,
+                                           const float* __restrict__ sx, float* __restrict__ y, int row0, int nrows,
+                                           int gshift, int blk, const int8_t* __restrict__ xq2 = nullptr,
+                                           const float* __restrict__ sx2 = nullptr) {
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const int tl = threadIdx.x & 31;
+    const float lv = __ldg(atbl + tl);                         // 32 levels: one per lane
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    uint32_t t[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) t[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[32 + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int il0 = (blk * (blockDim.x / 32) + threadIdx.x / 32) * R, lane = tl;
+    if (il0 >= nrows) return;
+    const uint32_t* row[R];
+    const uint32_t* mods[R];
+#pragma unroll
+    for (int e = 0; e < R; ++e) {
+        const int i = row0 + min(il0 + e, nrows - 1);   // rows past the range repeat the last one (not written)
+        row[e] = v.words + (size_t)i * v.wpr;
+        mods[e] = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    }
+    const int NU = v.cols / 128;                               // 4-block units per row
+    float acc[R];
+#pragma unroll
+    for (int e = 0; e < R; ++e) acc[e] = 0.f;
+    for (int u = lane; u < NU; u += 32) {
+        uint32_t w[R][20];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {                       // all R rows' loads issued before any decoding
+            const uint4* wp = reinterpret_cast<const uint4*>(row[rr] + (size_t)u * 20);
+#pragma unroll
+            for (int e = 0; e < 5; ++e) {
+                const uint4 q = __ldg(wp + e);
+                w[rr][4 * e] = q.x; w[rr][4 * e + 1] = q.y; w[rr][4 * e + 2] = q.z; w[rr][4 * e + 3] = q.w;
+            }
+        }
+        const int4* xp = reinterpret_cast<const int4*>(xq + (size_t)u * 128);
+#pragma unroll
+        for (int bb = 0; bb < 4; ++bb) {
+            const int4 xa = __ldg(xp + 2 * bb), xb = __ldg(xp + 2 * bb + 1);
+            const int xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const int b = 4 * u + bb;
+            const float s = __ldg(sx + b);
+            int ys[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float s2 = 0.f;
+            if (xq2) {   // residual activations (ATSE_DECODE_Q8_RES=1)
+                const int4* yp = reinterpret_cast<const int4*>(xq2 + (size_t)u * 128);
+                const int4 ya = __ldg(yp + 2 * bb), yb = __ldg(yp + 2 * bb + 1);
+                ys[0] = ya.x; ys[1] = ya.y; ys[2] = ya.z; ys[3] = ya.w;
+                ys[4] = yb.x; ys[5] = yb.y; ys[6] = yb.z; ys[7] = yb.w;
+                s2 = __ldg(sx2 + b);
+            }
+            const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                int isum = 0, i2 = 0;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {                  // 8 codes = 40 bits at bit 160 bb + 40 e
+                    const int bit = 160 * bb + 40 * e, wi = bit >> 5, off = bit & 31;
+                    const uint64_t win = ((uint64_t)w[rr][wi] | ((uint64_t)w[rr][wi + 1] << 32)) >> off;
+                    uint32_t n0 = 0, n1 = 0, h0 = 0, h1 = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t c0 = (uint32_t)(win >> (5 * k)) & 31u, c1 = (uint32_t)(win >> (5 * k + 20)) & 31u;
+                        n0 |= (c0 & 15u) << (4 * k); h0 |= (c0 >> 4) << (4 * k);
+                        n1 |= (c1 & 15u) << (4 * k); h1 |= (c1 >> 4) << (4 * k);
+                    }
+                    const int la = lut32(n0, h0, t), lb = lut32(n1, h1, t);
+                    isum = __dp4a(la, xs[2 * e], isum);
+                    isum = __dp4a(lb, xs[2 * e + 1], isum);
+                    if (xq2) {
+                        i2 = __dp4a(la, ys[2 * e], i2);
+                        i2 = __dp4a(lb, ys[2 * e + 1], i2);
+                    }
+                }
+                const float mm = ssfg ? mt[getbits(mods[rr], gi, 4)] : 1.f;
+                if (xq2) acc[rr] += mm * (s * (float)isum + s2 * (float)i2);
+                else acc[rr] += (mm * s) * (float)isum;
+            }
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < R; ++e) {
+        float a = acc[e];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (lane == 0 && il0 + e < nrows) y[il0 + e] = r[row0 + il0 + e] * tphi * a;
+    }
+}
+
+// Planar b5 (NraView::planar): the b4 body plus one bit-4 word per 32-block and row. Per 4 codes: two lut16 (entries
+// 0-15 / 16-31 of the 32-entry int8 table) and a byte select on the codes' bit 4 (lut32). The per-block integer sums
+// equal the packed-b5 kernel's; lanes own blocks b, b + 32, ... (as b4) instead of 4 consecutive blocks, so the f32
+// summation order differs (checked against the same exact emulation as every q8 kernel).
+__device__ __forceinline__ uint32_t spread4(uint32_t x) {   // bits 0..3 -> bits 0, 4, 8, 12
+    return (x & 1u) | ((x & 2u) << 3) | ((x & 4u) << 6) | ((x & 8u) << 9);
+}
+
+__device__ __forceinline__ void q8_body_p5(const NraView& v, const int8_t* __restrict__ xq,
+                                           const float* __restrict__ sx, float* __restrict__ y, int row0, int nrows,
+                                           int gshift, int blk, const int8_t* __restrict__ xq2 = nullptr,
+                                           const float* __restrict__ sx2 = nullptr, bool tres = false) {
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const int tl = threadIdx.x & 31;
+    const float lv = __ldg(atbl + tl);
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    uint32_t t[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) t[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    uint32_t tr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const float t2 = tres ? table_residual<32>(lv, tphi, q8l, tr) : 0.f;
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[32 + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int il = blk * (blockDim.x / 32) + threadIdx.x / 32, lane = tl;
+    if (il >= nrows) return;
+    const int i = row0 + il;
+    const uint32_t* rowp = v.words + (size_t)i * v.wpr;
+    const uint32_t* hip = rowp + v.cols / 8;
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    const int KB = v.cols / 32;
+    float acc = 0.f, accr = 0.f;
+#pragma unroll 4
+    for (int b = lane; b < KB; b += 32) {
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(rowp + b * 4));
+        const uint32_t hb = __ldg(hip + b);
+        const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32));
+        const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32 + 16));
+        const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+        const int xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        int l[8];
+        int isum = 0;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {   // codes 4g .. 4g + 3 of the block
+            const uint32_t nib = g & 1 ? qw[g >> 1] >> 16 : qw[g >> 1];
+            l[g] = lut32(nib, spread4((hb >> (4 * g)) & 15u), t);
+            isum = __dp4a(l[g], xs[g], isum);
+        }
+        const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+        const float mm = ssfg ? mt[getbits(mods, gi, 4)] : 1.f;
+        if (xq2) {   // residual activations (ATSE_DECODE_Q8_RES=1)
+            const int4 ya = __ldg(reinterpret_cast<const int4*>(xq2 + (size_t)b * 32));
+            const int4 yb = __ldg(reinterpret_cast<const int4*>(xq2 + (size_t)b * 32 + 16));
+            const int ys[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+            int i2 = 0;
+#pragma unroll
+            for (int g = 0; g < 8; ++g) i2 = __dp4a(l[g], ys[g], i2);
+            acc += mm * (__ldg(sx + b) * (float)isum + __ldg(sx2 + b) * (float)i2);
+            if (tres) {   // residual level table: phir8 * xq1
+                int ir = 0;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t nib = g & 1 ? qw[g >> 1] >> 16 : qw[g >> 1];
+                    ir = __dp4a(lut32(nib, spread4((hb >> (4 * g)) & 15u), tr), xs[g], ir);
+                }
+                accr += mm * __ldg(sx + b) * (float)ir;
+            }
+        } else {
+            acc += (mm * __ldg(sx + b)) * (float)isum;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        acc += __shfl_xor_sync(0xffffffff, acc, o);
+        accr += __shfl_xor_sync(0xffffffff, accr, o);
+    }
+    if (lane == 0) y[il] = r[i] * (tphi * acc + t2 * accr);
+}
+
+__global__ void __launch_bounds__(128) k_nra_q8_gemv_p5(NraView v, const int8_t* __restrict__ xq,
+                                                       const float* __restrict__ sx, float* __restrict__ y, int row0,
+                                                       int nrows, int gshift, const int8_t* xq2 = nullptr,
+                                                       const float* sx2 = nullptr, bool tres = false) {
+    q8_body_p5(v, xq, sx, y, row0, nrows, gshift, blockIdx.x, xq2, sx2, tres);
+}
+
+template <int R>
+__global__ void __launch_bounds__(128) k_nra_q8_gemv(NraView v, const int8_t* __restrict__ xq,
+                                                    const float* __restrict__ sx, float* __restrict__ y, int row0,
+                                                    int nrows, int gshift, const int8_t* xq2 = nullptr,
+                                                    const float* sx2 = nullptr, bool tres = false) {
+    q8_body_b4<R>(v, xq, sx, y, row0, nrows, gshift, blockIdx.x, xq2, sx2, tres);
+}
+
+template <int R>
+__global__ void __launch_bounds__(128) k_nra_q8_gemv_b5(NraView v, const int8_t* __restrict__ xq,
+                                                       const float* __restrict__ sx, float* __restrict__ y, int row0,
+                                                       int nrows, int gshift, const int8_t* xq2 = nullptr,
+                                                       const float* sx2 = nullptr) {
+    q8_body_b5<R>(v, xq, sx, y, row0, nrows, gshift, blockIdx.x, xq2, sx2);
+}
+
+// ---- Gen 1 (opt-in ATSE_DECODE_Q8_RES=1): residual int8 activations for the q8 decode GEMVs ------------------------
+// v = x * c per 32-block: xq1 = rn(v / s1), s1 = amax|v| / 127 (as k_mmq_xq), then the remainder r = v - s1 * xq1 is
+// quantized the same way (xq2, s2 = amax|r| / 127, about s1 / 254). The GEMVs add s2 * sum phi8 * xq2 to each block's
+// s1 * sum phi8 * xq1 (two dp4a per expanded weight word; weights read once), so the activation error drops ~127x and
+// what remains is the int8 level table. Scratch per linear (16-byte aligned, k % 128 == 0):
+//   xq1 [k] int8 | s1 [k/32] f32 | xq2 [k] int8 | s2 [k/32] f32   (the first half is the plain q8 layout)
+// ATSE_DECODE_Q8_RES=2 also splits the int8 level table: phi ~= t1 * phi8 + t2 * phir8 (phir8 = rn((phi - t1 * phi8)
+// / t2), t2 = max|phi - t1 * phi8| / 127); the b4 and planar-b5 bodies add t2 * sum phir8 * xq1 (third dp4a; the
+// phir8 * xq2 term, ~1/127^2, is dropped). Packed b5 and the int8 head use the activation residual only.
+// 2026-11-30: acc + p * q exactly as the m = 1 q8 GEMVs compile it, so the multi-token kernels stay bit-identical per
+// token: two roundings (multiply, then add) on sm_80+ (sm_120 SASS: FMUL, FMUL, FADD), one fused multiply-add on sm_75.
+__device__ __forceinline__ float q8_mt_acc(float acc, float p, float q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __fadd_rn(acc, __fmul_rn(p, q));
+#else
+    return __fmaf_rn(p, q, acc);
+#endif
+}
+// ---- Gen 1 Track 2.1 (2026-11-27, speculative-decoding verify step): multi-token q8 GEMV, M = 2..8 tokens ---------
+// UNTESTED (written for the 11-28 session). One row per warp; each weight block is loaded and expanded once and used
+// for all M tokens. Per token the arithmetic and order are exactly those of the m = 1 kernels (q8_body_b4<1> /
+// q8_body_p5 without residuals): the same table prologue, lane-owned blocks b = lane, lane + 32, ..., the same dp4a
+// sequence, acc += (mm * s) * isum, the same xor-shuffle reduction and y = r * (tphi * a + 0 * 0). So token t's
+// output is bit-identical to an m = 1 launch on token t's activations (the property the verify step relies on).
+// Activations: the MMQ layout of nra_mmq_quant with m rows: xq [M, K] int8, then s [M, K/32] f32.
+// y: [M, nrows] (row range row0 .. row0 + nrows).
+template <int M, bool P5>
+__global__ void __launch_bounds__(128) k_nra_q8_gemv_mt(NraView v, const int8_t* __restrict__ xq,
+                                                       const float* __restrict__ sx, float* __restrict__ y, int row0,
+                                                       int nrows, int gshift, int m) {
+    constexpr int NT = P5 ? 32 : 16;
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const int tl = threadIdx.x & 31;
+    const float lv = tl < NT ? __ldg(atbl + tl) : 0.f;
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = tl < NT && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    uint32_t t[8];
+#pragma unroll
+    for (int w = 0; w < NT / 4; ++w) t[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[NT + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int il = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = tl;
+    if (il >= nrows) return;
+    const int i = row0 + il;
+    const int K = v.cols, KB = K / 32;
+    const uint32_t* rowp = v.words + (size_t)i * v.wpr;
+    const uint32_t* hip = rowp + K / 8;   // P5: the bit-4 plane
+    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    float acc[M];
+#pragma unroll
+    for (int e = 0; e < M; ++e) acc[e] = 0.f;
+#pragma unroll 4
+    for (int b = lane; b < KB; b += 32) {
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(rowp + b * 4));
+        int l[8];
+        if constexpr (P5) {
+            const uint32_t hb = __ldg(hip + b);
+            const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t nib = g & 1 ? qw[g >> 1] >> 16 : qw[g >> 1];
+                l[g] = lut32(nib, spread4((hb >> (4 * g)) & 15u), t);
+            }
+        } else {
+            l[0] = lut16(q.x, t[0], t[1], t[2], t[3]); l[1] = lut16(q.x >> 16, t[0], t[1], t[2], t[3]);
+            l[2] = lut16(q.y, t[0], t[1], t[2], t[3]); l[3] = lut16(q.y >> 16, t[0], t[1], t[2], t[3]);
+            l[4] = lut16(q.z, t[0], t[1], t[2], t[3]); l[5] = lut16(q.z >> 16, t[0], t[1], t[2], t[3]);
+            l[6] = lut16(q.w, t[0], t[1], t[2], t[3]); l[7] = lut16(q.w >> 16, t[0], t[1], t[2], t[3]);
+        }
+        const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+        const float mm = ssfg ? mt[getbits(mods, gi, 4)] : 1.f;
+#pragma unroll
+        for (int e = 0; e < M; ++e) {
+            if (e >= m) break;
+            const int8_t* xt = xq + (size_t)e * K;
+            const int4 xa = __ldg(reinterpret_cast<const int4*>(xt + (size_t)b * 32));
+            const int4 xb = __ldg(reinterpret_cast<const int4*>(xt + (size_t)b * 32 + 16));
+            const float s = __ldg(sx + (size_t)e * KB + b);
+            int isum = __dp4a(l[0], xa.x, 0);
+            isum = __dp4a(l[1], xa.y, isum);
+            isum = __dp4a(l[2], xa.z, isum);
+            isum = __dp4a(l[3], xa.w, isum);
+            isum = __dp4a(l[4], xb.x, isum);
+            isum = __dp4a(l[5], xb.y, isum);
+            isum = __dp4a(l[6], xb.z, isum);
+            isum = __dp4a(l[7], xb.w, isum);
+            // the m = 1 kernel's rounding per architecture (q8_mt_acc; 2026-11-30 fix)
+            acc[e] = q8_mt_acc(acc[e], __fmul_rn(mm, s), (float)isum);
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < M; ++e) {
+        if (e >= m) break;
+        float a = acc[e], ar = 0.f;
+        for (int o = 16; o > 0; o >>= 1) {
+            a += __shfl_xor_sync(0xffffffff, a, o);
+            ar += __shfl_xor_sync(0xffffffff, ar, o);
+        }
+        const float t2 = 0.f;
+        if (lane == 0) y[(size_t)e * nrows + il] = r[i] * (tphi * a + t2 * ar);
+    }
+}
+
+}  // namespace
+// Per-call override of ATSE_DECODE_Q8_RES (atse_cuda_q8_res_override; -1 = use the variable). Host-side state read
+// when a q8 kernel is launched (or captured), so the engine can enable the residual for some linear roles only.
+int atse_q8_res_override_level = -1;
+int atse_mmq_res_override_on = -1;   // Gen 1 (2026-11-26): per-call MMQ residual-table override, see mmq_res_table
+int atse_mmq_actres_override_on = -1;   // Gen 1 (2026-11-27): per-call MMQ residual-activation override
+int atse_mmq_kernel_override = -1;   // 2026-11-30 (MMQ rewrite step 1): per-call mmq_wm_choice override, tests only
+namespace {
+int q8_res_choice() {
+    static const int r = [] {
+        const char* e = getenv("ATSE_DECODE_Q8_RES");
+        return e && e[0] == '2' ? 2 : (e && e[0] == '1' ? 1 : 0);
+    }();
+    return atse_q8_res_override_level >= 0 ? atse_q8_res_override_level : r;
+}
+
+
+__device__ __forceinline__ void xq_res_one(float v, bool ok, int8_t* xq, float* sx, int8_t* xq2, float* sx2, int e) {
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s1 = a / 127.f;
+    const int q1 = s1 > 0.f ? __float2int_rn(v / s1) : 0;
+    const float rres = v - s1 * (float)q1;
+    float a2 = fabsf(rres);
+    for (int o = 16; o > 0; o >>= 1) a2 = fmaxf(a2, __shfl_xor_sync(0xffffffff, a2, o));
+    const float s2 = a2 / 127.f;
+    if (ok) {
+        xq[e] = (int8_t)q1;
+        xq2[e] = (int8_t)(s2 > 0.f ? __float2int_rn(rres / s2) : 0);
+        if ((threadIdx.x & 31) == 0) { sx[e >> 5] = s1; sx2[e >> 5] = s2; }
+    }
+}
+
+__global__ void k_xq_res(const float* __restrict__ x, const float* __restrict__ c, int8_t* __restrict__ base, int K) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;   // one warp = one 32-block
+    const bool ok = e < K;
+    const float v = ok ? __ldg(x + e) * __ldg(c + e) : 0.f;
+    int8_t* xq = base;
+    float* sx = reinterpret_cast<float*>(base + K);
+    int8_t* xq2 = base + K + K / 8;
+    float* sx2 = reinterpret_cast<float*>(xq2 + K);
+    xq_res_one(v, ok, xq, sx, xq2, sx2, e);
+}
+
+// ---- Gen 1 D3 (opt-in ATSE_DECODE_FUSE=1 with ATSE_DECODE=q8): projections sharing x in two launches -------------
+// q/k/v (or gate/up) of one layer are separate NRA tensors, each with its own column scales c, so they cannot be
+// one matrix. Here one launch quantizes x * c_p for every part (grid.y = part; same arithmetic as k_mmq_xq), and one
+// GEMV launch covers the rows of all parts: CTA b belongs to the part whose block range contains b (every part's
+// row count is a multiple of the 4 rows per CTA, checked by the entry point), and runs the unchanged single-part body,
+// so each output is bit-identical to the separate launches. Removes 2 * (parts - 1) launches and the tails of the
+// small k / v GEMVs.
+constexpr int Q8_MAX_PARTS = 3;
+struct Q8Parts {
+    NraView v[Q8_MAX_PARTS];
+    const int8_t* xq[Q8_MAX_PARTS];
+    float* y[Q8_MAX_PARTS];
+    int blk0[Q8_MAX_PARTS + 1];   // first CTA of each part
+    int gshift[Q8_MAX_PARTS];
+    int n;
+};
+
+__global__ void k_mmq_xq_parts(const float* __restrict__ x, Q8Parts P, int K, int res) {
+    const int p = blockIdx.y;
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const float* c = P.v[p].aux + P.v[p].rows;
+    int8_t* xq = const_cast<int8_t*>(P.xq[p]);
+    float* sx = reinterpret_cast<float*>(xq + K);
+    if (res) {   // residual layout (see q8_res_choice)
+        const float vr = e < K ? __ldg(x + e) * __ldg(c + e) : 0.f;
+        int8_t* xq2 = xq + K + K / 8;
+        xq_res_one(vr, e < K, xq, sx, xq2, reinterpret_cast<float*>(xq2 + K), e);
+        return;
+    }
+    const float v = e < K ? __ldg(x + e) * __ldg(c + e) : 0.f;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s = a / 127.f;
+    if (e < K) {
+        xq[e] = (int8_t)__float2int_rn(s > 0.f ? v / s : 0.f);
+        if ((threadIdx.x & 31) == 0) sx[e >> 5] = s;
+    }
+}
+
+template <int B, int R>
+__global__ void __launch_bounds__(128) k_nra_q8_gemv_parts(Q8Parts P, int K, int res) {
+    int p = 0;
+    while (p + 1 < P.n && (int)blockIdx.x >= P.blk0[p + 1]) ++p;
+    const int8_t* xq = P.xq[p];
+    const float* sx = reinterpret_cast<const float*>(xq + K);
+    const int8_t* xq2 = res ? xq + K + K / 8 : nullptr;
+    const float* sx2 = res ? reinterpret_cast<const float*>(xq2 + K) : nullptr;
+    if (B == 6 || (B == 7 && P.v[p].planar))   // B = 7 (mixed specs): the body is chosen per part (uniform per CTA)
+        q8_body_p5(P.v[p], xq, sx, P.y[p], 0, P.v[p].rows, P.gshift[p], blockIdx.x - P.blk0[p], xq2, sx2, res == 2);
+    else if (B == 5) q8_body_b5<R>(P.v[p], xq, sx, P.y[p], 0, P.v[p].rows, P.gshift[p], blockIdx.x - P.blk0[p], xq2, sx2);
+    else q8_body_b4<1>(P.v[p], xq, sx, P.y[p], 0, P.v[p].rows, P.gshift[p], blockIdx.x - P.blk0[p], xq2, sx2, res == 2);
+}
+
+// Rows per warp of k_nra_q8_gemv: ATSE_DECODE_Q8_R = 1 | 2 | 4 (default 1). Read once per process (A/B runs).
+int q8_rows_choice() {
+    static const int r = [] {
+        const char* s = getenv("ATSE_DECODE_Q8_R");
+        if (s && s[0] == '2') return 2;
+        if (s && s[0] == '4') return 4;
+        return 1;
+    }();
+    return r;
+}
+
+// ---- Gen 1 (after Phase 4): vectorized SBE kernels -------------------------------------------
+// SBE: w_ij = c_j * sum_t alpha_it * s_ijt, s in {-1, +1} (bit 1 = +1), planes K x rows x cols/32.
+//   y_i = sum_t alpha_it * sum_j s_ijt * (c_j * x_j)
+// Lanes take the 32 consecutive columns of one plane word (coalesced c / x loads). Each lane
+// first loads 32 consecutive words of every plane (coalesced, 128 bytes per plane), then the
+// warp walks them with __shfl_sync, so the plane words are read once per row with full
+// coalescing. Per weight and plane: one shift / and, one sign xor, one add; the alpha
+// multiplies happen once per row and plane (lane-local, before the single warp reduction).
+// The summation order differs from the canonical per-element order (c_j * sum_t(+-alpha_t)),
+// so results agree with the CPU product within the floating-point bound, not bit for bit.
+// The dequant kernel keeps the canonical order exactly (bit-identical bf16, as v3 dequant).
+// ATSE_NRA_KERNEL=generic restores the per-element generic SBE kernels for A/B runs.
+__device__ __forceinline__ float sbe_signed(float val, uint32_t word, int lane) {
+    // bit 1 -> +val, bit 0 -> -val
+    return __int_as_float(__float_as_int(val) ^ static_cast<int>(((~word >> lane) & 1u) << 31));
+}
+
+// XC = true: x already holds c_j * x_j (single token, k_nra_xc scratch); otherwise c is applied here.
+template <int KP, int MT, bool XC>
+__global__ void k_sbe_gemv(NraView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    const int warps = blockDim.x / 32;
+    const int i = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int K = v.cols, W = v.wpr;
+    const float* c = v.aux;
+    const float* alpha = v.aux + K + (size_t)i * KP;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT][KP];
+#pragma unroll
+        for (int tk = 0; tk < MT; ++tk)
+#pragma unroll
+            for (int t = 0; t < KP; ++t) acc[tk][t] = 0.f;
+        for (int wb = 0; wb < W; wb += 32) {
+            const int nw = W - wb < 32 ? W - wb : 32;   // warp-uniform
+            uint32_t pw[KP];
+#pragma unroll
+            for (int t = 0; t < KP; ++t)
+                pw[t] = lane < nw ? __ldg(v.words + ((size_t)t * v.rows + i) * W + wb + lane) : 0u;
+            for (int ww = 0; ww < nw; ++ww) {
+                const int j = (wb + ww) * 32 + lane;
+                uint32_t word[KP];
+#pragma unroll
+                for (int t = 0; t < KP; ++t) word[t] = __shfl_sync(0xffffffff, pw[t], ww);
+                const float cj = XC ? 1.f : __ldg(c + j);
+#pragma unroll
+                for (int tk = 0; tk < MT; ++tk) {
+                    if (m0 + tk < m_total) {
+                        const float xv = __ldg(x + (uint64_t)(m0 + tk) * K + j);
+                        const float xcj = XC ? xv : cj * xv;
+#pragma unroll
+                        for (int t = 0; t < KP; ++t) acc[tk][t] += sbe_signed(xcj, word[t], lane);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int tk = 0; tk < MT; ++tk) {
+            float a = 0.f;
+#pragma unroll
+            for (int t = 0; t < KP; ++t) a += alpha[t] * acc[tk][t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + tk < m_total) y[(uint64_t)(m0 + tk) * v.rows + i] = a;
+        }
+    }
+}
+
+// 8 consecutive columns per thread; canonical order (lv = sum_t +-alpha_t from 0, then c_j * lv).
+template <int KP>
+__global__ void k_sbe_dequant_vec(NraView v, __nv_bfloat16* __restrict__ out, int row0, int nrows) {
+    const int c8 = v.cols / 8;
+    const uint64_t n8 = (uint64_t)nrows * c8;
+    const float* c = v.aux;
+    for (uint64_t e = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; e < n8; e += (uint64_t)gridDim.x * blockDim.x) {
+        const int li = (int)(e / c8), c0 = (int)(e % c8) * 8, i = row0 + li;
+        const float* alpha = v.aux + v.cols + (size_t)i * KP;
+        uint32_t bits8[KP];
+        float al[KP];
+#pragma unroll
+        for (int t = 0; t < KP; ++t) {
+            bits8[t] = v.words[((size_t)t * v.rows + i) * v.wpr + (c0 >> 5)] >> (c0 & 31);
+            al[t] = alpha[t];
+        }
+        __align__(16) __nv_bfloat16 o[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            float lv = 0.f;
+#pragma unroll
+            for (int t = 0; t < KP; ++t) lv += ((bits8[t] >> u) & 1u) ? al[t] : -al[t];
+            o[u] = __float2bfloat16(c[c0 + u] * lv);
+        }
+        *reinterpret_cast<uint4*>(out + (uint64_t)li * v.cols + c0) = *reinterpret_cast<const uint4*>(o);
+    }
+}
+
+bool sbe_fast_ok(const NraView& v) { return v.kind == NRA_SBE && v.bits >= 1 && v.bits <= 4 && nra_kernel_choice() != 0; }
+
+template <int MT, bool XC>
+void launch_sbe_gemv(const NraView& v, cudaStream_t st, const float* x, float* y, int m) {
+    const int warps = 4;
+    const dim3 grid((v.rows + warps - 1) / warps);
+    if (v.bits == 1) k_sbe_gemv<1, MT, XC><<<grid, warps * 32, 0, st>>>(v, x, y, m);
+    else if (v.bits == 2) k_sbe_gemv<2, MT, XC><<<grid, warps * 32, 0, st>>>(v, x, y, m);
+    else if (v.bits == 3) k_sbe_gemv<3, MT, XC><<<grid, warps * 32, 0, st>>>(v, x, y, m);
+    else k_sbe_gemv<4, MT, XC><<<grid, warps * 32, 0, st>>>(v, x, y, m);
+}
+
+void launch_sbe_dequant(const NraView& v, cudaStream_t st, __nv_bfloat16* o, int row0, int nrows) {
+    const uint64_t n8 = (uint64_t)nrows * (v.cols / 8);
+    const unsigned g8 = (unsigned)((n8 + 255) / 256 < 65535 * 8 ? (n8 + 255) / 256 : 65535 * 8);
+    if (v.bits == 1) k_sbe_dequant_vec<1><<<g8, 256, 0, st>>>(v, o, row0, nrows);
+    else if (v.bits == 2) k_sbe_dequant_vec<2><<<g8, 256, 0, st>>>(v, o, row0, nrows);
+    else if (v.bits == 3) k_sbe_dequant_vec<3><<<g8, 256, 0, st>>>(v, o, row0, nrows);
+    else k_sbe_dequant_vec<4><<<g8, 256, 0, st>>>(v, o, row0, nrows);
+}
+
+// ---- Gen 1 prefill (opt-in ATSE_PREFILL=mmq): MMQ-style int8 tensor-core GEMM for SSF / SSFG b4 ---------------
+// Design: docs/nra/PREFILL_MMQ_DESIGN.md (after llama.cpp ggml-cuda/mmq.cuh). APPROXIMATE, like v7 (same scheme):
+//   y[t, i] = r_i * t_phi * sum_b m_ig(b) * s[t, b] * sum_{j in b} phi8[q_ij] * xq[t, j]
+// with xq / s the int8 quantization of xc = x * c per 32-block of each token (s = amax / 127, round to nearest
+// even), phi8 = round(phi / t_phi), t_phi = max|phi| / 127, m_ig the SSFG modifier of the block's group (1 for SSF).
+// 1) k_mmq_xq: x [M, K] f32 -> xq [M, K] int8 + s [M, K/32] f32 (once per linear: c is per weight matrix).
+// 2) k_nra_mmq_b4: block tile MMQ_BM weight rows x MMQ_BN tokens, 4 warps (16 rows x MMQ_BN tokens each), K in
+//    stages of 128. Per stage the 4-bit codes are expanded to int8 in shared memory through the 16-entry int8 table
+//    (__byte_perm, lut16: llama.cpp's get_int_from_table_16), the activation tile is copied as is, and each 32-block
+//    is one int8 MMA m16n8k32 per 8 tokens (sm_80+), or the same products with dp4a in the same fragment layout
+//    (sm_75 and older). The int32 result of each 32-block is scaled at once by m_ig(b) * s[t, b] and accumulated in
+//    f32 (llama.cpp: int32 never spans more than one 32-block); r_i * t_phi is applied when y is written.
+// Requirements (checked by the entry point): bits 4, kind SSF / SSFG, K % 128 == 0, SSFG group % 32 == 0.
+// Shared-memory rows are 36 words (144 bytes, = 4 mod 32 words) so the fragment loads are bank-conflict free.
+// NOT YET RUN OR TESTED (written 2026-11-24 on request, without testing).
+constexpr int MMQ_BM = 64, MMQ_BN = 64, MMQ_KS = 128, MMQ_LDS = MMQ_KS / 4 + 4, MMQ_THREADS = 128;
+
+__global__ void k_mmq_xq(const float* __restrict__ x, const float* __restrict__ c, int8_t* __restrict__ xq,
+                         float* __restrict__ sx, int64_t total, int K) {
+    const int64_t e = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;   // one warp = one 32-block (K % 32 == 0)
+    const float v = e < total ? __ldg(x + e) * __ldg(c + (int)(e % K)) : 0.f;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s = a / 127.f;
+    if (e < total) {
+        xq[e] = (int8_t)__float2int_rn(s > 0.f ? v / s : 0.f);
+        if ((threadIdx.x & 31) == 0) sx[e >> 5] = s;
+    }
+}
+
+// 2026-11-29 (ATSE_MMQ_A128=1): one int8 scale per 128-K block (one warp, 4 values per lane), written into the four
+// 32-block slots so the layout [M, K / 32] stays (every MMQ kernel reads it unchanged).
+__global__ void k_mmq_xq128(const float* __restrict__ x, const float* __restrict__ c, int8_t* __restrict__ xq,
+                            float* __restrict__ sx, int64_t total, int K) {
+    const int64_t blk = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;   // 128-block index
+    const int lane = threadIdx.x & 31;
+    const int64_t e0 = blk * 128 + lane * 4;
+    float v[4];
+    float a = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int64_t e = e0 + j;
+        v[j] = e < total ? __ldg(x + e) * __ldg(c + (int)(e % K)) : 0.f;
+        a = fmaxf(a, fabsf(v[j]));
+    }
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s = a / 127.f;
+    if (e0 < total) {
+        char4 q;
+        q.x = (signed char)__float2int_rn(s > 0.f ? v[0] / s : 0.f);
+        q.y = (signed char)__float2int_rn(s > 0.f ? v[1] / s : 0.f);
+        q.z = (signed char)__float2int_rn(s > 0.f ? v[2] / s : 0.f);
+        q.w = (signed char)__float2int_rn(s > 0.f ? v[3] / s : 0.f);
+        *reinterpret_cast<char4*>(xq + e0) = q;
+        if (lane < 4) sx[blk * 4 + lane] = s;
+    }
+}
+
+static bool mmq_a128() {
+    static const bool on = [] { const char* e = getenv("ATSE_MMQ_A128"); return e && e[0] == '1'; }();
+    return on;
+}
+
+__device__ __forceinline__ void mmq_mma_or_dp4a(const uint32_t* __restrict__ sa, const uint32_t* __restrict__ sb,
+                                                int g, int tid, int kb, int (&cv)[4]) {
+    // sa: this warp's 16 weight rows, sb: this n-tile's 8 tokens (both row-major int8, MMQ_LDS words per row).
+    // Fragment layout of mma.m16n8k32 (s8): a0 (row g, k 4tid..), a1 (row g+8), a2 / a3 (k + 16); b0 (token g, k 4tid..),
+    // b1 (k + 16); c0 / c1 (row g, tokens 2tid, 2tid+1), c2 / c3 (row g+8).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int w = kb * 8 + tid;
+    const uint32_t a0 = sa[g * MMQ_LDS + w], a1 = sa[(g + 8) * MMQ_LDS + w];
+    const uint32_t a2 = sa[g * MMQ_LDS + w + 4], a3 = sa[(g + 8) * MMQ_LDS + w + 4];
+    const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+    const int z = 0;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%10,%11,%12,%13};\n"
+                 : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+    const int base = kb * 8;
+    for (int e = 0; e < 4; ++e) {
+        const int row = g + (e >> 1) * 8, tok = tid * 2 + (e & 1);
+        int s = 0;
+        for (int u = 0; u < 8; ++u)
+            s = __dp4a((int)sa[row * MMQ_LDS + base + u], (int)sb[tok * MMQ_LDS + base + u], s);
+        cv[e] = s;
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(MMQ_THREADS)
+k_nra_mmq_b4(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
+             int M, int row0, int nrows) {
+    __shared__ uint32_t sA[MMQ_BM * MMQ_LDS];
+    __shared__ uint32_t sB[MMQ_BN * MMQ_LDS];
+    __shared__ float sWs[MMQ_BM][MMQ_KS / 32];
+    __shared__ float sSx[MMQ_BN][MMQ_KS / 32];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    // int8 level table in registers, as v7
+    float tmax = 0.f;
+    for (int e = 0; e < 16; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[4];
+    for (int w4 = 0; w4 < 4; ++w4) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + w4 * 4 + b) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w4] = p;
+    }
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[16 + threadIdx.x] : 1.f;
+
+    const int K = v.cols, KB = K / 32;
+    const int i0 = row0 + blockIdx.x * MMQ_BM;          // first weight row of this tile
+    const int iend = row0 + nrows;
+    const int t0 = blockIdx.y * MMQ_BN;                  // first token of this tile
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    float acc[MMQ_BN / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < MMQ_BN / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[nt][e] = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += MMQ_KS) {
+        __syncthreads();   // previous stage consumed (and mt written before the first stage reads it)
+        // weights: MMQ_BM rows x 16 code words (8 codes each) -> 2 int8 words each
+        for (int idx = threadIdx.x; idx < MMQ_BM * (MMQ_KS / 8); idx += MMQ_THREADS) {
+            const int rl = idx / (MMQ_KS / 8), wcol = idx % (MMQ_KS / 8), i = i0 + rl;
+            uint32_t lo = 0, hi = 0;
+            if (i < iend) {
+                const uint32_t q = __ldg(v.words + (size_t)i * v.wpr + (k0 >> 3) + wcol);
+                lo = (uint32_t)lut16(q, t[0], t[1], t[2], t[3]);
+                hi = (uint32_t)lut16(q >> 16, t[0], t[1], t[2], t[3]);
+            }
+            sA[rl * MMQ_LDS + wcol * 2] = lo;
+            sA[rl * MMQ_LDS + wcol * 2 + 1] = hi;
+        }
+        // per-row block scales (the modifier of each 32-block's group; 1 for SSF)
+        for (int idx = threadIdx.x; idx < MMQ_BM * (MMQ_KS / 32); idx += MMQ_THREADS) {
+            const int rl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), i = i0 + rl;
+            float s = 0.f;
+            if (i < iend) {
+                if (ssfg) {
+                    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+                    s = mt[getbits(mods, (k0 + b * 32) / v.group, 4)];
+                } else {
+                    s = 1.f;
+                }
+            }
+            sWs[rl][b] = s;
+        }
+        // activations: MMQ_BN tokens x 32 words, and their block scales
+        for (int idx = threadIdx.x; idx < MMQ_BN * (MMQ_KS / 4); idx += MMQ_THREADS) {
+            const int tl = idx / (MMQ_KS / 4), wcol = idx % (MMQ_KS / 4), tk = t0 + tl;
+            sB[tl * MMQ_LDS + wcol] =
+                tk < M ? __ldg(reinterpret_cast<const uint32_t*>(xq + (size_t)tk * K + k0) + wcol) : 0u;
+        }
+        for (int idx = threadIdx.x; idx < MMQ_BN * (MMQ_KS / 32); idx += MMQ_THREADS) {
+            const int tl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), tk = t0 + tl;
+            sSx[tl][b] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + b) : 0.f;
+        }
+        __syncthreads();
+        const uint32_t* sa = sA + warp * 16 * MMQ_LDS;
+#pragma unroll
+        for (int kb = 0; kb < MMQ_KS / 32; ++kb) {
+            const float wlo = sWs[warp * 16 + g][kb], whi = sWs[warp * 16 + g + 8][kb];
+#pragma unroll
+            for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+                int cv[4];
+                mmq_mma_or_dp4a(sa, sB + nt * 8 * MMQ_LDS, g, tid, kb, cv);
+                const float s0 = sSx[nt * 8 + tid * 2][kb], s1 = sSx[nt * 8 + tid * 2 + 1][kb];
+                acc[nt][0] += (float)cv[0] * wlo * s0;
+                acc[nt][1] += (float)cv[1] * wlo * s1;
+                acc[nt][2] += (float)cv[2] * whi * s0;
+                acc[nt][3] += (float)cv[3] * whi * s1;
+            }
+        }
+    }
+    // y is [M, nrows] row-major (the caller's part / row range)
+#pragma unroll
+    for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int i = i0 + warp * 16 + g + (e >> 1) * 8;
+            const int tk = t0 + nt * 8 + tid * 2 + (e & 1);
+            if (i < iend && tk < M) y[(size_t)tk * nrows + (i - row0)] = r[i] * tphi * acc[nt][e];
+        }
+    }
+}
+
+// MMQ variant (opt-in ATSE_MMQ_WM=2, A/B against the tested kernel above): each warp computes WM x 16 weight rows,
+// so every B (token) fragment loaded from shared memory feeds WM MMAs instead of one. 4 warps, tile 64*WM rows x
+// MMQ_BN tokens. Same arithmetic per output as k_nra_mmq_b4 (same int32 block sums, same scale order), so results
+// are bit-identical to it. Written 2026-11-24; tested on GPU 1 (dp4a branch) only until GPU 0 is free.
+// FOLD (ATSE_MMQ_WM=2f; only when every 128-K stage lies in one modifier group: SSF, or SSFG with group % 128 == 0):
+// the group modifier is constant over the stage's 4 blocks, so the int32 block sums are first accumulated with the
+// activation scale only (accs += cv * s_tb), and multiplied by the modifier once per stage. Not bit-identical to
+// FOLD = false (a different f32 rounding order); within the same emulation bound.
+template <int WM, bool FOLD>
+__global__ void __launch_bounds__(MMQ_THREADS)
+k_nra_mmq_b4w(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
+              int M, int row0, int nrows) {
+    constexpr int BM = 4 * 16 * WM;
+    __shared__ uint32_t sA[BM * MMQ_LDS];
+    __shared__ uint32_t sB[MMQ_BN * MMQ_LDS];
+    __shared__ float sWs[BM][MMQ_KS / 32];
+    __shared__ float sSx[MMQ_BN][MMQ_KS / 32];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    float tmax = 0.f;
+    for (int e = 0; e < 16; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[4];
+    for (int w4 = 0; w4 < 4; ++w4) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + w4 * 4 + b) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w4] = p;
+    }
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[16 + threadIdx.x] : 1.f;
+
+    const int K = v.cols, KB = K / 32;
+    const int i0 = row0 + blockIdx.x * BM;
+    const int iend = row0 + nrows;
+    const int t0 = blockIdx.y * MMQ_BN;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    float acc[WM][MMQ_BN / 8][4];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int nt = 0; nt < MMQ_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += MMQ_KS) {
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < BM * (MMQ_KS / 8); idx += MMQ_THREADS) {
+            const int rl = idx / (MMQ_KS / 8), wcol = idx % (MMQ_KS / 8), i = i0 + rl;
+            uint32_t lo = 0, hi = 0;
+            if (i < iend) {
+                const uint32_t q = __ldg(v.words + (size_t)i * v.wpr + (k0 >> 3) + wcol);
+                lo = (uint32_t)lut16(q, t[0], t[1], t[2], t[3]);
+                hi = (uint32_t)lut16(q >> 16, t[0], t[1], t[2], t[3]);
+            }
+            sA[rl * MMQ_LDS + wcol * 2] = lo;
+            sA[rl * MMQ_LDS + wcol * 2 + 1] = hi;
+        }
+        for (int idx = threadIdx.x; idx < BM * (MMQ_KS / 32); idx += MMQ_THREADS) {
+            const int rl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), i = i0 + rl;
+            float s = 0.f;
+            if (i < iend) {
+                if (ssfg) {
+                    const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+                    s = mt[getbits(mods, (k0 + b * 32) / v.group, 4)];
+                } else {
+                    s = 1.f;
+                }
+            }
+            sWs[rl][b] = s;
+        }
+        for (int idx = threadIdx.x; idx < MMQ_BN * (MMQ_KS / 4); idx += MMQ_THREADS) {
+            const int tl = idx / (MMQ_KS / 4), wcol = idx % (MMQ_KS / 4), tk = t0 + tl;
+            sB[tl * MMQ_LDS + wcol] =
+                tk < M ? __ldg(reinterpret_cast<const uint32_t*>(xq + (size_t)tk * K + k0) + wcol) : 0u;
+        }
+        for (int idx = threadIdx.x; idx < MMQ_BN * (MMQ_KS / 32); idx += MMQ_THREADS) {
+            const int tl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), tk = t0 + tl;
+            sSx[tl][b] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + b) : 0.f;
+        }
+        __syncthreads();
+        const int wr0 = warp * 16 * WM;   // this warp's first row in the tile
+        float accs[FOLD ? WM : 1][FOLD ? MMQ_BN / 8 : 1][4];
+        (void)accs;
+        if constexpr (FOLD) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a)
+#pragma unroll
+                for (int nt = 0; nt < MMQ_BN / 8; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) accs[a][nt][e] = 0.f;
+        }
+#pragma unroll
+        for (int kb = 0; kb < MMQ_KS / 32; ++kb) {
+            [[maybe_unused]] float wlo[WM], whi[WM];
+            if constexpr (!FOLD) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    wlo[a] = sWs[wr0 + a * 16 + g][kb];
+                    whi[a] = sWs[wr0 + a * 16 + g + 8][kb];
+                }
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const int w = kb * 8 + tid;
+            uint32_t af[WM][4];
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const uint32_t* sa = sA + (wr0 + a * 16) * MMQ_LDS;
+                af[a][0] = sa[g * MMQ_LDS + w];
+                af[a][1] = sa[(g + 8) * MMQ_LDS + w];
+                af[a][2] = sa[g * MMQ_LDS + w + 4];
+                af[a][3] = sa[(g + 8) * MMQ_LDS + w + 4];
+            }
+#endif
+#pragma unroll
+            for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+                const float s0 = sSx[nt * 8 + tid * 2][kb], s1 = sSx[nt * 8 + tid * 2 + 1][kb];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t* sb = sB + nt * 8 * MMQ_LDS;
+                const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                const int z = 0;
+#endif
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    int cv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%10,%11,%12,%13};\n"
+                                 : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                 : "r"(af[a][0]), "r"(af[a][1]), "r"(af[a][2]), "r"(af[a][3]), "r"(b0), "r"(b1),
+                                   "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+                    mmq_mma_or_dp4a(sA + (wr0 + a * 16) * MMQ_LDS, sB + nt * 8 * MMQ_LDS, g, tid, kb, cv);
+#endif
+                    if constexpr (FOLD) {
+                        accs[a][nt][0] += (float)cv[0] * s0;
+                        accs[a][nt][1] += (float)cv[1] * s1;
+                        accs[a][nt][2] += (float)cv[2] * s0;
+                        accs[a][nt][3] += (float)cv[3] * s1;
+                    } else {
+                        acc[a][nt][0] += (float)cv[0] * wlo[a] * s0;
+                        acc[a][nt][1] += (float)cv[1] * wlo[a] * s1;
+                        acc[a][nt][2] += (float)cv[2] * whi[a] * s0;
+                        acc[a][nt][3] += (float)cv[3] * whi[a] * s1;
+                    }
+                }
+            }
+        }
+        if constexpr (FOLD) {   // the stage's modifier (block 0's; equal for all 4 blocks by the FOLD condition)
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const float wl = sWs[wr0 + a * 16 + g][0], wh = sWs[wr0 + a * 16 + g + 8][0];
+#pragma unroll
+                for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+                    acc[a][nt][0] += accs[a][nt][0] * wl;
+                    acc[a][nt][1] += accs[a][nt][1] * wl;
+                    acc[a][nt][2] += accs[a][nt][2] * wh;
+                    acc[a][nt][3] += accs[a][nt][3] * wh;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < WM; ++a) {
+#pragma unroll
+        for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = i0 + warp * 16 * WM + a * 16 + g + (e >> 1) * 8;
+                const int tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < iend && tk < M) y[(size_t)tk * nrows + (i - row0)] = r[i] * tphi * acc[a][nt][e];
+            }
+        }
+    }
+}
+
+// Register-prefetch copy of k_nra_mmq_b4w (ATSE_MMQ_WM=2p / 2fp): the same arithmetic in the same order, so the
+// same results; only the global loads of stage k+1 are issued before stage k's MMAs. Written 2026-11-24; tested on
+// GPU 1 (dp4a) only until GPU 0 is free.
+template <int WM, bool FOLD>
+__global__ void __launch_bounds__(MMQ_THREADS)
+k_nra_mmq_b4p(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
+              int M, int row0, int nrows) {
+    constexpr int BM = 4 * 16 * WM;
+    __shared__ uint32_t sA[BM * MMQ_LDS];
+    __shared__ uint32_t sB[MMQ_BN * MMQ_LDS];
+    __shared__ float sWs[BM][MMQ_KS / 32];
+    __shared__ float sSx[MMQ_BN][MMQ_KS / 32];
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    float tmax = 0.f;
+    for (int e = 0; e < 16; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[4];
+    for (int w4 = 0; w4 < 4; ++w4) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + w4 * 4 + b) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w4] = p;
+    }
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[16 + threadIdx.x] : 1.f;
+
+    const int K = v.cols, KB = K / 32;
+    const int i0 = row0 + blockIdx.x * BM;
+    const int iend = row0 + nrows;
+    const int t0 = blockIdx.y * MMQ_BN;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    float acc[WM][MMQ_BN / 8][4];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int nt = 0; nt < MMQ_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+
+    // Register prefetch: the next stage's global data (raw code words, modifier indices, activation words and
+    // scales) is loaded into registers before the current stage is computed, so its latency overlaps the MMAs.
+    // Shared memory stays single-buffered; codes are expanded through lut16 when stored.
+    constexpr int NA = BM * (MMQ_KS / 8) / MMQ_THREADS;      // code words per thread
+    constexpr int NW = BM * (MMQ_KS / 32) / MMQ_THREADS;     // row block scales per thread
+    constexpr int NB = MMQ_BN * (MMQ_KS / 4) / MMQ_THREADS;  // activation words per thread
+    constexpr int NS = MMQ_BN * (MMQ_KS / 32) / MMQ_THREADS; // activation block scales per thread
+    static_assert(NA * MMQ_THREADS == BM * (MMQ_KS / 8) && NW * MMQ_THREADS == BM * (MMQ_KS / 32) &&
+                  NB * MMQ_THREADS == MMQ_BN * (MMQ_KS / 4) && NS * MMQ_THREADS == MMQ_BN * (MMQ_KS / 32),
+                  "tile sizes must divide evenly among the threads");
+    uint32_t rq[NA], rb[NB];
+    int rm[NW];
+    float rs[NS];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int u = 0; u < NA; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            const int rl = idx / (MMQ_KS / 8), wcol = idx % (MMQ_KS / 8), i = i0 + rl;
+            rq[u] = i < iend ? __ldg(v.words + (size_t)i * v.wpr + (k0 >> 3) + wcol) : 0u;
+        }
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            const int rl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), i = i0 + rl;
+            if (i >= iend) {
+                rm[u] = -1;                                   // scale 0 (row outside the range)
+            } else if (ssfg) {
+                const uint32_t* mods = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+                rm[u] = (int)getbits(mods, (k0 + b * 32) / v.group, 4);
+            } else {
+                rm[u] = 16;                                   // scale 1 (SSF)
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < NB; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            const int tl = idx / (MMQ_KS / 4), wcol = idx % (MMQ_KS / 4), tk = t0 + tl;
+            rb[u] = tk < M ? __ldg(reinterpret_cast<const uint32_t*>(xq + (size_t)tk * K + k0) + wcol) : 0u;
+        }
+#pragma unroll
+        for (int u = 0; u < NS; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            const int tl = idx / (MMQ_KS / 32), b = idx % (MMQ_KS / 32), tk = t0 + tl;
+            rs[u] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + b) : 0.f;
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int u = 0; u < NA; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            const int rl = idx / (MMQ_KS / 8), wcol = idx % (MMQ_KS / 8);
+            sA[rl * MMQ_LDS + wcol * 2] = (uint32_t)lut16(rq[u], t[0], t[1], t[2], t[3]);
+            sA[rl * MMQ_LDS + wcol * 2 + 1] = (uint32_t)lut16(rq[u] >> 16, t[0], t[1], t[2], t[3]);
+        }
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            sWs[idx / (MMQ_KS / 32)][idx % (MMQ_KS / 32)] = rm[u] < 0 ? 0.f : (rm[u] == 16 ? 1.f : mt[rm[u]]);
+        }
+#pragma unroll
+        for (int u = 0; u < NB; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            sB[(idx / (MMQ_KS / 4)) * MMQ_LDS + idx % (MMQ_KS / 4)] = rb[u];
+        }
+#pragma unroll
+        for (int u = 0; u < NS; ++u) {
+            const int idx = threadIdx.x + u * MMQ_THREADS;
+            sSx[idx / (MMQ_KS / 32)][idx % (MMQ_KS / 32)] = rs[u];
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += MMQ_KS) {
+        __syncthreads();   // previous stage consumed; mt visible
+        store();
+        if (k0 + MMQ_KS < K) fetch(k0 + MMQ_KS);   // in flight during this stage's MMAs
+        __syncthreads();
+        const int wr0 = warp * 16 * WM;   // this warp's first row in the tile
+        float accs[FOLD ? WM : 1][FOLD ? MMQ_BN / 8 : 1][4];
+        (void)accs;
+        if constexpr (FOLD) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a)
+#pragma unroll
+                for (int nt = 0; nt < MMQ_BN / 8; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) accs[a][nt][e] = 0.f;
+        }
+#pragma unroll
+        for (int kb = 0; kb < MMQ_KS / 32; ++kb) {
+            [[maybe_unused]] float wlo[WM], whi[WM];
+            if constexpr (!FOLD) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    wlo[a] = sWs[wr0 + a * 16 + g][kb];
+                    whi[a] = sWs[wr0 + a * 16 + g + 8][kb];
+                }
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const int w = kb * 8 + tid;
+            uint32_t af[WM][4];
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const uint32_t* sa = sA + (wr0 + a * 16) * MMQ_LDS;
+                af[a][0] = sa[g * MMQ_LDS + w];
+                af[a][1] = sa[(g + 8) * MMQ_LDS + w];
+                af[a][2] = sa[g * MMQ_LDS + w + 4];
+                af[a][3] = sa[(g + 8) * MMQ_LDS + w + 4];
+            }
+#endif
+#pragma unroll
+            for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+                const float s0 = sSx[nt * 8 + tid * 2][kb], s1 = sSx[nt * 8 + tid * 2 + 1][kb];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t* sb = sB + nt * 8 * MMQ_LDS;
+                const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                const int z = 0;
+#endif
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    int cv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%10,%11,%12,%13};\n"
+                                 : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                 : "r"(af[a][0]), "r"(af[a][1]), "r"(af[a][2]), "r"(af[a][3]), "r"(b0), "r"(b1),
+                                   "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+                    mmq_mma_or_dp4a(sA + (wr0 + a * 16) * MMQ_LDS, sB + nt * 8 * MMQ_LDS, g, tid, kb, cv);
+#endif
+                    if constexpr (FOLD) {
+                        accs[a][nt][0] += (float)cv[0] * s0;
+                        accs[a][nt][1] += (float)cv[1] * s1;
+                        accs[a][nt][2] += (float)cv[2] * s0;
+                        accs[a][nt][3] += (float)cv[3] * s1;
+                    } else {
+                        acc[a][nt][0] += (float)cv[0] * wlo[a] * s0;
+                        acc[a][nt][1] += (float)cv[1] * wlo[a] * s1;
+                        acc[a][nt][2] += (float)cv[2] * whi[a] * s0;
+                        acc[a][nt][3] += (float)cv[3] * whi[a] * s1;
+                    }
+                }
+            }
+        }
+        if constexpr (FOLD) {   // the stage's modifier (block 0's; equal for all 4 blocks by the FOLD condition)
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const float wl = sWs[wr0 + a * 16 + g][0], wh = sWs[wr0 + a * 16 + g + 8][0];
+#pragma unroll
+                for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+                    acc[a][nt][0] += accs[a][nt][0] * wl;
+                    acc[a][nt][1] += accs[a][nt][1] * wl;
+                    acc[a][nt][2] += accs[a][nt][2] * wh;
+                    acc[a][nt][3] += accs[a][nt][3] * wh;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < WM; ++a) {
+#pragma unroll
+        for (int nt = 0; nt < MMQ_BN / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = i0 + warp * 16 * WM + a * 16 + g + (e >> 1) * 8;
+                const int tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < iend && tk < M) y[(size_t)tk * nrows + (i - row0)] = r[i] * tphi * acc[a][nt][e];
+            }
+        }
+    }
+}
+
+// ---- Gen 1 (opt-in ATSE_MMQ_WM=2c): cp.async double-buffered MMQ, raw 4-bit codes in shared memory -------------------
+// As llama.cpp's mmq: each 128-column stage of the weight tile is copied RAW (4-bit codes, 64 bytes per row) and the
+// int8 activation tile is copied as is, both with 16-byte cp.async into one of two shared-memory stages; stage s + 1
+// is in flight while stage s is computed. The codes are expanded to int8 (lut16) only when the MMA A fragments are
+// loaded, so there is no expand-and-store pass. Per-row block scales (the SSFG modifier) come from global memory per
+// stage. Same per-element arithmetic and the same accumulation order as k_nra_mmq_b4w<WM, false> (non-folded).
+// Requires (entry point): bits 4, SSF / SSFG, K % 128 == 0, 16-byte aligned words / activations (K % 32 == 0).
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
+    const int n = valid ? 16 : 0;   // src-size 0: zero fill
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(n));
+#else
+    *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+
+constexpr int MMQC_LQ = MMQ_KS / 8 + 4;   // raw code words per shared row (16 + 4 pad)
+
+// P5 = true: planar b5 (NraView::planar; GPU kinds 9 / 10): the 4-bit plane has the b4 code layout, so the same raw
+// copy applies; each row's stage also copies its 4 bit-4 words (one 16-byte chunk), and the A fragments use the
+// 32-entry int8 table (lut32). Same per-element arithmetic as the scheme's emulation (b5 table).
+// SA = true (Gen 1, 2026-11-26, opt-in ATSE_MMQ_WM=2d): when the row scale is constant over the 128-K stage (SSF, or
+// SSFG with group % 128 == 0), each 32-K block adds cv * s_x into a stage accumulator and the row scale is applied
+// once per stage (cvt + FFMA per block instead of cvt + FMUL + FFMA). Same products; float summation order differs.
+// DG (Gen 1, 2026-11-26, timing diagnostic for examples/mmq_bench only, ATSE_MMQ_DIAG; results are WRONG):
+//   1 = no global loads after the first two stages (compute on stale tiles): the time without memory traffic;
+//   2 = the float epilogue replaced by an integer add per element: the time without the per-32 scaling;
+//   3 = both.
+// TR (Gen 1, 2026-11-26, opt-in ATSE_MMQ_RES=1): residual int8 level table. Each level phi_e = tphi * (q8_e + qr_e / 128)
+// with qr_e = rn(128 * (phi_e - tphi * q8_e) / tphi) (|qr| <= 64), i.e. the table step drops from tphi to tphi / 128.
+// A second IMMA with the residual fragments gives cvr; cv * 128 + cvr is the exact int32 dot product with the combined
+// table (|.| <= 66 M), so the float epilogue is unchanged and the output scale becomes tphi / 128.
+// TRL (with TR, opt-in ATSE_MMQ_RES_LOOP=a, sm_80+): row sub-tile outer, token tiles inner, so only one sub-tile's
+// main + residual fragments (8 registers) are live instead of all WM (16); the activation fragments are re-read per
+// sub-tile. Same products and the same per-element accumulation order.
+// TRL = 2 (ATSE_MMQ_RES_LOOP=s): as 1, and the main / residual int8 tables live in shared memory and are loaded into
+// registers only around their own fragment lookups, so one table is live at a time (b5: 8 instead of 16 registers).
+// A1 (2026-11-29, opt-in ATSE_MMQ_A128=1; needs a row scale constant over the stage): the activations carry one
+// scale per 128-K stage (k_mmq_xq128 writes it into the four 32-block slots), so the four MMAs of a stage add up in
+// int32 and the float epilogue runs once per stage instead of once per 32-block (MMQ_OPT_PHASE2: the per-32 epilogue
+// is ~25% of the kernel time). The activation rounding differs (128-wide blocks): a quality-checked mode.
+template <int WM, bool P5, bool SA = false, bool TF = false, int DG = 0, bool TR = false, int TRL = 0, bool AR = false,
+          bool A1 = false>
+__global__ void __launch_bounds__(MMQ_THREADS)
+k_nra_mmq_b4c(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
+              int M, int row0, int nrows) {
+    constexpr int BM = 4 * 16 * WM;
+    constexpr int NT = P5 ? 32 : 16;   // table entries
+    constexpr int BNK = (AR || A1) ? 32 : MMQ_BN;   // token tile (AR: 32, so both activation sets fit; A1: 32, so the int32
+                                                   // stage accumulators fit the registers without spills)
+    __shared__ __align__(16) uint32_t sQ[2][BM * MMQC_LQ];
+    __shared__ __align__(16) uint32_t sH[2][P5 ? BM * 4 : 4];
+    __shared__ __align__(16) uint32_t sB[2][BNK * MMQ_LDS];
+    __shared__ __align__(16) uint32_t sB2[AR ? 2 : 1][AR ? BNK * MMQ_LDS : 4];   // AR: residual activations q2
+    __shared__ __align__(16) float sSx[2][BNK][MMQ_KS / 32];
+    __shared__ float mt[16];
+    __shared__ uint32_t sTab[2][NT / 4];   // TRL == 2: main and residual int8 tables, re-read around their lookups
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    float tmax = 0.f;
+    for (int e = 0; e < NT; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[NT / 4];
+    for (int w4 = 0; w4 < NT / 4; ++w4) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + w4 * 4 + b) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w4] = p;
+    }
+    uint32_t tr[NT / 4];   // used only with TR (dead otherwise)
+    if constexpr (TR) {
+        for (int w4 = 0; w4 < NT / 4; ++w4) {
+            uint32_t p = 0;
+            for (int b = 0; b < 4; ++b) {
+                const float lv = __ldg(atbl + w4 * 4 + b);
+                const int q8 = tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+                const float err = lv - tphi * (float)q8;
+                int qr = tphi > 0.f ? __float2int_rn(err / (tphi * (1.f / 128.f))) : 0;
+                qr = max(-127, min(127, qr));
+                p |= (uint32_t)(uint8_t)(int8_t)qr << (8 * b);
+            }
+            tr[w4] = p;
+        }
+    }
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[NT + threadIdx.x] : 1.f;
+    if constexpr (TR && TRL == 2) {
+        if (threadIdx.x < NT / 4) {
+            sTab[0][threadIdx.x] = t[threadIdx.x];
+            sTab[1][threadIdx.x] = tr[threadIdx.x];
+        }
+    }
+
+    const int K = v.cols, KB = K / 32;
+    // TF (opt-in ATSE_MMQ_ORDER=tok): token tiles on blockIdx.x (fastest), so consecutive blocks share the same
+    // weight rows and each weight tile is read from DRAM about once, then from L2 (the order llama.cpp's mmq uses)
+    const int i0 = row0 + (TF ? blockIdx.y : blockIdx.x) * BM;
+    const int iend = row0 + nrows;
+    const int t0 = (TF ? blockIdx.x : blockIdx.y) * BNK;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    const int wr0 = warp * 16 * WM;
+    float acc[WM][BNK / 8][4];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int nt = 0; nt < BNK / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+
+    int buf = 0;   // current stage buffer (read by afrag)
+    auto issue = [&](int k0, int ib) {
+        // weights: BM rows x 4 chunks of 16 bytes (128 codes)
+        for (int idx = threadIdx.x; idx < BM * 4; idx += MMQ_THREADS) {
+            const int rl = idx >> 2, ch = idx & 3, i = i0 + rl;
+            const uint32_t* src = v.words + (size_t)(i < iend ? i : row0) * v.wpr + (k0 >> 3) + ch * 4;
+            cp_async16(&sQ[ib][rl * MMQC_LQ + ch * 4], src, i < iend);
+        }
+        if constexpr (P5) {   // bit-4 plane: 4 words (128 codes) per row and stage
+            for (int rl = threadIdx.x; rl < BM; rl += MMQ_THREADS) {
+                const int i = i0 + rl;
+                const uint32_t* src = v.words + (size_t)(i < iend ? i : row0) * v.wpr + K / 8 + (k0 >> 5);
+                cp_async16(&sH[ib][rl * 4], src, i < iend);
+            }
+        }
+        // activations: BNK tokens x 8 chunks (128 int8); block scales: one chunk (4 floats) per token
+        for (int idx = threadIdx.x; idx < BNK * 8; idx += MMQ_THREADS) {
+            const int tl = idx >> 3, ch = idx & 7, tk = t0 + tl;
+            const int8_t* src = xq + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16;
+            cp_async16(&sB[ib][tl * MMQ_LDS + ch * 4], src, tk < M);
+        }
+        if constexpr (AR) {   // residual activations: after the plain layout (xq1 [M, K], s1 [M, K/32])
+            const int8_t* xq2 = xq + (size_t)M * K + (size_t)M * KB * 4;
+            for (int idx = threadIdx.x; idx < BNK * 8; idx += MMQ_THREADS) {
+                const int tl = idx >> 3, ch = idx & 7, tk = t0 + tl;
+                cp_async16(&sB2[AR ? ib : 0][tl * MMQ_LDS + ch * 4], xq2 + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16, tk < M);
+            }
+        }
+        for (int idx = threadIdx.x; idx < BNK; idx += MMQ_THREADS) {
+            const int tk = t0 + idx;
+            cp_async16(&sSx[ib][idx][0], sx + (size_t)(tk < M ? tk : 0) * KB + (k0 >> 5), tk < M);
+        }
+        cp_async_commit();
+    };
+    // A-fragment int8 word u (within the stage row) of shared row rr, expanded from the raw codes
+    auto afrag = [&](const uint32_t* q, int rr, int u) -> uint32_t {
+        const uint32_t raw = q[rr * MMQC_LQ + (u >> 1)] >> (16 * (u & 1));
+        if constexpr (P5) {
+            const uint32_t hw = sH[buf][rr * 4 + (u >> 3)];   // codes 4u .. 4u + 3 of the stage
+            return (uint32_t)lut32(raw, spread4((hw >> (4 * (u & 7))) & 15u), t);
+        } else {
+            return (uint32_t)lut16(raw, t[0], t[1], t[2], t[3]);
+        }
+    };
+    // the same fragment word through the residual table (TR only)
+    auto afragr = [&](const uint32_t* q, int rr, int u) -> uint32_t {
+        const uint32_t raw = q[rr * MMQC_LQ + (u >> 1)] >> (16 * (u & 1));
+        if constexpr (P5) {
+            const uint32_t hw = sH[buf][rr * 4 + (u >> 3)];
+            return (uint32_t)lut32(raw, spread4((hw >> (4 * (u & 7))) & 15u), tr);
+        } else {
+            return (uint32_t)lut16(raw, tr[0], tr[1], tr[2], tr[3]);
+        }
+    };
+    __syncthreads();   // mt
+    issue(0, 0);
+    for (int k0 = 0; k0 < K; k0 += MMQ_KS, buf ^= 1) {
+        if (k0 + MMQ_KS < K && ((DG & 1) == 0 || k0 == 0)) {
+            issue(k0 + MMQ_KS, buf ^ 1);   // buffer buf ^ 1 was consumed in the previous iteration (synced below)
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        const uint32_t* q = sQ[buf];
+        // row scales (SSFG modifier, 1 for SSF, 0 outside the range): once per stage when the group spans the stage
+        // (group % 128 == 0), else per 32-block; the same values either way
+        const bool stage_const = !ssfg || v.group % MMQ_KS == 0;
+        float wlo[WM], whi[WM];
+        auto row_scales = [&](int kb) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const int il = i0 + wr0 + a * 16 + g, ih = il + 8;
+                const int grp = (k0 + kb * 32) / (ssfg ? v.group : 32);
+                wlo[a] = il >= iend ? 0.f
+                                    : (ssfg ? mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)il * v.mpr, grp, 4)] : 1.f);
+                whi[a] = ih >= iend ? 0.f
+                                    : (ssfg ? mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)ih * v.mpr, grp, 4)] : 1.f);
+            }
+        };
+        if (stage_const) row_scales(0);
+        const bool sa = SA && stage_const;
+        float sacc[SA ? WM : 1][SA ? BNK / 8 : 1][4];
+        if constexpr (SA) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a)
+#pragma unroll
+                for (int nt = 0; nt < BNK / 8; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) sacc[a][nt][e] = 0.f;
+        }
+        int ic[A1 ? WM : 1][A1 ? BNK / 8 : 1][4];
+        if constexpr (A1) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a)
+#pragma unroll
+                for (int nt = 0; nt < BNK / 8; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) ic[a][nt][e] = 0;
+        }
+#pragma unroll
+        for (int kb = 0; kb < MMQ_KS / 32; ++kb) {
+            if (!stage_const) row_scales(kb);
+            const int w = kb * 8 + tid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (TR && TRL == 2) {
+                // one table live at a time: load it from shared memory (broadcast), expand 4 fragment words, drop it
+                auto frag_tab = [&](const uint32_t (&tb)[NT / 4], int rr, int u) -> uint32_t {
+                    const uint32_t raw = q[rr * MMQC_LQ + (u >> 1)] >> (16 * (u & 1));
+                    if constexpr (P5) {
+                        const uint32_t hw = sH[buf][rr * 4 + (u >> 3)];
+                        return (uint32_t)lut32(raw, spread4((hw >> (4 * (u & 7))) & 15u), tb);
+                    } else {
+                        return (uint32_t)lut16(raw, tb[0], tb[1], tb[2], tb[3]);
+                    }
+                };
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    const int ra = wr0 + a * 16 + g;
+                    uint32_t f0, f1, f2, f3, g0, g1, g2, g3;
+                    {
+                        uint32_t tb[NT / 4];
+#pragma unroll
+                        for (int i = 0; i < NT / 4; ++i) tb[i] = sTab[0][i];
+                        f0 = frag_tab(tb, ra, w); f1 = frag_tab(tb, ra + 8, w); f2 = frag_tab(tb, ra, w + 4);
+                        f3 = frag_tab(tb, ra + 8, w + 4);
+                    }
+                    {
+                        uint32_t tb[NT / 4];
+#pragma unroll
+                        for (int i = 0; i < NT / 4; ++i) tb[i] = sTab[1][i];
+                        g0 = frag_tab(tb, ra, w); g1 = frag_tab(tb, ra + 8, w); g2 = frag_tab(tb, ra, w + 4);
+                        g3 = frag_tab(tb, ra + 8, w + 4);
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < BNK / 8; ++nt) {
+                        const float s0 = sSx[buf][nt * 8 + tid * 2][kb], s1 = sSx[buf][nt * 8 + tid * 2 + 1][kb];
+                        const uint32_t* sb = sB[buf] + nt * 8 * MMQ_LDS;
+                        const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                        const int z = 0;
+                        int cv[4], cr[4];
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                     : "r"(f0), "r"(f1), "r"(f2), "r"(f3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cr[0]), "=r"(cr[1]), "=r"(cr[2]), "=r"(cr[3])
+                                     : "r"(g0), "r"(g1), "r"(g2), "r"(g3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+                        if constexpr (AR) {   // + main table x residual activations (same 1/128 scale)
+                            const uint32_t* sb2 = sB2[AR ? buf : 0] + nt * 8 * MMQ_LDS;
+                            const uint32_t d0 = sb2[g * MMQ_LDS + w], d1 = sb2[g * MMQ_LDS + w + 4];
+                            int cq[4];
+                            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                         "{%8,%9}, {%10,%11,%12,%13};\n"
+                                         : "=r"(cq[0]), "=r"(cq[1]), "=r"(cq[2]), "=r"(cq[3])
+                                         : "r"(f0), "r"(f1), "r"(f2), "r"(f3), "r"(d0), "r"(d1), "r"(z), "r"(z), "r"(z), "r"(z));
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) cr[e] += cq[e];
+                        }
+                        acc[a][nt][0] += (float)(cv[0] * 128 + cr[0]) * wlo[a] * s0;
+                        acc[a][nt][1] += (float)(cv[1] * 128 + cr[1]) * wlo[a] * s1;
+                        acc[a][nt][2] += (float)(cv[2] * 128 + cr[2]) * whi[a] * s0;
+                        acc[a][nt][3] += (float)(cv[3] * 128 + cr[3]) * whi[a] * s1;
+                    }
+                }
+                continue;
+            }
+            if constexpr (TR && TRL == 1) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    const int ra = wr0 + a * 16 + g;
+                    const uint32_t f0 = afrag(q, ra, w), f1 = afrag(q, ra + 8, w), f2 = afrag(q, ra, w + 4),
+                                   f3 = afrag(q, ra + 8, w + 4);
+                    const uint32_t g0 = afragr(q, ra, w), g1 = afragr(q, ra + 8, w), g2 = afragr(q, ra, w + 4),
+                                   g3 = afragr(q, ra + 8, w + 4);
+#pragma unroll
+                    for (int nt = 0; nt < BNK / 8; ++nt) {
+                        const float s0 = sSx[buf][nt * 8 + tid * 2][kb], s1 = sSx[buf][nt * 8 + tid * 2 + 1][kb];
+                        const uint32_t* sb = sB[buf] + nt * 8 * MMQ_LDS;
+                        const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                        const int z = 0;
+                        int cv[4], cr[4];
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                     : "r"(f0), "r"(f1), "r"(f2), "r"(f3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cr[0]), "=r"(cr[1]), "=r"(cr[2]), "=r"(cr[3])
+                                     : "r"(g0), "r"(g1), "r"(g2), "r"(g3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+                        acc[a][nt][0] += (float)(cv[0] * 128 + cr[0]) * wlo[a] * s0;
+                        acc[a][nt][1] += (float)(cv[1] * 128 + cr[1]) * wlo[a] * s1;
+                        acc[a][nt][2] += (float)(cv[2] * 128 + cr[2]) * whi[a] * s0;
+                        acc[a][nt][3] += (float)(cv[3] * 128 + cr[3]) * whi[a] * s1;
+                    }
+                }
+                continue;
+            }
+#endif
+            uint32_t af[WM][4];
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                af[a][0] = afrag(q, wr0 + a * 16 + g, w);
+                af[a][1] = afrag(q, wr0 + a * 16 + g + 8, w);
+                af[a][2] = afrag(q, wr0 + a * 16 + g, w + 4);
+                af[a][3] = afrag(q, wr0 + a * 16 + g + 8, w + 4);
+            }
+            uint32_t ar[TR ? WM : 1][4];
+            if constexpr (TR) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    ar[a][0] = afragr(q, wr0 + a * 16 + g, w);
+                    ar[a][1] = afragr(q, wr0 + a * 16 + g + 8, w);
+                    ar[a][2] = afragr(q, wr0 + a * 16 + g, w + 4);
+                    ar[a][3] = afragr(q, wr0 + a * 16 + g + 8, w + 4);
+                }
+            }
+#pragma unroll
+            for (int nt = 0; nt < BNK / 8; ++nt) {
+                const float s0 = sSx[buf][nt * 8 + tid * 2][kb], s1 = sSx[buf][nt * 8 + tid * 2 + 1][kb];
+                const uint32_t* sb = sB[buf] + nt * 8 * MMQ_LDS;
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    int cv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                    const int z = 0;
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%10,%11,%12,%13};\n"
+                                 : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                 : "r"(af[a][0]), "r"(af[a][1]), "r"(af[a][2]), "r"(af[a][3]), "r"(b0), "r"(b1),
+                                   "r"(z), "r"(z), "r"(z), "r"(z));
+                    if constexpr (TR) {
+                        int cr[4];
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cr[0]), "=r"(cr[1]), "=r"(cr[2]), "=r"(cr[3])
+                                     : "r"(ar[TR ? a : 0][0]), "r"(ar[TR ? a : 0][1]), "r"(ar[TR ? a : 0][2]),
+                                       "r"(ar[TR ? a : 0][3]), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) cv[e] = cv[e] * 128 + cr[e];
+                    }
+                    if constexpr (AR) {   // + main table x residual activations: 128 cv (+ cr) + cq
+                        const uint32_t* sb2 = sB2[AR ? buf : 0] + nt * 8 * MMQ_LDS;
+                        const uint32_t d0 = sb2[g * MMQ_LDS + w], d1 = sb2[g * MMQ_LDS + w + 4];
+                        int cq[4];
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                     "{%8,%9}, {%10,%11,%12,%13};\n"
+                                     : "=r"(cq[0]), "=r"(cq[1]), "=r"(cq[2]), "=r"(cq[3])
+                                     : "r"(af[a][0]), "r"(af[a][1]), "r"(af[a][2]), "r"(af[a][3]), "r"(d0), "r"(d1),
+                                       "r"(z), "r"(z), "r"(z), "r"(z));
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) cv[e] = (TR ? cv[e] : cv[e] * 128) + cq[e];
+                    }
+#else
+                    // the same products with dp4a in the m16n8k32 fragment layout (sm_75): rows g / g + 8, tokens 2tid / 2tid + 1
+                    for (int e = 0; e < 4; ++e) {
+                        const int rr = wr0 + a * 16 + g + (e >> 1) * 8, tok = tid * 2 + (e & 1);
+                        int sacc = 0;
+                        for (int u = 0; u < 8; ++u)
+                            sacc = __dp4a((int)afrag(q, rr, kb * 8 + u), (int)sb[tok * MMQ_LDS + kb * 8 + u], sacc);
+                        if constexpr (TR) {
+                            int sr = 0;
+                            for (int u = 0; u < 8; ++u)
+                                sr = __dp4a((int)afragr(q, rr, kb * 8 + u), (int)sb[tok * MMQ_LDS + kb * 8 + u], sr);
+                            sacc = sacc * 128 + sr;
+                        }
+                        if constexpr (AR) {
+                            const uint32_t* sb2 = sB2[AR ? buf : 0] + nt * 8 * MMQ_LDS;
+                            int sq = 0;
+                            for (int u = 0; u < 8; ++u)
+                                sq = __dp4a((int)afrag(q, rr, kb * 8 + u), (int)sb2[tok * MMQ_LDS + kb * 8 + u], sq);
+                            sacc = (TR ? sacc : sacc * 128) + sq;
+                        }
+                        cv[e] = sacc;
+                    }
+#endif
+                    if constexpr (A1) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) ic[A1 ? a : 0][A1 ? nt : 0][e] += cv[e];
+                    } else if (SA && sa) {
+                        sacc[SA ? a : 0][SA ? nt : 0][0] += (float)cv[0] * s0;
+                        sacc[SA ? a : 0][SA ? nt : 0][1] += (float)cv[1] * s1;
+                        sacc[SA ? a : 0][SA ? nt : 0][2] += (float)cv[2] * s0;
+                        sacc[SA ? a : 0][SA ? nt : 0][3] += (float)cv[3] * s1;
+                    } else if constexpr (DG >= 2) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) acc[a][nt][e] = __int_as_float(__float_as_int(acc[a][nt][e]) + cv[e]);
+                    } else {
+                        acc[a][nt][0] += (float)cv[0] * wlo[a] * s0;
+                        acc[a][nt][1] += (float)cv[1] * wlo[a] * s1;
+                        acc[a][nt][2] += (float)cv[2] * whi[a] * s0;
+                        acc[a][nt][3] += (float)cv[3] * whi[a] * s1;
+                    }
+                }
+            }
+        }
+        if constexpr (A1) {   // once per stage: the stage's activation scale (slot 0 of the four) and row scale
+#pragma unroll
+            for (int nt = 0; nt < BNK / 8; ++nt) {
+                const float s0 = sSx[buf][nt * 8 + tid * 2][0], s1 = sSx[buf][nt * 8 + tid * 2 + 1][0];
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    acc[a][nt][0] += (float)ic[A1 ? a : 0][A1 ? nt : 0][0] * wlo[a] * s0;
+                    acc[a][nt][1] += (float)ic[A1 ? a : 0][A1 ? nt : 0][1] * wlo[a] * s1;
+                    acc[a][nt][2] += (float)ic[A1 ? a : 0][A1 ? nt : 0][2] * whi[a] * s0;
+                    acc[a][nt][3] += (float)ic[A1 ? a : 0][A1 ? nt : 0][3] * whi[a] * s1;
+                }
+            }
+        }
+        if constexpr (SA) {
+            if (sa) {
+#pragma unroll
+                for (int a = 0; a < WM; ++a)
+#pragma unroll
+                    for (int nt = 0; nt < BNK / 8; ++nt) {
+                        acc[a][nt][0] += sacc[a][nt][0] * wlo[a];
+                        acc[a][nt][1] += sacc[a][nt][1] * wlo[a];
+                        acc[a][nt][2] += sacc[a][nt][2] * whi[a];
+                        acc[a][nt][3] += sacc[a][nt][3] * whi[a];
+                    }
+            }
+        }
+        __syncthreads();   // this buffer is refilled by the next iteration's issue
+    }
+#pragma unroll
+    for (int a = 0; a < WM; ++a) {
+#pragma unroll
+        for (int nt = 0; nt < BNK / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = i0 + wr0 + a * 16 + g + (e >> 1) * 8;
+                const int tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < iend && tk < M) y[(size_t)tk * nrows + (i - row0)] = r[i] * ((TR || AR) ? tphi * (1.f / 128.f) : tphi) * acc[a][nt][e];
+            }
+        }
+    }
+}
+
+// MMQ rewrite (2026-11-30, opt-in ATSE_MMQ_WM=3 / 3b): k_nra_mmq_v3 (verbatim 2c copy) and k_nra_mmq_pc
+#include "nra_mmq_v3.cuh"
+
+// ---- Gen 1 (opt-in ATSE_MMQ_WM=2c8): the cp.async kernel with llama.cpp's tile shape on this GPU (mmq.cuh, Ampere /
+// Blackwell config for 4-bit types: 8 warps, 128 weight rows x 128 tokens). Each warp owns 16 rows x 128 tokens, so
+// every expanded A fragment feeds 16 MMAs instead of 8. Generated from k_nra_mmq_b4c (same arithmetic, same order);
+// dynamic shared memory (~65 KiB double-buffered at BN = 128, opt-in above 48 KiB).
+template <int WM, bool P5, int NW, int BN>
+__global__ void __launch_bounds__(NW * 32)
+k_nra_mmq_cx(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
+              int M, int row0, int nrows) {
+    constexpr int BM = NW * 16 * WM;
+    constexpr int NT = P5 ? 32 : 16;   // table entries
+    // dynamic shared memory (> 48 KiB at BN = 128): two stages of raw codes, bit-4 words (P5), activations, scales
+    extern __shared__ __align__(16) uint32_t mmq_smem[];
+    uint32_t* const sQ_base = mmq_smem;
+    uint32_t* const sB_base = sQ_base + 2 * BM * MMQC_LQ;
+    float* const sSx_base = reinterpret_cast<float*>(sB_base + 2 * BN * MMQ_LDS);
+    uint32_t* const sH_base = reinterpret_cast<uint32_t*>(sSx_base + 2 * BN * (MMQ_KS / 32));
+#define SQ(b) (sQ_base + (b) * BM * MMQC_LQ)
+#define SB(b) (sB_base + (b) * BN * MMQ_LDS)
+#define SSX(b, t, kb) (sSx_base[((b) * BN + (t)) * (MMQ_KS / 32) + (kb)])
+#define SH(b) (sH_base + (b) * BM * 4)
+    __shared__ float mt[16];
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const bool ssfg = v.kind == NRA_SSFG;
+    float tmax = 0.f;
+    for (int e = 0; e < NT; ++e) tmax = fmaxf(tmax, fabsf(__ldg(atbl + e)));
+    const float tphi = tmax / 127.f;
+    uint32_t t[NT / 4];
+    for (int w4 = 0; w4 < NT / 4; ++w4) {
+        uint32_t p = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int q8 = tphi > 0.f ? __float2int_rn(__ldg(atbl + w4 * 4 + b) / tphi) : 0;
+            p |= (uint32_t)(uint8_t)(int8_t)q8 << (8 * b);
+        }
+        t[w4] = p;
+    }
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[NT + threadIdx.x] : 1.f;
+
+    const int K = v.cols, KB = K / 32;
+    const int i0 = row0 + blockIdx.x * BM;
+    const int iend = row0 + nrows;
+    const int t0 = blockIdx.y * BN;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    const int wr0 = warp * 16 * WM;
+    float acc[WM][BN / 8][4];
+#pragma unroll
+    for (int a = 0; a < WM; ++a)
+#pragma unroll
+        for (int nt = 0; nt < BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+
+    int buf = 0;   // current stage buffer (read by afrag)
+    auto issue = [&](int k0, int ib) {
+        // weights: BM rows x 4 chunks of 16 bytes (128 codes)
+        for (int idx = threadIdx.x; idx < BM * 4; idx += (NW * 32)) {
+            const int rl = idx >> 2, ch = idx & 3, i = i0 + rl;
+            const uint32_t* src = v.words + (size_t)(i < iend ? i : row0) * v.wpr + (k0 >> 3) + ch * 4;
+            cp_async16(&SQ(ib)[rl * MMQC_LQ + ch * 4], src, i < iend);
+        }
+        if constexpr (P5) {   // bit-4 plane: 4 words (128 codes) per row and stage
+            for (int rl = threadIdx.x; rl < BM; rl += (NW * 32)) {
+                const int i = i0 + rl;
+                const uint32_t* src = v.words + (size_t)(i < iend ? i : row0) * v.wpr + K / 8 + (k0 >> 5);
+                cp_async16(&SH(ib)[rl * 4], src, i < iend);
+            }
+        }
+        // activations: BN tokens x 8 chunks (128 int8); block scales: one chunk (4 floats) per token
+        for (int idx = threadIdx.x; idx < BN * 8; idx += (NW * 32)) {
+            const int tl = idx >> 3, ch = idx & 7, tk = t0 + tl;
+            const int8_t* src = xq + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16;
+            cp_async16(&SB(ib)[tl * MMQ_LDS + ch * 4], src, tk < M);
+        }
+        for (int idx = threadIdx.x; idx < BN; idx += (NW * 32)) {
+            const int tk = t0 + idx;
+            cp_async16(&SSX(ib, idx, 0), sx + (size_t)(tk < M ? tk : 0) * KB + (k0 >> 5), tk < M);
+        }
+        cp_async_commit();
+    };
+    // A-fragment int8 word u (within the stage row) of shared row rr, expanded from the raw codes
+    auto afrag = [&](const uint32_t* q, int rr, int u) -> uint32_t {
+        const uint32_t raw = q[rr * MMQC_LQ + (u >> 1)] >> (16 * (u & 1));
+        if constexpr (P5) {
+            const uint32_t hw = SH(buf)[rr * 4 + (u >> 3)];   // codes 4u .. 4u + 3 of the stage
+            return (uint32_t)lut32(raw, spread4((hw >> (4 * (u & 7))) & 15u), t);
+        } else {
+            return (uint32_t)lut16(raw, t[0], t[1], t[2], t[3]);
+        }
+    };
+    __syncthreads();   // mt
+    issue(0, 0);
+    for (int k0 = 0; k0 < K; k0 += MMQ_KS, buf ^= 1) {
+        if (k0 + MMQ_KS < K) {
+            issue(k0 + MMQ_KS, buf ^ 1);   // buffer buf ^ 1 was consumed in the previous iteration (synced below)
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        const uint32_t* q = SQ(buf);
+        // row scales (SSFG modifier, 1 for SSF, 0 outside the range): once per stage when the group spans the stage
+        // (group % 128 == 0), else per 32-block; the same values either way
+        const bool stage_const = !ssfg || v.group % MMQ_KS == 0;
+        float wlo[WM], whi[WM];
+        auto row_scales = [&](int kb) {
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                const int il = i0 + wr0 + a * 16 + g, ih = il + 8;
+                const int grp = (k0 + kb * 32) / (ssfg ? v.group : 32);
+                wlo[a] = il >= iend ? 0.f
+                                    : (ssfg ? mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)il * v.mpr, grp, 4)] : 1.f);
+                whi[a] = ih >= iend ? 0.f
+                                    : (ssfg ? mt[getbits(v.words + (size_t)v.rows * v.wpr + (size_t)ih * v.mpr, grp, 4)] : 1.f);
+            }
+        };
+        if (stage_const) row_scales(0);
+#pragma unroll
+        for (int kb = 0; kb < MMQ_KS / 32; ++kb) {
+            if (!stage_const) row_scales(kb);
+            const int w = kb * 8 + tid;
+            uint32_t af[WM][4];
+#pragma unroll
+            for (int a = 0; a < WM; ++a) {
+                af[a][0] = afrag(q, wr0 + a * 16 + g, w);
+                af[a][1] = afrag(q, wr0 + a * 16 + g + 8, w);
+                af[a][2] = afrag(q, wr0 + a * 16 + g, w + 4);
+                af[a][3] = afrag(q, wr0 + a * 16 + g + 8, w + 4);
+            }
+#pragma unroll
+            for (int nt = 0; nt < BN / 8; ++nt) {
+                const float s0 = SSX(buf, nt * 8 + tid * 2, kb), s1 = SSX(buf, nt * 8 + tid * 2 + 1, kb);
+                const uint32_t* sb = SB(buf) + nt * 8 * MMQ_LDS;
+#pragma unroll
+                for (int a = 0; a < WM; ++a) {
+                    int cv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t b0 = sb[g * MMQ_LDS + w], b1 = sb[g * MMQ_LDS + w + 4];
+                    const int z = 0;
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%10,%11,%12,%13};\n"
+                                 : "=r"(cv[0]), "=r"(cv[1]), "=r"(cv[2]), "=r"(cv[3])
+                                 : "r"(af[a][0]), "r"(af[a][1]), "r"(af[a][2]), "r"(af[a][3]), "r"(b0), "r"(b1),
+                                   "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+                    // the same products with dp4a in the m16n8k32 fragment layout (sm_75): rows g / g + 8, tokens 2tid / 2tid + 1
+                    for (int e = 0; e < 4; ++e) {
+                        const int rr = wr0 + a * 16 + g + (e >> 1) * 8, tok = tid * 2 + (e & 1);
+                        int sacc = 0;
+                        for (int u = 0; u < 8; ++u)
+                            sacc = __dp4a((int)afrag(q, rr, kb * 8 + u), (int)sb[tok * MMQ_LDS + kb * 8 + u], sacc);
+                        cv[e] = sacc;
+                    }
+#endif
+                    acc[a][nt][0] += (float)cv[0] * wlo[a] * s0;
+                    acc[a][nt][1] += (float)cv[1] * wlo[a] * s1;
+                    acc[a][nt][2] += (float)cv[2] * whi[a] * s0;
+                    acc[a][nt][3] += (float)cv[3] * whi[a] * s1;
+                }
+            }
+        }
+        __syncthreads();   // this buffer is refilled by the next iteration's issue
+    }
+#pragma unroll
+    for (int a = 0; a < WM; ++a) {
+#pragma unroll
+        for (int nt = 0; nt < BN / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = i0 + wr0 + a * 16 + g + (e >> 1) * 8;
+                const int tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < iend && tk < M) y[(size_t)tk * nrows + (i - row0)] = r[i] * tphi * acc[a][nt][e];
+            }
+        }
+    }
+}
+#undef SQ
+#undef SB
+#undef SSX
+#undef SH
+
+
+// ATSE_MMQ_WM = 1 (default: k_nra_mmq_b4) | 2 (k_nra_mmq_b4w<2, false>) | 2f (k_nra_mmq_b4w<2, true> where the FOLD
+// condition holds, else <2, false>) | 2p / 2fp (the same with register prefetch, k_nra_mmq_b4p). Read once per
+// process (A/B). Returns 1, 2, 3 (= 2f), 4 (= 2p), 5 (= 2fp), 6 (= 2c: cp.async, k_nra_mmq_b4c), 7 (= 2c8) or
+// 8 (= 2d: 2c with the row scale applied once per stage).
+// 2026-11-30 (MMQ rewrite): ATSE_MMQ_WM=3b = 9 (k_nra_mmq_v3, the verbatim 2c copy); ATSE_MMQ_WM=3 = 10 .. 15
+// (k_nra_mmq_pc): 10 + 2 c + (ldmatrix off), c from ATSE_MMQ_V3CFG = 22 (c = 0, default: 64 rows x 128 tokens),
+// 41 (c = 1: 128 x 64) or 21 (c = 2: 64 x 64); ATSE_MMQ_V3LDM=0 = 32-bit LDS fragments (step 3) instead of ldmatrix.
+// atse_cuda_mmq_kernel_override (>= 0) replaces the variable for the following launches (tests).
+int mmq_wm_choice() {
+    if (atse_mmq_kernel_override >= 0) return atse_mmq_kernel_override;
+    static const int k = [] {
+        const char* s = getenv("ATSE_MMQ_WM");
+        if (s && s[0] == '3') {
+            if (s[1] == 'b') return 9;
+            const char* c = getenv("ATSE_MMQ_V3CFG");
+            const char* l = getenv("ATSE_MMQ_V3LDM");
+            const int ci = (c && c[0] == '4') ? 1 : (c && c[0] == '2' && c[1] == '1') ? 2 : 0;
+            return 10 + 2 * ci + ((l && l[0] == '0') ? 1 : 0);
+        }
+        if (!s || s[0] != '2') return 1;
+        if (s[1] == 'c' && s[2] == '8') return 7;   // cp.async, 8 warps, 128 x 128 tiles (k_nra_mmq_cx<1, P5, 8, 128>)
+        if (s[1] == 'c') return 6;   // cp.async double-buffered, raw codes (k_nra_mmq_b4c<2>)
+        if (s[1] == 'd') return 8;   // 2c with per-stage row-scale application (k_nra_mmq_b4c<2, P5, true>)
+        const bool f = s[1] == 'f', p = s[1] == 'p' || (f && s[2] == 'p');
+        return p ? (f ? 5 : 4) : (f ? 3 : 2);
+    }();
+    return k;
+}
+
+
+template <bool P5>
+atse_cuda_status launch_mmq_cx8(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* y, int m,
+                                int row0, int nrows) {
+    constexpr int NW = 8, BN = 128, WM = 1, BM = NW * 16 * WM;
+    const size_t smem = (size_t)(2 * BM * MMQC_LQ + 2 * BN * MMQ_LDS) * 4 + (size_t)2 * BN * (MMQ_KS / 32) * 4 +
+                        (P5 ? (size_t)2 * BM * 4 * 4 : 0);
+    static signed char attr_ok[64] = {};   // per device: 0 unknown, 1 ok, -1 not available (attribute per function, device)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 64 && attr_ok[dev] == 0) {
+        attr_ok[dev] = cudaFuncSetAttribute(k_nra_mmq_cx<WM, P5, NW, BN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int)smem) == cudaSuccess ? 1 : -1;
+        cudaGetLastError();   // clear the error of a refused attribute
+    }
+    if (dev >= 64 || attr_ok[dev] < 0) {   // not enough shared memory on this GPU: the 128 x 64 cp.async kernel
+        const dim3 g2((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN));
+        k_nra_mmq_b4c<2, P5><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        return launch_status("nra_mmq_gemm");
+    }
+    const dim3 grid((unsigned)((nrows + BM - 1) / BM), (unsigned)((m + BN - 1) / BN));
+    k_nra_mmq_cx<WM, P5, NW, BN><<<grid, NW * 32, smem, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+    return launch_status("nra_mmq_gemm");
+}
+
+// Gen 1 (2026-11-26, opt-in ATSE_MMQ_SMALL=1 with ATSE_MMQ_WM=2c / 2d, and for planar b5): when the 128-row tiles
+// give fewer than 2 blocks per SM (e.g. the 1,024-row k / v projections at 512 tokens: 64 blocks on 70 SMs), launch
+// the same cp.async kernel with 64-row tiles (WM = 1), doubling the number of blocks. Same arithmetic per element.
+static bool mmq_small_rows(int nrows, int m) {
+    // ATSE_MMQ_SMALL=1: 64-row tiles only for launches under 2 blocks per SM; =a (2026-11-26 occupancy test): always
+    // (167 registers: 3 blocks / 12 warps per SM instead of 2 / 8 for the 128-row tiles)
+    static const int on = [] { const char* e = getenv("ATSE_MMQ_SMALL"); return e ? (e[0] == '1' ? 1 : e[0] == 'a' ? 2 : 0) : 0; }();
+    if (on == 2) return true;
+    if (!on) return false;
+    static int sms[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int n = dev < 64 ? sms[dev] : 0;
+    if (n == 0) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (dev < 64) sms[dev] = n;
+    }
+    const long blocks = (long)((nrows + 127) / 128) * ((m + MMQ_BN - 1) / MMQ_BN);
+    return blocks < 2L * n;
+}
+
+// Gen 1 (2026-11-26, opt-in): residual int8 level table in the cp.async MMQ (see TR in k_nra_mmq_b4c).
+// ATSE_MMQ_RES=1: every b4 / planar-b5 MMQ tensor; =5: planar b5 tensors only (the b4 table gains ~nothing at 8B).
+static int mmq_res_mode() {
+    static const int m = [] { const char* e = getenv("ATSE_MMQ_RES"); return e ? (e[0] == '1' ? 1 : e[0] == '5' ? 5 : 0) : 0; }();
+    return m;
+}
+// Per-call override (atse_cuda_mmq_res_override: -1 = the variable only, 0 = off, 1 = the variable's mode), so the
+// engine can give the residual table to some linear roles only (ATSE_MMQ_RES_ROLES).
+template <bool P5>
+static bool mmq_res_table() {
+    const int m = mmq_res_mode();
+    if (atse_mmq_res_override_on == 0) return false;
+    return m == 1 || (m == 5 && P5);
+}
+
+// Timing diagnostic only (examples/mmq_bench; see DG in k_nra_mmq_b4c): ATSE_MMQ_DIAG = 1 | 2 | 3. Results are WRONG.
+static int mmq_diag() {
+    static const int d = [] { const char* e = getenv("ATSE_MMQ_DIAG"); return e ? atoi(e) : 0; }();
+    return d;
+}
+
+// Gen 1 (2026-11-26, opt-in ATSE_MMQ_ORDER=tok): launch order with token tiles fastest (see k_nra_mmq_b4c).
+static bool mmq_tok_fast() {
+    static const bool on = [] { const char* e = getenv("ATSE_MMQ_ORDER"); return e && e[0] == 't'; }();
+    return on;
+}
+
+static int mmq_actres_mode();
+static bool mmq_actres_on();
+
+template <bool P5, bool SA>
+static void launch_mmq_b4c(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* y, int m,
+                           int row0, int nrows) {
+    const bool tf = mmq_tok_fast();
+    const unsigned nt = (unsigned)((m + MMQ_BN - 1) / MMQ_BN);
+    if (m > 1 && mmq_actres_mode() == 1 && mmq_actres_on()) {   // fused residual activations (AR), 32-token tiles
+        const bool tr = mmq_res_table<P5>();
+        const unsigned nt2 = (unsigned)((m + 31) / 32);
+        if (mmq_small_rows(nrows, m)) {
+            const dim3 g1((unsigned)((nrows + 63) / 64), nt2);
+            if (tr) k_nra_mmq_b4c<1, P5, false, false, 0, true, 0, true><<<g1, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+            else k_nra_mmq_b4c<1, P5, false, false, 0, false, 0, true><<<g1, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        } else {
+            const dim3 g2((unsigned)((nrows + 127) / 128), nt2);
+            if (tr) k_nra_mmq_b4c<2, P5, false, false, 0, true, 2, true><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+            else k_nra_mmq_b4c<2, P5, false, false, 0, false, 0, true><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        }
+        return;
+    }
+    if (mmq_res_table<P5>() && !SA) {   // opt-in residual level table (TR); default order, no diagnostics
+        if (mmq_small_rows(nrows, m))
+            k_nra_mmq_b4c<1, P5, false, false, 0, true><<<dim3((unsigned)((nrows + 63) / 64), nt), MMQ_THREADS, 0, ctx->stream>>>(
+                v, xq, sx, y, m, row0, nrows);
+        else
+        {
+            static const int ao = [] { const char* e = getenv("ATSE_MMQ_RES_LOOP"); return e ? (e[0] == 'a' ? 1 : e[0] == 's' ? 2 : 0) : 0; }();
+            const dim3 g2((unsigned)((nrows + 127) / 128), nt);
+            if (ao == 2) k_nra_mmq_b4c<2, P5, false, false, 0, true, 2><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+            else if (ao == 1) k_nra_mmq_b4c<2, P5, false, false, 0, true, 1><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+            else k_nra_mmq_b4c<2, P5, false, false, 0, true><<<g2, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        }
+        return;
+    }
+    if (!SA && m > 1 && mmq_a128() && mmq_diag() == 0 && (v.kind != NRA_SSFG || v.group % MMQ_KS == 0)) {
+        // 2026-11-29 (ATSE_MMQ_A128=1): int32 accumulation over the stage, epilogue once per stage
+        const unsigned nt2 = (unsigned)((m + 31) / 32);   // A1 kernels use 32-token tiles
+        if (mmq_small_rows(nrows, m))
+            k_nra_mmq_b4c<1, P5, false, false, 0, false, 0, false, true>
+                <<<dim3((unsigned)((nrows + 63) / 64), nt2), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else
+            k_nra_mmq_b4c<2, P5, false, false, 0, false, 0, false, true>
+                <<<dim3((unsigned)((nrows + 127) / 128), nt2), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        return;
+    }
+    if (mmq_small_rows(nrows, m)) {
+        const unsigned nr = (unsigned)((nrows + 63) / 64);
+        if (tf) k_nra_mmq_b4c<1, P5, SA, true><<<dim3(nt, nr), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else k_nra_mmq_b4c<1, P5, SA><<<dim3(nr, nt), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+    } else {
+        const unsigned nr = (unsigned)((nrows + 127) / 128);
+        const int dg = mmq_diag();
+        if (dg == 1 && !SA) k_nra_mmq_b4c<2, P5, false, false, 1><<<dim3(nr, nt), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else if (dg == 2 && !SA) k_nra_mmq_b4c<2, P5, false, false, 2><<<dim3(nr, nt), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else if (dg == 3 && !SA) k_nra_mmq_b4c<2, P5, false, false, 3><<<dim3(nr, nt), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else if (tf) k_nra_mmq_b4c<2, P5, SA, true><<<dim3(nt, nr), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        else k_nra_mmq_b4c<2, P5, SA><<<dim3(nr, nt), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+    }
+}
+
+// 2026-11-30 (MMQ rewrite, opt-in ATSE_MMQ_WM=3 / 3b; mmq_wm_choice 9 .. 15). Plain mode only: with the residual
+// table (TR) it launches the 2c TR kernel; residual activations reach it as the two-pass form (see the entry point);
+// A128 scales need no special form here (k_mmq_xq128 writes the same scale into the four 32-block slots).
+template <bool P5, int CR, int CC, bool LDM>
+static bool launch_mmq_pc_cfg(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* y, int m,
+                              int row0, int nrows) {
+    constexpr size_t smem = mmq3_smem_bytes<P5, CR, CC>();
+    constexpr int BM = CR * 32, BN = CC * 64;
+    static signed char attr_ok[64] = {};   // per device: 0 unknown, 1 ok, -1 refused (too much shared memory)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 64) return false;
+    if (attr_ok[dev] == 0) {
+        attr_ok[dev] = cudaFuncSetAttribute(k_nra_mmq_pc<P5, CR, CC, LDM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int)smem) == cudaSuccess ? 1 : -1;
+        cudaGetLastError();   // clear the error of a refused attribute
+    }
+    if (attr_ok[dev] < 0) return false;
+    const dim3 grid((unsigned)((nrows + BM - 1) / BM), (unsigned)((m + BN - 1) / BN));
+    k_nra_mmq_pc<P5, CR, CC, LDM><<<grid, (MMQ3_PW + CR * CC) * 32, smem, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+    return true;
+}
+
+template <bool P5>
+static void launch_mmq_v3(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* y, int m,
+                          int row0, int nrows, int wm) {
+    if (mmq_res_table<P5>()) {   // TR: not in v3; the 2c TR kernel (default loop order)
+        k_nra_mmq_b4c<2, P5, false, false, 0, true><<<dim3((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN)),
+                                                      MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        return;
+    }
+    if (wm == 9) {   // step 1: the verbatim copy, launched as 2c
+        k_nra_mmq_v3<2, P5><<<dim3((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN)), MMQ_THREADS, 0,
+                              ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+        return;
+    }
+    const int c = (wm - 10) >> 1;
+    const bool ldm = ((wm - 10) & 1) == 0;
+    bool done;
+    if (c == 1) done = ldm ? launch_mmq_pc_cfg<P5, 4, 1, true>(ctx, v, xq, sx, y, m, row0, nrows)
+                           : launch_mmq_pc_cfg<P5, 4, 1, false>(ctx, v, xq, sx, y, m, row0, nrows);
+    else if (c == 2) done = false;   // 64 x 64: below
+    else done = ldm ? launch_mmq_pc_cfg<P5, 2, 2, true>(ctx, v, xq, sx, y, m, row0, nrows)
+                    : launch_mmq_pc_cfg<P5, 2, 2, false>(ctx, v, xq, sx, y, m, row0, nrows);
+    // 64 x 64 (60 KiB: also fits sm_75's 64 KiB), then the 2c kernel if even that is refused
+    if (!done) done = ldm ? launch_mmq_pc_cfg<P5, 2, 1, true>(ctx, v, xq, sx, y, m, row0, nrows)
+                          : launch_mmq_pc_cfg<P5, 2, 1, false>(ctx, v, xq, sx, y, m, row0, nrows);
+    if (!done)
+        k_nra_mmq_b4c<2, P5><<<dim3((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN)), MMQ_THREADS, 0,
+                               ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
+}
+
+atse_cuda_status check_nra(int rows, int cols, int kind, int bits, int group) {
+    if (kind == 9 || kind == 10) {   // planar SSF / SSFG b5 (see NraView::planar)
+        if (bits != 5) { set_error("nra: planar kinds 9 / 10 are b5 only"); return ATSE_CUDA_ERR_INVALID_ARG; }
+        kind -= 8;
+    }
+    bool ok = rows > 0 && cols > 0 && cols % 32 == 0 && bits >= 1 && bits <= 8;
+    if (kind == NRA_SSFG) ok = ok && group > 0 && group % 32 == 0 && cols % group == 0;
+    else if (kind == NRA_SSF || kind == NRA_SBE) ok = ok && group == 0;
+    else ok = false;   // ECSQ: entropy-coded states are not executed on the GPU in v0.1
+    if (!ok) {
+        set_error("nra: bad shape / params (kinds 1-3, cols % 32 == 0, bits 1..8, SSFG group % 32 == 0)");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    return ATSE_CUDA_OK;
+}
+
+// ---- Gen 1 (2026-11-27, opt-in ATSE_MMQ_ACTRES): residual int8 activations in the MMQ prompt path ----------------
+// v = x * c per 32-block: s1 = amax|v| / 127, q1 = rn(v / s1) (exactly as k_mmq_xq), then q2 = rn(128 (v / s1 - q1)),
+// |q2| <= 64, so v ~= s1 (q1 + q2 / 128): the residual scale is fixed at s1 / 128 (a power of two of the main one),
+// and a fused kernel can combine the two int8 products exactly in int32 (128 cv1 + cv2), as the residual level table.
+// Scratch per linear: xq1 [m, k] | s1 [m, k/32] f32 | xq2 [m, k] | s2 = s1 / 128 [m, k/32] f32 (the first half is the
+// plain layout), i.e. twice atse_cuda_nra_mmq_quant's plain size.
+// ATSE_MMQ_ACTRES=1: fused (k_nra_mmq_b4c AR, 32-token tiles; with the residual table TR as well:
+// 128 cv(t8, q1) + cv(tr, q1) + cv(t8, q2), the tr * q2 term (2^-14) dropped, |.| <= 66.6 M), for the cp.async
+// kernels (ATSE_MMQ_WM=2c / 2d and planar b5); other MMQ variants use the reference form.
+// ATSE_MMQ_ACTRES=2: reference form: the plain MMQ GEMM runs twice, on (xq1, s1) and (xq2, s2), and the outputs are
+// added (the product is linear in the activations, so this equals the fused form up to float summation order).
+// Per-call override (atse_cuda_mmq_actres_override: -1 = the variable only, 0 = off, 1 = the variable's mode).
+static int mmq_actres_mode() {
+    static const int m = [] { const char* e = getenv("ATSE_MMQ_ACTRES"); return e ? (e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0) : 0; }();
+    return m;
+}
+static bool mmq_actres_on() { return atse_mmq_actres_override_on != 0 && mmq_actres_mode() != 0; }
+
+// Output scratch of the reference form (grown on demand, per device, kept for the process).
+static float* mmq_actres_tmp(int dev, size_t n) {
+    static float* buf[64] = {};
+    static size_t cap[64] = {};
+    if (dev < 0 || dev >= 64) return nullptr;
+    if (cap[dev] < n) {
+        if (buf[dev]) cudaFree(buf[dev]);
+        buf[dev] = nullptr;
+        cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], n * sizeof(float)) != cudaSuccess) return nullptr;
+        cap[dev] = n;
+    }
+    return buf[dev];
+}
+
+__global__ void k_mmq_xq_res(const float* __restrict__ x, const float* __restrict__ c, int8_t* __restrict__ xq,
+                             float* __restrict__ sx, int8_t* __restrict__ xq2, float* __restrict__ sx2, int64_t total,
+                             int K) {
+    const int64_t e = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;   // one warp = one 32-block (K % 32 == 0)
+    const float v = e < total ? __ldg(x + e) * __ldg(c + (int)(e % K)) : 0.f;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    const float s = a / 127.f;
+    if (e < total) {
+        const float u = s > 0.f ? v / s : 0.f;
+        const int q1 = __float2int_rn(u);
+        xq[e] = (int8_t)q1;
+        xq2[e] = (int8_t)__float2int_rn((u - (float)q1) * 128.f);
+        if ((threadIdx.x & 31) == 0) {
+            sx[e >> 5] = s;
+            sx2[e >> 5] = s * (1.f / 128.f);
+        }
+    }
+}
+
+__global__ void k_add_f32(float* __restrict__ y, const float* __restrict__ t, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += t[i];
+}
+
+atse_cuda_status mmq_gemm_one(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* yout,
+                              int m, int kind, int group, int row0, int nrows);
+
+}  // namespace
+
+extern "C" {
+
+atse_cuda_status atse_cuda_nra_dequant_bf16(atse_cuda_ctx* ctx, uint64_t words, uint64_t aux, uint64_t out,
+                                           int32_t rows, int32_t cols, int32_t kind, int32_t bits, int32_t group,
+                                           int32_t row0, int32_t nrows) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(rows, cols, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    if (row0 < 0 || nrows <= 0 || row0 + nrows > rows) {
+        set_error("nra_dequant: row range out of bounds");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    NraView v = make_nra(words, aux, rows, cols, kind, bits, group);
+    __nv_bfloat16* o = dptr<__nv_bfloat16>(out);
+    if (sbe_fast_ok(v) && (reinterpret_cast<uintptr_t>(o) & 15) == 0) {   // canonical order, bit-identical
+        launch_sbe_dequant(v, ctx->stream, o, row0, nrows);
+        return launch_status("nra_dequant");
+    }
+    if (v.planar && v.cols % 32 == 0 && (reinterpret_cast<uintptr_t>(o) & 15) == 0) {   // planar b5 (bit-identical)
+        const uint64_t n8 = (uint64_t)nrows * (cols / 8);
+        const unsigned g8 = (unsigned)((n8 + 255) / 256 < 65535 * 8 ? (n8 + 255) / 256 : 65535 * 8);
+        k_nra_dequant_p5<<<g8, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+        return launch_status("nra_dequant");
+    }
+    if (nra_kernel_choice() >= 3 && !v.planar && vec_ok(v, o)) {   // 8 elements per thread (bit-identical values)
+        const uint64_t n8 = (uint64_t)nrows * (cols / 8);
+        const unsigned g8 = (unsigned)((n8 + 255) / 256 < 65535 * 8 ? (n8 + 255) / 256 : 65535 * 8);
+        if (bits == 2) k_nra_dequant_vec<2><<<g8, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+        else if (bits == 3) k_nra_dequant_vec<3><<<g8, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+        else if (bits == 4) k_nra_dequant_vec<4><<<g8, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+        else k_nra_dequant_vec<5><<<g8, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+        return launch_status("nra_dequant");
+    }
+    uint64_t n = (uint64_t)nrows * cols;
+    unsigned grid = (unsigned)((n + 255) / 256 < 65535 * 8 ? (n + 255) / 256 : 65535 * 8);
+    k_nra_dequant<<<grid, 256, 0, ctx->stream>>>(v, o, row0, nrows);
+    return launch_status("nra_dequant");
+}
+
+atse_cuda_status atse_cuda_nra_gemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t words, uint64_t aux, uint64_t y,
+                                   int32_t m, int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    if (kind >= 8) { set_error("nra_gemv: planar b5 runs only through nra_q8_gemv / dequant"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    if (m <= 0) {
+        set_error("nra_gemv: m must be positive");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int warps = 4;
+    dim3 grid((n + warps - 1) / warps);
+    // ATSE_NRA_KERNEL=generic|v2|v3 (or ATSE_NRA_GENERIC=1) selects the kernel, for A/B measurements.
+    const int choice = nra_kernel_choice();
+    if (sbe_fast_ok(v)) {   // vectorized SBE (any m); ATSE_NRA_KERNEL=generic selects the generic kernel
+        if (m == 1) launch_sbe_gemv<1, false>(v, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+        else launch_sbe_gemv<4, false>(v, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+        return launch_status("nra_gemv");
+    }
+    if (choice == 4 && m == 1 && v.bits <= 4 && vec_ok(v, dptr<float>(x)) &&
+        launch_nra_gemv_v4(v, ctx->device, ctx->stream, dptr<float>(x), dptr<float>(y))) {
+        // v4 (Phase 4): x*c in shared memory, 4 rows per warp (single-token decode)
+    } else if (choice == 5 && v.bits <= 4 && vec_ok(v, dptr<float>(x))) {
+        if (m == 1) launch_nra_gemv_v5<1>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+        else launch_nra_gemv_v5<4>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+    } else if ((choice == 3 || choice == 6 || choice == 7) && vec_ok(v, dptr<float>(x))) {
+        if (m == 1) launch_nra_gemv_vec<1>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+        else launch_nra_gemv_vec<4>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+    } else if (choice == 0) {
+        if (m == 1) k_nra_gemv<1><<<grid, warps * 32, 0, ctx->stream>>>(v, dptr<float>(x), dptr<float>(y), m);
+        else k_nra_gemv<4><<<grid, warps * 32, 0, ctx->stream>>>(v, dptr<float>(x), dptr<float>(y), m);
+    } else if (m == 1) {
+        launch_nra_gemv<1>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+    } else {
+        launch_nra_gemv<4>(v, grid, warps * 32, ctx->stream, dptr<float>(x), dptr<float>(y), m);
+    }
+    return launch_status("nra_gemv");
+}
+
+atse_cuda_status atse_cuda_nra_gemv_xc(atse_cuda_ctx* ctx, uint64_t x, uint64_t xc, uint64_t words, uint64_t aux,
+                                      uint64_t y, int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group) {
+    ATSE_ENTER(ctx);
+    if (kind >= 8) { set_error("nra_gemv_xc: planar b5 runs only through nra_q8_gemv / dequant"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int choice = nra_kernel_choice();
+    if (sbe_fast_ok(v) && (reinterpret_cast<uintptr_t>(dptr<float>(x)) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(v.aux) & 15) == 0 && (reinterpret_cast<uintptr_t>(dptr<float>(xc)) & 15) == 0) {
+        // SBE single token: xc = x * c once (c is the first aux field of SBE), then sign sums on xc
+        k_nra_xc<<<(k / 4 + 255) / 256, 256, 0, ctx->stream>>>(dptr<float>(x), v.aux, dptr<float>(xc), k);
+        launch_sbe_gemv<1, true>(v, ctx->stream, dptr<float>(xc), dptr<float>(y), 1);
+        return launch_status("nra_gemv_xc");
+    }
+    // v7 (opt-in): int8 activations + int8 level table + dp4a, b4 SSF/SSFG only; anything else falls through to v6
+    if (choice == 7 && bits == 4 && (kind == NRA_SSF || kind == NRA_SSFG) && k % 32 == 0 &&
+        (reinterpret_cast<uintptr_t>(dptr<float>(xc)) & 15) == 0) {
+        int8_t* xq = dptr<int8_t>(xc);
+        float* sx = reinterpret_cast<float*>(xq + k);          // k % 32 == 0: 4-byte aligned, inside the 4k-byte buffer
+        k_nra_xq<<<(k + 255) / 256, 256, 0, ctx->stream>>>(dptr<float>(x), v.aux + v.rows, xq, sx, k);
+        const int warps = 4;
+        k_nra_gemv_dp4a<<<(n + warps - 1) / warps, warps * 32, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y));
+        return launch_status("nra_gemv_xc");
+    }
+    // v6 is the default single-token path (Phase 4B: +3% at 0.6B to +28% at 8B over v3, 3 repeats,
+    // same window); ATSE_NRA_KERNEL=v3|v2|v4|v5|generic selects another kernel through atse_cuda_nra_gemv
+    if ((choice != 6 && choice != 7) || bits > 4 || !vec_ok(v, dptr<float>(x)) ||
+        (reinterpret_cast<uintptr_t>(dptr<float>(xc)) & 15) != 0) {
+        return atse_cuda_nra_gemv(ctx, x, words, aux, y, 1, n, k, kind, bits, group);
+    }
+    k_nra_xc<<<(k / 4 + 255) / 256, 256, 0, ctx->stream>>>(dptr<float>(x), v.aux + v.rows, dptr<float>(xc), k);
+    const int warps = 4;
+    const dim3 grid((n + warps - 1) / warps);
+    if (bits == 2) k_nra_gemv_xc<2><<<grid, warps * 32, 0, ctx->stream>>>(v, dptr<float>(xc), dptr<float>(y));
+    else if (bits == 3) k_nra_gemv_xc<3><<<grid, warps * 32, 0, ctx->stream>>>(v, dptr<float>(xc), dptr<float>(y));
+    else k_nra_gemv_xc<4><<<grid, warps * 32, 0, ctx->stream>>>(v, dptr<float>(xc), dptr<float>(y));
+    return launch_status("nra_gemv_xc");
+}
+
+// ---- Prefill MMQ (opt-in ATSE_PREFILL=mmq). Additive symbols; the Rust bindings load them as optional, so an
+// older DLL keeps working and the engine simply keeps the bf16-dequant + cuBLAS path. Not yet run or tested. ----
+atse_cuda_status atse_cuda_nra_mmq_supported(int32_t k, int32_t kind, int32_t bits, int32_t group) {
+    if ((kind == 9 || kind == 10) && bits == 5) { kind -= 8; bits = 4; }   // planar b5: cp.async kernel (same checks)
+    return (bits == 4 && (kind == NRA_SSF || kind == NRA_SSFG) && k > 0 && k % MMQ_KS == 0 &&
+            (kind != NRA_SSFG || (group > 0 && group % 32 == 0 && k % group == 0)))
+               ? ATSE_CUDA_OK : ATSE_CUDA_ERR_INVALID_ARG;
+}
+
+atse_cuda_status atse_cuda_nra_mmq_quant(atse_cuda_ctx* ctx, uint64_t x, uint64_t aux, uint64_t q, int32_t m,
+                                        int32_t n, int32_t k) {
+    ATSE_ENTER(ctx);
+    if (m <= 0 || n <= 0 || k <= 0 || k % MMQ_KS != 0) {
+        set_error("nra_mmq_quant: m, n > 0 and k % 128 == 0 required");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const int64_t total = (int64_t)m * k;
+    int8_t* xq = dptr<int8_t>(q);
+    float* sx = reinterpret_cast<float*>(xq + total);     // k % 128 == 0: 4-byte aligned
+    const float* c = dptr<float>(aux) + n;                // SSF / SSFG aux: r[n], c[k], ...
+    if (m == 1 && q8_res_choice()) {   // one token with residual activations (the caller provides 2k + k/4 bytes)
+        k_xq_res<<<(unsigned)((k + 255) / 256), 256, 0, ctx->stream>>>(dptr<float>(x), c, xq, k);
+        return launch_status("nra_mmq_quant");
+    }
+    if (m > 1 && mmq_actres_on()) {   // residual activations (ATSE_MMQ_ACTRES, m > 1 only): the caller provides twice the plain scratch
+        int8_t* xq2 = xq + total + total / 32 * 4;
+        k_mmq_xq_res<<<(unsigned)((total + 255) / 256), 256, 0, ctx->stream>>>(
+            dptr<float>(x), c, xq, sx, xq2, reinterpret_cast<float*>(xq2 + total), total, k);
+        return launch_status("nra_mmq_quant");
+    }
+    if (m > 1 && mmq_a128()) {   // 2026-11-29: one scale per 128-K block (k % 128 == 0 checked above)
+        const int64_t warps = total / 128;
+        k_mmq_xq128<<<(unsigned)((warps * 32 + 255) / 256), 256, 0, ctx->stream>>>(dptr<float>(x), c, xq, sx, total, k);
+        return launch_status("nra_mmq_quant");
+    }
+    k_mmq_xq<<<(unsigned)((total + 255) / 256), 256, 0, ctx->stream>>>(dptr<float>(x), c, xq, sx, total, k);
+    return launch_status("nra_mmq_quant");
+}
+
+atse_cuda_status atse_cuda_nra_mmq_gemm(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux, uint64_t y,
+                                       int32_t m, int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group,
+                                       int32_t row0, int32_t nrows) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    if (atse_cuda_nra_mmq_supported(k, kind, bits, group) != ATSE_CUDA_OK) {
+        set_error("nra_mmq_gemm: only SSF / SSFG b4 with k % 128 == 0 (SSFG group % 32 == 0)");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (m <= 0 || row0 < 0 || nrows <= 0 || row0 + nrows > n) {
+        set_error("nra_mmq_gemm: bad m or row range");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int8_t* xq = dptr<int8_t>(q);
+    const float* sx = reinterpret_cast<const float*>(xq + (int64_t)m * k);
+    const int wmc = mmq_wm_choice();
+    if (m > 1 && mmq_actres_on() &&
+        (mmq_actres_mode() == 2 || (!v.planar && wmc != 6 && wmc != 8) || (v.planar && (wmc == 7 || wmc >= 9)))) {
+        // Gen 1 (opt-in ATSE_MMQ_ACTRES=2, m > 1; or =1 with a kernel variant that has no fused form): residual activations, reference two-pass form
+        float* yp = dptr<float>(y);
+        const size_t ny = (size_t)m * nrows;
+        float* tmp = mmq_actres_tmp(ctx->device, ny);
+        if (!tmp) { set_error("nra_mmq_gemm: residual-activation scratch allocation failed"); return ATSE_CUDA_ERR_OUT_OF_MEMORY; }
+        const int8_t* xq2 = xq + (int64_t)m * k + (int64_t)m * (k / 32) * 4;
+        const float* sx2 = reinterpret_cast<const float*>(xq2 + (int64_t)m * k);
+        atse_cuda_status s1 = mmq_gemm_one(ctx, v, xq, sx, yp, m, kind, group, row0, nrows);
+        if (s1 != ATSE_CUDA_OK) return s1;
+        s1 = mmq_gemm_one(ctx, v, xq2, sx2, tmp, m, kind, group, row0, nrows);
+        if (s1 != ATSE_CUDA_OK) return s1;
+        k_add_f32<<<(unsigned)((ny + 255) / 256), 256, 0, ctx->stream>>>(yp, tmp, ny);
+        return launch_status("nra_mmq_gemm");
+    }
+    return mmq_gemm_one(ctx, v, xq, sx, dptr<float>(y), m, kind, group, row0, nrows);
+}
+
+}  // extern "C"
+namespace {
+atse_cuda_status mmq_gemm_one(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* yout,
+                              int m, int kind, int group, int row0, int nrows) {
+    const uint64_t y = reinterpret_cast<uint64_t>(yout);
+    if (const int w3 = mmq_wm_choice(); w3 >= 9) {   // 2026-11-30 MMQ rewrite (ATSE_MMQ_WM=3 / 3b)
+        if (v.planar) launch_mmq_v3<true>(ctx, v, xq, sx, dptr<float>(y), m, row0, nrows, w3);
+        else launch_mmq_v3<false>(ctx, v, xq, sx, dptr<float>(y), m, row0, nrows, w3);
+        return launch_status("nra_mmq_gemm");
+    }
+    if (v.planar && mmq_wm_choice() == 7) return launch_mmq_cx8<true>(ctx, v, xq, sx, dptr<float>(y), m, row0, nrows);
+    if (v.planar) {   // planar b5: only the cp.async kernels read this layout
+        const dim3 grid((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN));
+        (void)grid;
+        if (mmq_wm_choice() == 8) launch_mmq_b4c<true, true>(ctx, v, xq, sx, dptr<float>(y), m, row0, nrows);
+        else launch_mmq_b4c<true, false>(ctx, v, xq, sx, dptr<float>(y), m, row0, nrows);
+        return launch_status("nra_mmq_gemm");
+    }
+    if (const int wm = mmq_wm_choice(); wm >= 2) {   // opt-in variants: 32 rows per warp, 128 rows per block
+        const dim3 grid((unsigned)((nrows + 127) / 128), (unsigned)((m + MMQ_BN - 1) / MMQ_BN));
+        const bool fold = (wm == 3 || wm == 5) && (kind == NRA_SSF || group % MMQ_KS == 0);
+        float* yp = dptr<float>(y);
+        if (wm == 7) return launch_mmq_cx8<false>(ctx, v, xq, sx, yp, m, row0, nrows);
+        if (wm == 6 || wm == 8) {
+            if (wm == 8) launch_mmq_b4c<false, true>(ctx, v, xq, sx, yp, m, row0, nrows);
+            else launch_mmq_b4c<false, false>(ctx, v, xq, sx, yp, m, row0, nrows);
+            return launch_status("nra_mmq_gemm");
+        }
+        if (wm >= 4) {
+            if (fold) k_nra_mmq_b4p<2, true><<<grid, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, yp, m, row0, nrows);
+            else k_nra_mmq_b4p<2, false><<<grid, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, yp, m, row0, nrows);
+        } else if (fold) {
+            k_nra_mmq_b4w<2, true><<<grid, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, yp, m, row0, nrows);
+        } else {
+            k_nra_mmq_b4w<2, false><<<grid, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, yp, m, row0, nrows);
+        }
+        return launch_status("nra_mmq_gemm");
+    }
+    const dim3 grid((unsigned)((nrows + MMQ_BM - 1) / MMQ_BM), (unsigned)((m + MMQ_BN - 1) / MMQ_BN));
+    k_nra_mmq_b4<<<grid, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), m, row0, nrows);
+    return launch_status("nra_mmq_gemm");
+}
+}  // namespace
+extern "C" {
+
+// Gen 1 (optional symbol): override the residual level of the q8 decode kernels for the following launches
+// (0 / 1 / 2; -1 = ATSE_DECODE_Q8_RES). The caller's scratch must fit the larger layout when the level is > 0.
+atse_cuda_status atse_cuda_mmq_res_override(int32_t on) {
+    if (on < -1 || on > 1) { set_error("mmq_res_override: -1, 0 or 1"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    atse_mmq_res_override_on = on;
+    return ATSE_CUDA_OK;
+}
+
+// Gen 1 (optional symbol, 2026-11-27): residual int8 activations for the following MMQ quant / GEMM launches
+// (-1 = ATSE_MMQ_ACTRES only, 0 = off, 1 = the variable's mode). With it on, the quant scratch must be twice the plain size.
+atse_cuda_status atse_cuda_mmq_actres_override(int32_t on) {
+    if (on < -1 || on > 1) { set_error("mmq_actres_override: -1, 0 or 1"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    atse_mmq_actres_override_on = on;
+    return ATSE_CUDA_OK;
+}
+
+// 2026-11-30 (optional symbol, MMQ rewrite tests): the MMQ kernel for the following launches, as mmq_wm_choice
+// returns it (-1 = ATSE_MMQ_WM; 1 = b4, 6 = 2c, 9 = v3 copy, 10 .. 15 = k_nra_mmq_pc variants).
+atse_cuda_status atse_cuda_mmq_kernel_override(int32_t k) {
+    if (k < -1 || k > 15) { set_error("mmq_kernel_override: -1 .. 15"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    atse_mmq_kernel_override = k;
+    return ATSE_CUDA_OK;
+}
+
+atse_cuda_status atse_cuda_q8_res_override(int32_t level) {
+    if (level < -1 || level > 2) { set_error("q8_res_override: level -1..2"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    atse_q8_res_override_level = level;
+    return ATSE_CUDA_OK;
+}
+
+// ---- Gen 1 D2 decode (opt-in ATSE_DECODE=q8, chosen by the engine). Additive optional symbols, as MMQ. ----
+atse_cuda_status atse_cuda_nra_q8_supported(int32_t k, int32_t kind, int32_t bits, int32_t group) {
+    if ((kind == 9 || kind == 10) && bits == 5) kind -= 8;   // planar b5 (k % 128 == 0 below)
+    return ((bits == 4 || (bits == 5 && k % 128 == 0)) && (kind == NRA_SSF || kind == NRA_SSFG) && k > 0 &&
+            k % 32 == 0 && (kind != NRA_SSFG || (group > 0 && group % 32 == 0 && k % group == 0)))
+               ? ATSE_CUDA_OK : ATSE_CUDA_ERR_INVALID_ARG;
+}
+
+// y[nrows] = rows [row0, row0 + nrows) of the NRA weight applied to ONE token quantized by atse_cuda_nra_mmq_quant
+// (m = 1: q = int8 xq[k] then f32 s[k/32]). k % 128 == 0 is NOT required here, but nra_mmq_quant requires it.
+atse_cuda_status atse_cuda_nra_q8_gemv(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux, uint64_t y,
+                                      int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group, int32_t row0,
+                                      int32_t nrows) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    if (atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK) {
+        set_error("nra_q8_gemv: only SSF / SSFG b4 (k % 32 == 0) or b5 (k % 128 == 0), SSFG group % 32 == 0");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (row0 < 0 || nrows <= 0 || row0 + nrows > n) {
+        set_error("nra_q8_gemv: bad row range");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (((words | q) & 15) != 0) {
+        set_error("nra_q8_gemv: words and activations must be 16-byte aligned");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int8_t* xq = dptr<int8_t>(q);
+    const float* sx = reinterpret_cast<const float*>(xq + k);
+    const int R = q8_rows_choice(), rows_per_cta = 4 * R;
+    int gshift = -1;   // log2(group / 32) when it is a power of two (SSFG), else the kernel divides
+    if ((kind & 7) == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+        for (gshift = 0; (32 << gshift) < group; ++gshift) {}
+    const unsigned grid = (unsigned)((nrows + rows_per_cta - 1) / rows_per_cta);
+    float* yp = dptr<float>(y);
+    // residual activations (ATSE_DECODE_Q8_RES=1): second int8 set after the first (see q8_res_choice)
+    const int8_t* xq2 = q8_res_choice() ? xq + k + k / 8 : nullptr;
+    const float* sx2 = xq2 ? reinterpret_cast<const float*>(xq2 + k) : nullptr;
+    if (v.planar) {   // planar b5: one row per warp
+        k_nra_q8_gemv_p5<<<(unsigned)((nrows + 3) / 4), 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2,
+                                                                               q8_res_choice() == 2);
+        return launch_status("nra_q8_gemv");
+    }
+    if (bits == 5) {   // k_nra_q8_gemv_b5<R>: ATSE_DECODE_Q8_R = 1 (default) | 2; 4 runs as 2
+        if (R >= 2) k_nra_q8_gemv_b5<2><<<(unsigned)((nrows + 7) / 8), 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2);
+        else k_nra_q8_gemv_b5<1><<<(unsigned)((nrows + 3) / 4), 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2);
+        return launch_status("nra_q8_gemv");
+    }
+    const bool tres = q8_res_choice() == 2;
+    if (R == 4) k_nra_q8_gemv<4><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2, tres);
+    else if (R == 2) k_nra_q8_gemv<2><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2, tres);
+    else k_nra_q8_gemv<1><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, xq2, sx2, tres);
+    return launch_status("nra_q8_gemv");
+}
+
+// Gen 1 Track 2.1 (optional symbol, 2026-11-27, UNTESTED): y [m, nrows] = rows [row0, row0 + nrows) of the NRA weight
+// applied to m (2..8) tokens quantized by atse_cuda_nra_mmq_quant(m) (xq [m, k], then s [m, k/32]); b4 (kinds 1 / 2)
+// or planar b5 (9 / 10). Per token bit-identical to atse_cuda_nra_q8_gemv (m = 1, ATSE_DECODE_Q8_R = 1, no residuals).
+atse_cuda_status atse_cuda_nra_q8_gemv_mt(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux, uint64_t y,
+                                         int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group, int32_t row0,
+                                         int32_t nrows, int32_t m) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    const bool p5 = kind >= 8 && bits == 5, b4 = kind < 8 && bits == 4;
+    if (!(p5 || b4) || m < 1 || m > 8 || k % 128 || atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK ||
+        row0 < 0 || nrows <= 0 || row0 + nrows > n || ((words | q) & 15)) {
+        set_error("nra_q8_gemv_mt: b4 or planar b5, 1 <= m <= 8, k % 128 == 0, valid row range, 16-byte aligned");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (q8_res_choice()) { set_error("nra_q8_gemv_mt: residual activations not supported"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int8_t* xq = dptr<int8_t>(q);
+    const float* sx = reinterpret_cast<const float*>(xq + (size_t)m * k);
+    int gshift = -1;
+    if ((kind & 7) == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+        for (gshift = 0; (32 << gshift) < group; ++gshift) {}
+    const unsigned grid = (unsigned)((nrows + 3) / 4);
+    float* yp = dptr<float>(y);
+#define MT_LAUNCH(MM)                                                                                                  \
+    if (p5) k_nra_q8_gemv_mt<MM, true><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, m);        \
+    else k_nra_q8_gemv_mt<MM, false><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, m);
+    if (m <= 2) { MT_LAUNCH(2) }
+    else if (m <= 4) { MT_LAUNCH(4) }
+    else { MT_LAUNCH(8) }
+#undef MT_LAUNCH
+    return launch_status("nra_q8_gemv_mt");
+}
+
+// Gen 1 D3 (optional symbol): `nparts` (1..3) NRA linears sharing x (same k, kind, bits, group), each y_p = W_p x,
+// in two launches. qbuf: nparts * (k + k/8) bytes (per part: int8 x * c_p, then f32 block scales); every part's row
+// count must be a multiple of 4 (else ATSE_CUDA_ERR_INVALID_ARG and the caller runs the parts separately).
+atse_cuda_status atse_cuda_nra_q8_gemv_parts(atse_cuda_ctx* ctx, uint64_t x, uint64_t qbuf, int32_t nparts,
+                                            const uint64_t* words, const uint64_t* aux, const uint64_t* y,
+                                            const int32_t* n, int32_t k, int32_t kind, int32_t bits, int32_t group) {
+    ATSE_ENTER(ctx);
+    if (nparts < 1 || nparts > Q8_MAX_PARTS || k % 128 != 0 || ((qbuf | x) & 15) != 0 ||
+        atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK) {
+        set_error("nra_q8_gemv_parts: 1..3 parts, k % 128 == 0, q8-supported spec, 16-byte aligned x and qbuf");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    Q8Parts P{};
+    P.n = nparts;
+    const int res = q8_res_choice();
+    const size_t stride = res ? (size_t)2 * k + k / 4 : (size_t)k + k / 8;   // per part (residual: two int8 sets)
+    int R = bits == 5 && kind < 8 && q8_rows_choice() >= 2 ? 2 : 1;   // rows per warp (packed b5 honours ATSE_DECODE_Q8_R = 2)
+    for (int p = 0; p < nparts; ++p)
+        if (n[p] % (4 * R) != 0) R = 1;                    // then 1 row per warp (rows % 4 is checked below)
+    int blk = 0;
+    for (int p = 0; p < nparts; ++p) {
+        atse_cuda_status s = check_nra(n[p], k, kind, bits, group);
+        if (s != ATSE_CUDA_OK) return s;
+        if (n[p] % (4 * R) != 0 || (words[p] & 15) != 0) {
+            set_error("nra_q8_gemv_parts: part rows % 4 == 0 and 16-byte aligned words required");
+            return ATSE_CUDA_ERR_INVALID_ARG;
+        }
+        P.v[p] = make_nra(words[p], aux[p], n[p], k, kind, bits, group);
+        P.xq[p] = dptr<int8_t>(qbuf) + p * stride;
+        P.y[p] = dptr<float>(y[p]);
+        P.blk0[p] = blk;
+        blk += n[p] / (4 * R);
+        int gs = -1;
+        if ((kind & 7) == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+            for (gs = 0; (32 << gs) < group; ++gs) {}
+        P.gshift[p] = gs;
+    }
+    P.blk0[nparts] = blk;
+    k_mmq_xq_parts<<<dim3((unsigned)((k + 255) / 256), (unsigned)nparts), 256, 0, ctx->stream>>>(dptr<float>(x), P, k, res);
+    atse_cuda_status s = launch_status("nra_q8_gemv_parts quant");
+    if (s != ATSE_CUDA_OK) return s;
+    if (kind >= 8) k_nra_q8_gemv_parts<6, 1><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
+    else if (bits == 5 && R == 2) k_nra_q8_gemv_parts<5, 2><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
+    else if (bits == 5) k_nra_q8_gemv_parts<5, 1><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
+    else k_nra_q8_gemv_parts<4, 1><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
+    return launch_status("nra_q8_gemv_parts");
+}
+
+// Gen 1 (2026-11-27, optional symbol; engine opt-in ATSE_DECODE_FUSE_MIXED=1): as nra_q8_gemv_parts, but each part
+// has its own kind / bits: b4 SSF / SSFG (kinds 1 / 2) or planar b5 (kinds 9 / 10), same k and group. The mixed
+// b4 / b5 models give q, k, v different widths in half the layers, which the single-spec entry cannot fuse. Each
+// CTA runs the unchanged single-part body of its part (b4: q8_body_b4<1>, planar b5: q8_body_p5), so every output
+// is bit-identical to the separate launches (one row per warp, as their defaults).
+static atse_cuda_status q8_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t qbuf, int32_t nparts,
+                                       const uint64_t* words, const uint64_t* aux, const uint64_t* y, const int32_t* n,
+                                       const int32_t* kinds, const int32_t* bits, int32_t k, int32_t group, bool quant);
+
+atse_cuda_status atse_cuda_nra_q8_gemv_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t qbuf, int32_t nparts,
+                                                  const uint64_t* words, const uint64_t* aux, const uint64_t* y,
+                                                  const int32_t* n, const int32_t* kinds, const int32_t* bits, int32_t k,
+                                                  int32_t group) {
+    return q8_parts_mixed(ctx, x, qbuf, nparts, words, aux, y, n, kinds, bits, k, group, true);
+}
+
+// Gen 1 (2026-11-27, optional symbol, Track 1.1): as nra_q8_gemv_parts_mixed, with qbuf already holding every part's
+// int8 activations (atse_cuda_add_norm_q8); x is unused. Residual activations (ATSE_DECODE_Q8_RES) are not supported.
+atse_cuda_status atse_cuda_nra_q8_gemv_parts_mixed_nq(atse_cuda_ctx* ctx, uint64_t qbuf, int32_t nparts,
+                                                     const uint64_t* words, const uint64_t* aux, const uint64_t* y,
+                                                     const int32_t* n, const int32_t* kinds, const int32_t* bits,
+                                                     int32_t k, int32_t group) {
+    return q8_parts_mixed(ctx, qbuf, qbuf, nparts, words, aux, y, n, kinds, bits, k, group, false);
+}
+
+static atse_cuda_status q8_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t qbuf, int32_t nparts,
+                                       const uint64_t* words, const uint64_t* aux, const uint64_t* y, const int32_t* n,
+                                       const int32_t* kinds, const int32_t* bits, int32_t k, int32_t group, bool quant) {
+    ATSE_ENTER(ctx);
+    if (nparts < 1 || nparts > Q8_MAX_PARTS || k % 128 != 0 || ((qbuf | x) & 15) != 0) {
+        set_error("nra_q8_gemv_parts_mixed: 1..3 parts, k % 128 == 0, 16-byte aligned x and qbuf");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    Q8Parts P{};
+    P.n = nparts;
+    const int res = q8_res_choice();
+    const size_t stride = res ? (size_t)2 * k + k / 4 : (size_t)k + k / 8;
+    int blk = 0;
+    for (int p = 0; p < nparts; ++p) {
+        const bool b4 = bits[p] == 4 && kinds[p] < 8, p5 = bits[p] == 5 && kinds[p] >= 8;
+        if (!(b4 || p5) || atse_cuda_nra_q8_supported(k, kinds[p], bits[p], group) != ATSE_CUDA_OK) {
+            set_error("nra_q8_gemv_parts_mixed: every part b4 (kind 1 / 2) or planar b5 (kind 9 / 10)");
+            return ATSE_CUDA_ERR_INVALID_ARG;
+        }
+        atse_cuda_status s = check_nra(n[p], k, kinds[p], bits[p], group);
+        if (s != ATSE_CUDA_OK) return s;
+        if (n[p] % 4 != 0 || (words[p] & 15) != 0) {
+            set_error("nra_q8_gemv_parts_mixed: part rows % 4 == 0 and 16-byte aligned words required");
+            return ATSE_CUDA_ERR_INVALID_ARG;
+        }
+        P.v[p] = make_nra(words[p], aux[p], n[p], k, kinds[p], bits[p], group);
+        P.xq[p] = dptr<int8_t>(qbuf) + p * stride;
+        P.y[p] = dptr<float>(y[p]);
+        P.blk0[p] = blk;
+        blk += n[p] / 4;
+        int gs = -1;
+        if ((kinds[p] & 7) == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+            for (gs = 0; (32 << gs) < group; ++gs) {}
+        P.gshift[p] = gs;
+    }
+    P.blk0[nparts] = blk;
+    if (!quant && res) { set_error("nra_q8_gemv_parts_mixed_nq: residual activations not supported"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    if (quant) {
+        k_mmq_xq_parts<<<dim3((unsigned)((k + 255) / 256), (unsigned)nparts), 256, 0, ctx->stream>>>(dptr<float>(x), P, k, res);
+        atse_cuda_status s = launch_status("nra_q8_gemv_parts_mixed quant");
+        if (s != ATSE_CUDA_OK) return s;
+    }
+    k_nra_q8_gemv_parts<7, 1><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
+    return launch_status("nra_q8_gemv_parts_mixed");
+}
+
+}  // extern "C"

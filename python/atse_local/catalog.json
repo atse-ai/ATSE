@@ -1,0 +1,59 @@
+{
+ "version": 1,
+ "hf_org": "atse-ai",
+ "note": "Ready ATSE conversions of open-license models. Entries with \"published\": false are listed but cannot be pulled until uploaded. Each quant names its Hugging Face repo, file, sha256 and size; the upstream license and source travel with the model.",
+ "models": [
+  {
+   "name": "qwen3-8b",
+   "title": "Qwen3 8B",
+   "desc": "Strong all-round chat and code model with a thinking mode, many languages.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-8B",
+   "tags": ["chat", "code", "multilingual", "thinking"],
+   "published": false,
+   "quants": {
+    "b4": {"repo": "atse-ai/qwen3-8b-atse", "file": "qwen3-8b-b4.atse", "sha256": null, "bytes": null,
+           "min_vram_mib": 7168, "desc": "ATSE 4-bit grid, best quality per byte"}
+   }
+  },
+  {
+   "name": "qwen3-4b",
+   "title": "Qwen3 4B",
+   "desc": "Fast model for 6-8 GB GPUs and laptops, with a thinking mode.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-4B",
+   "tags": ["chat", "code", "multilingual", "thinking", "small"],
+   "published": false,
+   "quants": {
+    "b4": {"repo": "atse-ai/qwen3-4b-atse", "file": "qwen3-4b-b4.atse", "sha256": null, "bytes": null,
+           "min_vram_mib": 4096, "desc": "ATSE 4-bit grid"}
+   }
+  },
+  {
+   "name": "qwen3-1.7b",
+   "title": "Qwen3 1.7B",
+   "desc": "Tiny and quick: runs on 4 GB GPUs and older cards.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-1.7B",
+   "tags": ["chat", "small"],
+   "published": false,
+   "quants": {
+    "b4": {"repo": "atse-ai/qwen3-1.7b-atse", "file": "qwen3-1.7b-b4.atse", "sha256": null, "bytes": null,
+           "min_vram_mib": 2048, "desc": "ATSE 4-bit grid"}
+   }
+  },
+  {
+   "name": "mistral-7b-instruct",
+   "title": "Mistral 7B Instruct v0.3",
+   "desc": "Well-known general assistant model with function calling.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Mistral-7B-Instruct-v0.3",
+   "tags": ["chat", "tools"],
+   "published": false,
+   "quants": {
+    "b4": {"repo": "atse-ai/mistral-7b-instruct-v0.3-atse", "file": "mistral-7b-instruct-v0.3-b4.atse", "sha256": null,
+           "bytes": null, "min_vram_mib": 6144, "desc": "ATSE 4-bit grid"}
+   }
+  }
+ ]
+}

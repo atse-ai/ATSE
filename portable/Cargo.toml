@@ -1,0 +1,28 @@
+[package]
+name = "atse-anygpu"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "ATSE on any GPU (AMD, Intel, NVIDIA, Apple) through wgpu: Vulkan, DX12, Metal. Separate from the CUDA engine."
+
+# Standalone workspace: the main ATSE workspace does not build this crate, and this crate changes nothing there.
+# The format crates are used read-only by path.
+[workspace]
+
+[dependencies]
+atse-core = { path = "../crates/atse-core" }
+atse-format = { path = "../crates/atse-format" }
+atse-storage = { path = "../crates/atse-storage" }
+atse-shards = { path = "../crates/atse-shards" }
+atse-compression = { path = "../crates/atse-compression" }
+atse-nra = { path = "../crates/atse-nra" }
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+serde_json = "1"
+
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[profile.release]
+debug = 1

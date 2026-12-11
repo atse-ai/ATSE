@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATSE Local</title>
+<meta name="claude:search" content="ATSE Local is a desktop app for running open-weight models on your own computer. You download ready models or convert any Hugging Face model with a chosen quantization, then chat with it. It shows your GPU memory, which models fit, and a local OpenAI-compatible API. Similar to LM Studio, Ollama or Strata.">
+<style>
+@font-face{font-family:"Space Grotesk";src:url(/static/sg.woff2) format("woff2");font-weight:500 700;font-display:swap}
+@font-face{font-family:"Inter";src:url(/static/inter.woff2) format("woff2");font-weight:400 600;font-display:swap}
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0d14,#eceff7);--mute:light-dark(#5a6072,#98a0b6);
+--line:light-dark(#e3e7f2,#1d2335);--zone:light-dark(#eef2ff,#111733);--zone2:light-dark(#f6f8ff,#0e1328);
+--cobalt:#1240e0;--cobalt-ink:light-dark(#1240e0,#7d9bff);--rail:light-dark(#1240e0,#0d1a4d);--red:#e8251a;
+--ok:light-dark(#0f7b46,#4fd08f);--code:light-dark(#0b1020,#060914);--shadow:light-dark(0 1px 2px #0b0d1410,0 1px 2px #0006);
+--disp:"Space Grotesk","Segoe UI",system-ui,sans-serif;--text:"Inter","Segoe UI",system-ui,sans-serif;
+--mono:"Cascadia Mono",Consolas,"SF Mono",monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 var(--text);overflow:hidden;
+display:grid;grid-template-columns:252px minmax(0,1fr)}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--cobalt-ink);outline-offset:2px}
+h1,h2,h3{font-family:var(--disp);font-weight:650;margin:0;letter-spacing:-.01em}
+svg{flex:none}
+[hidden]{display:none!important}
+
+/* rail */
+aside{background:var(--rail);color:#fff;display:flex;flex-direction:column;padding:20px 14px 16px;gap:4px;height:100%}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 22px}
+.brand b{font:700 19px/1 var(--disp);letter-spacing:-.01em}
+.brand span{font-size:12px;opacity:.7;display:block;margin-top:3px}
+aside nav{display:flex;flex-direction:column;gap:2px}
+aside nav button{all:unset;cursor:pointer;display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:10px;
+color:#ffffffc8;font-weight:500;min-height:24px}
+aside nav button:hover{background:#ffffff14;color:#fff}
+aside nav button.on{background:#fff;color:#0b1a5c}
+:root[data-theme=dark] aside nav button.on{background:#ffffff1f;color:#fff}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) aside nav button.on{background:#ffffff1f;color:#fff}}
+aside nav button:focus-visible{outline:2px solid #fff}
+.badge{margin-left:auto;background:#fff;color:var(--cobalt);font-size:11px;font-weight:600;border-radius:99px;padding:1px 7px}
+.machine{margin-top:auto;background:#00000026;border-radius:14px;padding:14px;display:grid;gap:10px;font-size:13px}
+.machine .k{opacity:.72;font-size:12px}
+.machine .gpu{font:600 14px/1.25 var(--disp)}
+.meter{height:8px;border-radius:99px;background:#ffffff2e;overflow:hidden}
+.meter i{display:block;height:100%;background:#fff;border-radius:99px}
+.loaded{display:flex;align-items:center;gap:8px}
+.dot{width:8px;height:8px;border-radius:50%;background:#ffffff55;flex:none}
+.topbar .dot{background:var(--line)}
+.dot.on,.topbar .dot.on{background:#3ee08e;box-shadow:0 0 0 3px #3ee08e33}
+.dot.wait,.topbar .dot.wait{background:#ffc53d;animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.35}}
+
+/* main */
+main{height:100%;overflow:auto;position:relative}
+.view{display:none;padding:32px clamp(16px,4vw,48px) 48px;max-width:1240px}
+.view.on{display:block}
+.head{display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+.head h1{font-size:clamp(30px,3.4vw,44px);line-height:1.05}
+.head p{margin:6px 0 0;color:var(--mute);max-width:62ch}
+.sp{flex:1}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:0 16px;border-radius:10px;
+border:1px solid var(--line);background:var(--bg);font-weight:550;white-space:nowrap}
+.btn:hover{border-color:var(--cobalt-ink)}
+.btn.pri{background:var(--cobalt);border-color:var(--cobalt);color:#fff}
+.btn.pri:hover{background:#0d33bb}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--mute)}
+.btn.ghost:hover{color:var(--ink);background:var(--zone)}
+.btn.icon{padding:0;width:40px}
+.btn.del:hover{color:var(--red);border-color:var(--red)}
+.chip{display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:3px 10px;font-size:12.5px;font-weight:550;
+background:var(--zone);color:var(--cobalt-ink);white-space:nowrap;font-family:var(--text);letter-spacing:0}
+.chip.red{background:color-mix(in srgb,var(--red) 12%,transparent);color:var(--red)}
+.chip.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
+.chip.plain{background:transparent;border:1px solid var(--line);color:var(--mute)}
+.muted{color:var(--mute)}.small{font-size:13px}
+input[type=text],select{min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 14px;font-size:16px}
+input[type=text]:focus,select:focus{border-color:var(--cobalt-ink);outline:none;box-shadow:0 0 0 3px color-mix(in srgb,var(--cobalt) 22%,transparent)}
+h2{font-size:20px;margin:36px 0 14px}
+
+/* chat */
+#v-chat.on{display:flex;flex-direction:column;height:100%;padding:0;max-width:none}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px clamp(16px,3vw,32px);border-bottom:1px solid var(--line);flex-wrap:wrap;min-height:64px}
+.topbar .api{font:13px var(--mono);color:var(--mute);background:var(--zone2);border:1px solid var(--line);border-radius:8px;
+padding:2px 4px 2px 10px;display:flex;align-items:center;gap:6px;overflow:hidden}
+.topbar .api span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#thread{flex:1;overflow:auto;padding:28px 16px 12px}
+.col{max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:24px}
+.hero{max-width:780px;margin:5vh auto 0;display:grid;gap:22px}
+.hero h1{font-size:clamp(32px,4.2vw,52px);line-height:1.05}
+.hero .lead{color:var(--mute);font-size:17px;margin:-8px 0 0}
+.pick{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:12px}
+.pick button{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;gap:6px;
+background:var(--bg);box-shadow:var(--shadow)}
+.pick button:hover{border-color:var(--cobalt-ink)}
+.pick button.sel{border-color:var(--cobalt);box-shadow:0 0 0 3px color-mix(in srgb,var(--cobalt) 20%,transparent)}
+.pick b{font:600 17px/1.2 var(--disp)}
+.sugg{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:10px}
+.sugg button{all:unset;cursor:pointer;background:var(--zone2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14px}
+.sugg button:hover{border-color:var(--cobalt-ink)}
+.msg{display:flex;gap:12px}
+.msg.user{justify-content:flex-end}
+.msg.user .body{background:var(--zone);border-radius:16px 16px 4px 16px;padding:10px 15px;max-width:85%;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.bot .av{width:30px;height:30px;border-radius:9px;background:var(--cobalt);display:grid;place-items:center;flex:none;margin-top:2px}
+.msg.bot .body{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;padding-top:3px;font-size:15.5px}
+.msg .meta{font-size:12.5px;color:var(--mute);margin-top:10px;white-space:normal}
+details.think{border-left:2px solid var(--line);padding-left:12px;margin-bottom:10px;color:var(--mute);font-size:13.5px;white-space:pre-wrap}
+details.think summary{cursor:pointer;font-weight:550;white-space:normal}
+.code{background:var(--code);color:#e6e9f2;border-radius:12px;overflow:hidden;margin:12px 0;white-space:normal}
+.code .ch{display:flex;align-items:center;justify-content:space-between;padding:6px 8px 6px 14px;font:12px var(--mono);color:#8b93ab;background:#ffffff0a}
+.code .ch button{all:unset;cursor:pointer;padding:4px 10px;border-radius:6px;color:#c9cfdf;font-family:var(--text)}
+.code .ch button:hover{background:#ffffff14}
+.code pre{margin:0;padding:14px 16px;font:13.5px/1.6 var(--mono);overflow-x:auto;white-space:pre}
+.composer{padding:10px 16px 18px}
+.box{max-width:780px;margin:0 auto;border:1px solid var(--line);border-radius:18px;background:var(--bg);
+box-shadow:0 8px 30px light-dark(#1240e014,#0008);padding:10px 10px 10px 16px;display:grid;gap:6px}
+.box:focus-within{border-color:var(--cobalt-ink)}
+.box textarea{border:0;outline:none;resize:none;background:transparent;font-size:16px;line-height:1.5;min-height:26px;max-height:220px;padding:6px 0}
+.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tools select{min-height:36px;font-size:14px;padding:0 10px;border-radius:9px;background:var(--zone2)}
+.switch{display:inline-flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;color:var(--mute);min-height:36px;padding:0 6px}
+.switch input{appearance:none;width:34px;height:20px;border-radius:99px;background:var(--line);position:relative;margin:0;cursor:pointer;transition:.15s}
+.switch input::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;top:2px;left:2px;transition:.15s;box-shadow:0 1px 2px #0004}
+.switch input:checked{background:var(--cobalt)}.switch input:checked::after{left:16px}
+.send{width:40px;height:40px;border-radius:12px;border:0;background:var(--cobalt);color:#fff;display:grid;place-items:center}
+.send:disabled{background:var(--line);color:var(--mute);cursor:default}
+.hint{max-width:780px;margin:8px auto 0;text-align:center;font-size:12.5px;color:var(--mute)}
+
+/* models */
+.rows{border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.mrow{display:grid;grid-template-columns:minmax(0,1.4fr) 100px minmax(0,1.4fr) auto;gap:16px;align-items:center;padding:14px 18px;border-top:1px solid var(--line)}
+.mrow:first-child{border-top:0}
+.mrow .n{font:600 16px/1.3 var(--disp);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mrow .acts{display:flex;gap:8px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px}
+.card{border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:14px;background:var(--bg);box-shadow:var(--shadow)}
+.card h3{font-size:21px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.card p{margin:0;color:var(--mute);font-size:14px;flex:1}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;white-space:nowrap}
+.figs div{display:grid}
+.figs b{font:650 20px/1.1 var(--disp)}
+.figs b.lic{font:600 14px/1.43 var(--text)}
+.figs span{font-size:12px;color:var(--mute)}
+.fit{display:grid;gap:6px}
+.fit .bar{height:10px;border-radius:99px;background:var(--zone);position:relative;overflow:hidden}
+.fit .bar i{position:absolute;inset:0 auto 0 0;border-radius:99px;background:var(--cobalt)}
+.fit.no .bar i{background:var(--red)}
+.fit .lbl{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--mute)}
+.fit.no .lbl span:first-child{color:var(--red)}
+.empty{border:1.5px dashed var(--line);border-radius:14px;padding:26px;text-align:center;color:var(--mute)}
+
+/* convert */
+.src{display:flex;gap:10px;flex-wrap:wrap}
+.src input{flex:1 1 320px;min-height:52px;font-size:17px}
+.src .btn{min-height:52px;padding:0 22px}
+.ex{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+.ex button{all:unset;cursor:pointer;font:13px var(--mono);border:1px solid var(--line);border-radius:8px;padding:5px 10px;color:var(--mute)}
+.ex button:hover{color:var(--cobalt-ink);border-color:var(--cobalt-ink)}
+.sum{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:32px 0 16px}
+.sum h2{margin:0;font-size:26px}
+.legend{display:flex;gap:16px;font-size:12.5px;color:var(--mute);align-items:center;flex-wrap:wrap}
+.legend i{display:inline-block;width:3px;height:14px;background:var(--red);vertical-align:middle;margin-right:6px}
+.qlist{display:grid;gap:8px}
+.q{all:unset;cursor:pointer;display:grid;grid-template-columns:150px minmax(0,1fr) 100px;gap:18px;align-items:center;
+padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.q:hover{border-color:var(--cobalt-ink)}
+.q.sel{border-color:var(--cobalt);background:var(--zone2);box-shadow:0 0 0 3px color-mix(in srgb,var(--cobalt) 16%,transparent)}
+.q .qn{font:600 16px/1.2 var(--disp)}
+.q .tag{font-size:12px;margin-top:3px;color:var(--mute)}
+.q .tag.rec{color:var(--cobalt-ink);font-weight:600}.q .tag.over{color:var(--red);font-weight:600}
+.q .qd{font-size:12.5px;color:var(--mute);margin-top:4px}
+.q .track{position:relative;height:16px;background:var(--zone);border-radius:5px}
+.q .track i{position:absolute;left:0;top:0;bottom:0;border-radius:5px;background:var(--cobalt)}
+.q.over .track i{background:repeating-linear-gradient(135deg,var(--red) 0 6px,color-mix(in srgb,var(--red) 50%,transparent) 6px 12px)}
+.q .track u{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--red);border-radius:2px}
+.q .gb{text-align:right;font:600 17px/1.2 var(--disp)}
+.q .gb span{display:block;font:12px var(--text);color:var(--mute);margin-top:2px}
+.go{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:18px;padding:18px;border-radius:14px;background:var(--zone)}
+.go label{display:flex;align-items:center;gap:10px;font-weight:550}
+.jobs{display:grid;gap:10px}
+.job{border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:grid;gap:10px}
+.job .top{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.job .top b{font:600 15px var(--disp)}
+.prog{height:6px;border-radius:99px;background:var(--zone);overflow:hidden;position:relative}
+.prog i{position:absolute;inset:0 auto 0 0;background:var(--cobalt);border-radius:99px}
+.prog.ind i{width:30%;animation:slide 1.4s ease-in-out infinite}
+@keyframes slide{from{left:-30%}to{left:100%}}
+
+/* computer */
+.readouts{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:16px}
+.big{border-radius:18px;padding:26px;background:var(--rail);color:#fff;display:grid;gap:18px;align-content:start}
+.big .k{font-size:13px;opacity:.75}
+.big h3{font-size:clamp(26px,2.8vw,38px);line-height:1.05}
+.big .meter{height:12px}
+.big .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;border-top:1px solid #ffffff2e;padding-top:16px}
+.big .stats div{display:grid;gap:2px}.big .stats b{font:650 20px/1.1 var(--disp)}.big .stats span{font-size:12px;opacity:.75}
+.big .row{display:flex;justify-content:space-between;gap:8px;font-size:13px;opacity:.85}
+.panel{border:1px solid var(--line);border-radius:18px;padding:22px;display:grid;gap:12px;align-content:start}
+.panel .k{font-size:13px;color:var(--mute)}
+.panel .v{font:650 28px/1.1 var(--disp)}
+.panel .meter{background:var(--zone)}.panel .meter i{background:var(--cobalt)}
+.fits{display:grid;gap:12px;max-width:820px}
+.fitrow{display:grid;grid-template-columns:110px minmax(0,1fr) 110px;gap:16px;align-items:center}
+.fitrow b{font:600 15px var(--disp)}
+.fitrow .bar{height:12px;border-radius:99px;background:var(--zone);overflow:hidden}
+.fitrow .bar i{display:block;height:100%;background:var(--cobalt);border-radius:99px}
+.fitrow .chip{justify-self:start}
+.kv{display:grid;grid-template-columns:150px minmax(0,1fr);gap:8px 16px;font-size:14px;max-width:820px}
+.kv dt{color:var(--mute)}.kv dd{margin:0;overflow-wrap:anywhere}
+
+/* toast + dialog */
+#toasts{position:fixed;right:20px;bottom:20px;display:grid;gap:8px;z-index:9}
+.toast{background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:12px;font-size:14px;max-width:360px;box-shadow:0 10px 30px #0004;animation:in .2s}
+.toast.err{background:var(--red);color:#fff}
+@keyframes in{from{transform:translateY(8px);opacity:0}}
+dialog{border:0;border-radius:18px;padding:24px;max-width:420px;background:var(--bg);color:var(--ink);box-shadow:0 20px 60px #0006}
+dialog::backdrop{background:#0a0d1880}
+dialog h3{font-size:20px;margin-bottom:8px}
+dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
+
+@media(max-width:860px){
+ body{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
+ aside{flex-direction:row;align-items:center;padding:10px 12px;height:auto;overflow-x:auto}
+ .brand{padding:0 8px 0 0}.brand span,.machine{display:none}
+ aside nav{flex-direction:row}aside nav button .t{display:none}
+ .readouts{grid-template-columns:1fr}.big .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .mrow{grid-template-columns:minmax(0,1fr) auto}.mrow .src2,.mrow .sz{display:none}
+ .q{grid-template-columns:minmax(0,1fr) 90px}.q .bars{grid-column:1/-1;order:3}
+ .fitrow{grid-template-columns:70px minmax(0,1fr) 90px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="9" fill="#fff"/>
+      <rect x="7" y="8" width="20" height="4.5" rx="2.2" fill="#1240e0"/><rect x="7" y="14.75" width="14" height="4.5" rx="2.2" fill="#1240e0" opacity=".7"/>
+      <rect x="7" y="21.5" width="8" height="4.5" rx="2.2" fill="#1240e0" opacity=".45"/></svg>
+    <div><b>ATSE Local</b><span>models on your machine</span></div>
+  </div>
+  <nav>
+    <button data-v="chat" class="on"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/></svg><span class="t">Chat</span></button>
+    <button data-v="models"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg><span class="t">Models</span><span class="badge" id="nInst" hidden></span></button>
+    <button data-v="convert"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h12l-3-3"/><path d="M20 17H8l3 3"/></svg><span class="t">Convert</span><span class="badge" id="nJobs" hidden></span></button>
+    <button data-v="pc"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><span class="t">This computer</span></button>
+  </nav>
+  <div class="machine">
+    <div><div class="k">GPU</div><div class="gpu" id="mGpu">Checking...</div></div>
+    <div><div class="meter"><i id="mBar" style="width:0"></i></div><div class="k" id="mVram" style="margin-top:6px"></div></div>
+    <div class="loaded"><span class="dot" id="mDot"></span><span id="mModel">No model loaded</span></div>
+  </div>
+</aside>
+
+<main>
+  <section class="view on" id="v-chat">
+    <div class="topbar">
+      <span class="dot" id="tDot"></span><b id="tModel" style="font-family:var(--disp);font-size:16px">No model loaded</b>
+      <span class="sp"></span>
+      <div class="api" id="tApi" hidden><span id="tApiUrl"></span>
+        <button class="btn ghost" style="min-height:28px;padding:0 8px" id="copyApi" title="Copy the API address">Copy</button></div>
+      <button class="btn" id="ejectBtn" hidden>Unload</button>
+      <button class="btn ghost" id="newChat">New chat</button>
+    </div>
+    <div id="thread">
+      <div class="hero" id="hero">
+        <h1 id="heroTitle">Pick a model to start</h1>
+        <p class="lead" id="heroLead">Everything runs on this computer. Nothing you type leaves it.</p>
+        <div class="pick" id="pick"></div>
+        <div class="sugg" id="sugg"></div>
+      </div>
+      <div class="col" id="col"></div>
+    </div>
+    <div class="composer">
+      <div class="box">
+        <textarea id="prompt" rows="1" placeholder="Message the model..." aria-label="Message"></textarea>
+        <div class="tools">
+          <select id="chatModel" aria-label="Model"></select>
+          <select id="chatCtx" aria-label="Context length">
+            <option value="4096">4K context</option><option value="8192">8K context</option>
+            <option value="16384">16K context</option><option value="32768">32K context</option></select>
+          <label class="switch"><input type="checkbox" id="thinking"> Think first</label>
+          <span class="sp"></span>
+          <button class="send" id="sendBtn" aria-label="Send" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+        </div>
+      </div>
+      <div class="hint">Enter to send, Shift + Enter for a new line</div>
+    </div>
+  </section>
+
+  <section class="view" id="v-models">
+    <div class="head"><div><h1>Models</h1><p>Ready ATSE models download in one click. Smaller quants use less memory
+      and run faster; larger ones answer better.</p></div><span class="sp"></span>
+      <input type="text" id="search" placeholder="Search models" aria-label="Search models" style="width:260px"></div>
+    <h2 style="margin-top:8px">On this computer</h2>
+    <div id="installed"></div>
+    <h2>Library</h2>
+    <div class="cards" id="catalog"></div>
+  </section>
+
+  <section class="view" id="v-convert">
+    <div class="head"><div><h1>Convert any model</h1><p>Paste a Hugging Face model or a folder with safetensors
+      weights. ATSE Local reads its size, shows what fits your GPU and converts it on this computer.</p></div></div>
+    <div class="src">
+      <input type="text" id="srcModel" placeholder="org/model, e.g. Qwen/Qwen3-8B" aria-label="Model to convert" autocomplete="off" spellcheck="false">
+      <button class="btn pri" id="checkBtn">Check sizes</button>
+    </div>
+    <div class="ex"><span class="muted small">Try</span>
+      <button data-ex="Qwen/Qwen3-8B">Qwen/Qwen3-8B</button><button data-ex="Qwen/Qwen3-4B">Qwen/Qwen3-4B</button>
+      <button data-ex="mistralai/Mistral-7B-Instruct-v0.3">mistralai/Mistral-7B-Instruct-v0.3</button></div>
+    <div id="quantArea"></div>
+    <h2>Jobs</h2>
+    <div class="jobs" id="jobs"><div class="empty">Downloads and conversions show up here.</div></div>
+  </section>
+
+  <section class="view" id="v-pc">
+    <div class="head"><div><h1>This computer</h1><p>What ATSE Local found. Nothing is sent anywhere.</p></div></div>
+    <div class="readouts" id="readouts"></div>
+    <h2>What fits your GPU</h2>
+    <p class="muted small" style="margin:-6px 0 16px">Best quant per model size, for 4K context. Estimates; the convert page shows exact numbers for a model.</p>
+    <div class="fits" id="fits"></div>
+    <h2>Details</h2>
+    <dl class="kv" id="details"></dl>
+  </section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<dialog id="dlg"><h3 id="dlgT"></h3><div class="muted" id="dlgB"></div>
+  <div class="acts"><button class="btn" id="dlgNo">Cancel</button><button class="btn pri" id="dlgYes">OK</button></div></dialog>
+
+<script>
+{
+"use strict";
+const TOKEN = "__ATSE_TOKEN__";
+const $ = s => document.querySelector(s);
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+};
+const gb = mib => mib == null ? "?" : mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MB`;
+const LOGO = '<svg width="16" height="16" viewBox="0 0 34 34" aria-hidden="true"><rect x="5" y="7" width="24" height="5" rx="2.5" fill="#fff"/><rect x="5" y="14.5" width="17" height="5" rx="2.5" fill="#fff" opacity=".75"/><rect x="5" y="22" width="10" height="5" rx="2.5" fill="#fff" opacity=".5"/></svg>';
+let doc = null, installed = [], catalog = [], serve = {running: false}, history = [], busy = false;
+let quantChoice = null, lastQ = null, jobTimer = null, serveTimer = null;
+const seenDone = new Set(), started = Date.now();
+
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-ATSE-Token": TOKEN, "Content-Type": "application/json"},
+    body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+function toast(msg, err) {
+  const t = el("div", {class: "toast" + (err ? " err" : "")}, msg);
+  $("#toasts").append(t); setTimeout(() => t.remove(), err ? 6000 : 3000);
+}
+function ask(title, body, yes = "OK") {
+  return new Promise(res => {
+    const d = $("#dlg"); $("#dlgT").textContent = title; $("#dlgB").textContent = body; $("#dlgYes").textContent = yes;
+    const done = v => { d.close(); res(v); };
+    $("#dlgYes").onclick = () => done(true); $("#dlgNo").onclick = () => done(false); d.oncancel = () => done(false);
+    d.showModal();
+  });
+}
+
+// ---------------------------------------------------------------- navigation
+function show(v) {
+  document.querySelectorAll("aside nav button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  document.querySelectorAll(".view").forEach(s => s.classList.toggle("on", s.id === "v-" + v));
+  if (v === "models") refreshModels();
+  if (v === "pc") renderPc();
+  if (v === "convert") pollJobs();
+}
+document.querySelectorAll("aside nav button").forEach(b => b.addEventListener("click", () => show(b.dataset.v)));
+
+// ---------------------------------------------------------------- machine
+const freeMib = () => doc?.run_on?.free_mib ?? null;
+const topGpu = () => doc ? [...doc.gpus].sort((a, b) => b.free_mib - a.free_mib)[0] : null;
+async function refreshDoctor() {
+  try { doc = await api("/api/doctor"); } catch { return; }
+  const g = topGpu();
+  if (g) {
+    $("#mGpu").textContent = g.name.replace(/^NVIDIA\s+/, "");
+    $("#mBar").style.width = `${Math.round(100 * (g.vram_mib - g.free_mib) / g.vram_mib)}%`;
+    $("#mVram").textContent = `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`;
+  } else {
+    $("#mGpu").textContent = doc.backends.portable ? "Any-GPU engine" : "No GPU engine";
+    $("#mVram").textContent = `${gb(doc.ram.free_mib)} RAM free`;
+  }
+  if ($("#v-pc").classList.contains("on")) renderPc();
+}
+
+// ---------------------------------------------------------------- models
+const ref = m => `${m.name}:${m.quant}`;
+async function refreshInstalled() {
+  installed = (await api("/api/installed")).models;
+  const n = $("#nInst"); n.hidden = !installed.length; n.textContent = installed.length;
+  const sel = $("#chatModel"), keep = sel.value;
+  sel.replaceChildren(...(installed.length ? installed.map(m => el("option", {value: ref(m)}, ref(m)))
+                                           : [el("option", {value: ""}, "No models yet")]));
+  if (keep && installed.some(m => ref(m) === keep)) sel.value = keep;
+  renderHero();
+}
+function fitBar(need) {
+  const free = freeMib();
+  if (!need || !free) return null;
+  const ok = need <= free;
+  return el("div", {class: "fit" + (ok ? "" : " no")},
+    el("div", {class: "bar"}, el("i", {style: `width:${Math.min(100, 100 * need / free)}%`})),
+    el("div", {class: "lbl"}, el("span", {}, ok ? "Fits your GPU" : "Too large"),
+       el("span", {}, ok ? `${gb(need)} of ${gb(free)} free` : `needs ${gb(need)}, ${gb(free)} free`)));
+}
+async function refreshModels() {
+  await refreshInstalled();
+  catalog = (await api("/api/catalog")).models;
+  renderModels();
+}
+function svgTrash() {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("width", "18"); s.setAttribute("height", "18"); s.setAttribute("viewBox", "0 0 24 24");
+  s.innerHTML = '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
+  return s;
+}
+function renderModels() {
+  const q = $("#search").value.trim().toLowerCase();
+  const match = s => !q || s.toLowerCase().includes(q);
+  const inst = installed.filter(m => match(ref(m) + " " + (m.source || m.repo || "")));
+  $("#installed").replaceChildren(inst.length ? el("div", {class: "rows"}, inst.map(m => el("div", {class: "mrow"},
+      el("div", {class: "n"}, m.title || m.name, el("span", {class: "chip"}, m.quant)),
+      el("div", {class: "sz muted"}, gb(m.bytes / 1048576)),
+      el("div", {class: "src2 muted small"}, m.kind === "converted" ? `Converted from ${m.source}` : "From the library"),
+      el("div", {class: "acts"},
+        el("button", {class: "btn pri", onclick: () => { show("chat"); loadModel(ref(m)); }}, "Chat"),
+        el("button", {class: "btn icon del", title: "Delete", "aria-label": `Delete ${ref(m)}`, onclick: () => removeModel(ref(m))}, svgTrash())))))
+    : el("div", {class: "empty"}, installed.length ? "No match." : "No models yet. Download one from the library or convert any Hugging Face model."));
+  const have = new Set(installed.map(ref));
+  const cat = catalog.filter(m => match(m.ref + " " + m.title + " " + m.desc));
+  $("#catalog").replaceChildren(...cat.map(m => el("div", {class: "card"},
+    el("h3", {}, m.title, el("span", {class: "chip"}, m.ref.split(":")[1]),
+       have.has(m.ref) && el("span", {class: "chip ok"}, "Installed")),
+    el("p", {}, m.desc),
+    el("div", {class: "figs"},
+      el("div", {}, el("b", {}, m.size_mib ? gb(m.size_mib) : "–"), el("span", {}, "download")),
+      el("div", {}, el("b", {}, gb(m.min_vram_mib)), el("span", {}, "GPU memory")),
+      el("div", {}, el("b", {class: "lic"}, (m.license || "?").replace(/^apache-2\.0$/i, "Apache 2.0")), el("span", {}, "license"))),
+    fitBar(m.min_vram_mib),
+    have.has(m.ref) ? el("button", {class: "btn", onclick: () => { show("chat"); loadModel(m.ref); }}, "Open in chat")
+      : el("button", {class: "btn pri", disabled: !m.available, onclick: () => pull(m.ref)}, m.available ? "Download" : "Coming soon"))));
+}
+$("#search").addEventListener("input", renderModels);
+async function pull(r) {
+  try { await api("/api/pull", {ref: r}); toast(`Downloading ${r}`); show("convert"); } catch (e) { toast(e.message, true); }
+}
+async function removeModel(r) {
+  if (!await ask(`Delete ${r}?`, "The model file is removed from this computer. You can download or convert it again later.", "Delete")) return;
+  try { await api("/api/rm", {ref: r}); toast(`Deleted ${r}`); refreshModels(); refreshServe(); } catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- convert
+document.querySelectorAll("[data-ex]").forEach(b => b.addEventListener("click", () => { $("#srcModel").value = b.dataset.ex; check(); }));
+$("#checkBtn").addEventListener("click", () => check());
+$("#srcModel").addEventListener("keydown", e => { if (e.key === "Enter") check(); });
+async function check() {
+  const model = $("#srcModel").value.trim();
+  if (!model) return;
+  $("#quantArea").replaceChildren(el("div", {class: "sum"}, el("span", {class: "muted"}, `Reading ${model}...`)));
+  try { lastQ = await api("/api/quants", {model}); quantChoice = lastQ.recommended; renderQuants(); }
+  catch (e) { $("#quantArea").replaceChildren(el("div", {class: "sum"}, el("span", {class: "chip red"}, e.message))); }
+}
+function renderQuants() {
+  const q = lastQ, free = q.free_mib, max = Math.max(...q.rows.map(r => r.need_mib), free || 0) * 1.04;
+  const name = (document.querySelector("#convName")?.value) || q.model.replace(/[\\/]+$/, "").split(/[\\/]/).pop().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const rows = q.rows.map(r => {
+    const over = free && r.need_mib > free;
+    const tag = r.quant === q.recommended ? ["rec", "Recommended"] : over ? ["over", "Won't fit"] : r.needs_gpu_to_make ? ["", "Made on the GPU"] : ["", ""];
+    return el("button", {class: "q" + (r.quant === quantChoice ? " sel" : "") + (over ? " over" : ""), role: "radio",
+        "aria-checked": String(r.quant === quantChoice), onclick: () => { quantChoice = r.quant; renderQuants(); }},
+      el("div", {}, el("div", {class: "qn"}, r.quant), tag[1] && el("div", {class: "tag " + tag[0]}, tag[1])),
+      el("div", {class: "bars"}, el("div", {class: "track"}, el("i", {style: `width:${100 * r.need_mib / max}%`}),
+          free && el("u", {style: `left:${100 * free / max}%`})), el("div", {class: "qd"}, r.desc)),
+      el("div", {class: "gb"}, gb(r.need_mib), el("span", {}, `${gb(r.weights_mib)} file`)));
+  });
+  $("#quantArea").replaceChildren(
+    el("div", {class: "sum"}, el("h2", {}, q.model), el("span", {class: "chip"}, `${q.params_b}B parameters`),
+       el("span", {class: "sp"}),
+       el("div", {class: "legend"}, el("span", {}, el("i", {}), free ? `Your free GPU memory: ${gb(free)}` : "GPU memory unknown"),
+          el("span", {}, `Bars: memory to run at ${q.context / 1024}K context`))),
+    el("div", {class: "qlist", role: "radiogroup", "aria-label": "Quant type"}, rows),
+    el("div", {class: "go"},
+      el("label", {}, "Save as", el("input", {type: "text", id: "convName", value: name, style: "width:240px", "aria-label": "Local name"})),
+      el("button", {class: "btn pri", style: "min-height:44px;padding:0 22px", onclick: convert}, `Convert to ${quantChoice}`),
+      el("span", {class: "muted small"}, "Gated models need HF_TOKEN set before starting the app.")));
+}
+async function convert() {
+  try {
+    await api("/api/convert", {model: $("#srcModel").value.trim(), quant: quantChoice, name: $("#convName").value.trim()});
+    toast("Conversion started"); pollJobs();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- jobs
+async function pollJobs() {
+  clearTimeout(jobTimer);
+  let jobs = [];
+  try { jobs = (await api("/api/jobs")).jobs; } catch { return; }
+  const running = jobs.filter(j => j.status === "running");
+  const b = $("#nJobs"); b.hidden = !running.length; b.textContent = running.length;
+  $("#jobs").replaceChildren(...(jobs.length ? jobs.map(j => {
+    const pct = (j.progress.match(/([\d.]+)%/) || [])[1];
+    const t = `${Math.floor(j.seconds / 60)}:${String(Math.round(j.seconds % 60)).padStart(2, "0")}`;
+    return el("div", {class: "job"},
+      el("div", {class: "top"}, el("b", {}, j.title), el("span", {class: "chip plain"}, j.kind === "pull" ? "Download" : "Convert"),
+        el("span", {class: "chip " + (j.status === "done" ? "ok" : j.status === "failed" ? "red" : "")},
+          j.status === "running" ? "Running" : j.status === "done" ? "Done" : "Failed"),
+        el("span", {class: "sp"}), el("span", {class: "muted small"}, t)),
+      j.status === "running" && el("div", {class: "prog" + (pct ? "" : " ind")}, el("i", {style: pct ? `width:${pct}%` : ""})),
+      j.progress && el("div", {class: "muted small"}, j.progress));
+  }) : [el("div", {class: "empty"}, "Downloads and conversions show up here.")]));
+  for (const j of jobs) if (j.status !== "running" && !seenDone.has(j.id)) {
+    seenDone.add(j.id);
+    if (Date.now() - started > 3000) toast(j.status === "done" ? `${j.title} is ready` : `${j.title} failed`, j.status !== "done");
+    refreshInstalled();
+  }
+  if (running.length) jobTimer = setTimeout(pollJobs, 1000);
+}
+
+// ---------------------------------------------------------------- model server + chat
+async function refreshServe() {
+  clearTimeout(serveTimer);
+  try { serve = await api("/api/serve"); } catch { return; }
+  const ready = serve.running && serve.ready, wait = serve.running && !serve.ready;
+  for (const d of [$("#mDot"), $("#tDot")]) d.className = "dot" + (ready ? " on" : wait ? " wait" : "");
+  const label = ready ? serve.ref : wait ? `Loading ${serve.ref}...` : serve.exited != null ? "Model stopped" : "No model loaded";
+  $("#mModel").textContent = label; $("#tModel").textContent = label;
+  $("#tApi").hidden = !ready; $("#tApiUrl").textContent = ready ? serve.url : "";
+  $("#ejectBtn").hidden = !serve.running;
+  if (ready) $("#chatModel").value = serve.ref;
+  $("#sendBtn").disabled = !ready || busy;
+  if (wait) serveTimer = setTimeout(refreshServe, 800);
+  renderHero();
+}
+async function loadModel(r) {
+  if (!r) return;
+  $("#chatModel").value = r;
+  try { await api("/api/serve", {ref: r, context: +$("#chatCtx").value}); refreshServe(); } catch (e) { toast(e.message, true); }
+}
+$("#chatModel").addEventListener("change", e => loadModel(e.target.value));
+$("#chatCtx").addEventListener("change", () => serve.running && loadModel(serve.ref));
+$("#ejectBtn").addEventListener("click", async () => { await api("/api/serve/stop", {}); refreshServe(); });
+$("#copyApi").addEventListener("click", () => { navigator.clipboard?.writeText(serve.url || ""); toast("API address copied"); });
+
+const SUGG = ["Explain how a hash map works, with a small Python example",
+  "Escribe un correo formal para pedir un presupuesto de reforma",
+  "Find the bug: def avg(xs): return sum(xs) / len(xs) - 1",
+  "Resume en tres puntos las ventajas de ejecutar IA en local"];
+function renderHero() {
+  const ready = serve.running && serve.ready;
+  $("#hero").hidden = history.length > 0;
+  $("#heroTitle").textContent = ready ? `Chat with ${serve.ref}` : serve.running ? `Loading ${serve.ref}...`
+    : installed.length ? "Pick a model to start" : "Get your first model";
+  $("#heroLead").textContent = ready ? "Running on your GPU. Nothing you type leaves this computer." : installed.length
+    ? "Everything runs on this computer. Nothing you type leaves it." : "Download a ready model from the library or convert any Hugging Face model.";
+  $("#pick").replaceChildren(...(installed.length ? installed.map(m => el("button", {class: ref(m) === serve.ref ? "sel" : "",
+      onclick: () => loadModel(ref(m))}, el("b", {}, m.title || m.name),
+      el("span", {class: "muted small"}, `${m.quant} · ${gb(m.bytes / 1048576)}`))) :
+    [el("button", {onclick: () => show("models")}, el("b", {}, "Browse the library"), el("span", {class: "muted small"}, "Ready ATSE models")),
+     el("button", {onclick: () => show("convert")}, el("b", {}, "Convert a model"), el("span", {class: "muted small"}, "Any Hugging Face model"))]));
+  $("#sugg").replaceChildren(...(ready ? SUGG.map(s => el("button", {onclick: () => { $("#prompt").value = s; send(); }}, s)) : []));
+}
+
+$("#newChat").addEventListener("click", () => { history = []; $("#col").replaceChildren(); renderHero(); });
+function renderAnswer(node, text) {
+  node.replaceChildren();
+  text.split("```").forEach((part, i) => {
+    if (i % 2) {
+      const lang = (part.match(/^[\w+-]*/) || [""])[0], code = part.slice(lang.length).replace(/^\n/, "").replace(/\n$/, "");
+      node.append(el("div", {class: "code"}, el("div", {class: "ch"}, el("span", {}, lang || "code"),
+        el("button", {onclick: e => { navigator.clipboard?.writeText(code); e.target.textContent = "Copied"; }}, "Copy")),
+        el("pre", {}, code)));
+    } else if (part.trim()) node.append(document.createTextNode(part.replace(/^\n+|\n+$/g, "")));
+  });
+}
+async function send() {
+  const ta = $("#prompt"), text = ta.value.trim();
+  if (!text || busy || !(serve.running && serve.ready)) return;
+  ta.value = ""; grow();
+  history.push({role: "user", content: text});
+  renderHero();
+  const col = $("#col"), th = $("#thread");
+  col.append(el("div", {class: "msg user"}, el("div", {class: "body"}, text)));
+  const av = el("div", {class: "av"}); av.innerHTML = LOGO;
+  const think = el("details", {class: "think", hidden: true}, el("summary", {}, "Thinking"), el("div"));
+  const body = el("div"), meta = el("div", {class: "meta"});
+  col.append(el("div", {class: "msg bot"}, av, el("div", {class: "body"}, think, body, meta)));
+  th.scrollTop = th.scrollHeight;
+  busy = true; $("#sendBtn").disabled = true;
+  let answer = "", reasoning = "", pieces = 0, tFirst = null;
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/api/chat", {method: "POST", headers: {"X-ATSE-Token": TOKEN, "Content-Type": "application/json"},
+      body: JSON.stringify({messages: history, thinking: $("#thinking").checked})});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        let d; try { d = JSON.parse(data); } catch { continue; }
+        const delta = d.choices?.[0]?.delta || {};
+        if (delta.reasoning_content) { reasoning += delta.reasoning_content; think.hidden = false; think.lastChild.textContent = reasoning; pieces++; }
+        if (delta.content) { answer += delta.content; renderAnswer(body, answer); pieces++; }
+        if (pieces && tFirst === null) tFirst = performance.now();
+        if (th.scrollHeight - th.scrollTop - th.clientHeight < 140) th.scrollTop = th.scrollHeight;
+      }
+    }
+    const secs = (performance.now() - (tFirst ?? t0)) / 1000;
+    meta.textContent = `${pieces} tokens · ${secs > 0.2 ? (pieces / secs).toFixed(1) : "–"} tokens/s · first token after ${(((tFirst ?? t0) - t0) / 1000).toFixed(2)} s`;
+    history.push({role: "assistant", content: answer});
+  } catch (e) {
+    body.replaceChildren(el("span", {class: "chip red"}, e.message)); history.pop();
+  }
+  busy = false; refreshServe();
+}
+function grow() { const ta = $("#prompt"); ta.style.height = "auto"; ta.style.height = Math.min(220, ta.scrollHeight) + "px"; }
+$("#prompt").addEventListener("input", grow);
+$("#sendBtn").addEventListener("click", send);
+$("#prompt").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+
+// ---------------------------------------------------------------- this computer
+// typical sizes: bf16 GB of weights (estimate) per model size
+const SIZES = [["1.7B", 3.4], ["4B", 8.0], ["8B", 16.4], ["14B", 29.5], ["32B", 65.5]];
+const QBITS = [["bf16", 16], ["int8", 8.25], ["int4-g64", 4.5], ["int4", 4.25], ["vq2", 2.25]];
+function bestFit(free) {
+  const ok = SIZES.filter(([, bf]) => bf * 4.5 / 16 * 1024 + 900 <= free);
+  return ok.length ? `~${ok[ok.length - 1][0]}` : "under 1.7B";
+}
+function renderPc() {
+  if (!doc) return;
+  const g = topGpu(), ram = doc.ram;
+  $("#readouts").replaceChildren(
+    el("div", {class: "big"}, el("div", {class: "k"}, g ? `GPU ${g.index} · runs your models` : "Graphics"),
+      el("h3", {}, g ? g.name : doc.backends.portable ? "Any-GPU engine" : "No GPU engine found"),
+      g && el("div", {}, el("div", {class: "meter"}, el("i", {style: `width:${100 * (g.vram_mib - g.free_mib) / g.vram_mib}%`})),
+        el("div", {class: "row", style: "margin-top:8px"}, el("span", {}, `${gb(g.vram_mib - g.free_mib)} in use`), el("span", {}, `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`))),
+      g && el("div", {class: "stats"}, [["Memory", gb(g.vram_mib)], ["Compute", g.compute_cap || "?"],
+        ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"], ["Largest 4-bit model", bestFit(g.free_mib)]]
+        .map(([k, v]) => el("div", {}, el("b", {}, v), el("span", {}, k))))),
+    el("div", {class: "panel"}, el("div", {class: "k"}, "System memory"), el("div", {class: "v"}, `${gb(ram.free_mib)} free`),
+      el("div", {class: "meter"}, el("i", {style: `width:${ram.total_mib ? 100 * (ram.total_mib - ram.free_mib) / ram.total_mib : 0}%`})),
+      el("div", {class: "k"}, `of ${gb(ram.total_mib)}`),
+      el("div", {style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:4px"}, Object.entries(doc.backends).map(([k, v]) =>
+        el("span", {class: "chip " + (v ? "ok" : "plain")}, `${{cuda: "CUDA", portable: "Any-GPU", cpu: "CPU"}[k] || k} ${v ? "ready" : "not installed"}`)))));
+  const free = freeMib();
+  $("#fits").replaceChildren(...SIZES.map(([label, bf]) => {
+    const need = b => bf * b / 16 * 1024 + 900;
+    const fit = free ? QBITS.find(([, b]) => need(b) <= free) : null;
+    const n = need(fit ? fit[1] : 2.25);
+    return el("div", {class: "fitrow"}, el("b", {}, `${label} model`),
+      el("div", {class: "bar"}, el("i", {style: `width:${free ? Math.min(100, 100 * n / free) : 0}%;${fit ? "" : "background:var(--red)"}`})),
+      el("span", {class: fit ? "chip" : "chip red"}, fit ? fit[0] : "Too large"));
+  }));
+  const dd = (k, v) => [el("dt", {}, k), el("dd", {}, v)];
+  $("#details").replaceChildren(...dd("System", `${doc.os} · ${doc.machine}`), ...dd("Python", doc.python),
+    ...doc.gpus.flatMap(x => dd(`GPU ${x.index}`, `${x.name} · ${gb(x.vram_mib)}${x.compute_cap ? " · compute " + x.compute_cap : ""}`)),
+    ...dd("Models folder", doc.models_dir));
+}
+
+refreshDoctor().then(refreshInstalled).then(refreshServe).then(pollJobs).catch(e => toast(e.message, true));
+setInterval(refreshDoctor, 10000);
+}
+</script>
+</body>
+</html>

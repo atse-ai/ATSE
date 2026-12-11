@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/atse-core",
+    "crates/atse-format",
+    "crates/atse-storage",
+    "crates/atse-compression",
+    "crates/atse-shards",
+    "crates/atse-convert",
+    "crates/atse-memory",
+    "crates/atse-cuda",
+    "crates/atse-nf",
+    "crates/atse-nra",
+    "crates/atse-runtime",
+    "crates/atse-optimizer",
+    "crates/atse-python",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+atse-core = { path = "crates/atse-core" }
+atse-format = { path = "crates/atse-format" }
+atse-storage = { path = "crates/atse-storage" }
+atse-shards = { path = "crates/atse-shards" }
+atse-convert = { path = "crates/atse-convert" }
+serde_json = "1"
+atse-compression = { path = "crates/atse-compression" }
+atse-memory = { path = "crates/atse-memory" }
+atse-cuda = { path = "crates/atse-cuda" }
+atse-runtime = { path = "crates/atse-runtime" }
+atse-optimizer = { path = "crates/atse-optimizer" }
+atse-nf = { path = "crates/atse-nf" }
+atse-nra = { path = "crates/atse-nra" }
+zstd = "0.13"
+lz4_flex = "0.11"
+half = "2"
+thiserror = "2"
+blake3 = "1"
+crc32fast = "1"
+memmap2 = "0.9"
+tempfile = "3"
+
+[profile.release]
+debug = 1
