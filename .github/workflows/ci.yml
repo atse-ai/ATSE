@@ -44,4 +44,6 @@ jobs:
           cd python
           maturin build --release --out dist
           pip install "$(ls dist/*.whl)[local,convert]"
-          python -m pytest tests -q
+          # from the repo root: run inside python/, the source folder python/atse (no compiled _atse) shadows the wheel
+          cd ..
+          python -m pytest python/tests -q
