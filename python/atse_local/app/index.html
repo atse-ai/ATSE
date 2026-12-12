@@ -453,7 +453,7 @@ function renderModels() {
       el("div", {}, el("b", {class: "lic"}, (m.license || "?").replace(/^apache-2\.0$/i, "Apache 2.0")), el("span", {}, "license"))),
     fitBar(m.min_vram_mib),
     have.has(m.ref) ? el("button", {class: "btn", onclick: () => { show("chat"); loadModel(m.ref); }}, "Open in chat")
-      : el("button", {class: "btn pri", disabled: !m.available, onclick: () => pull(m.ref)}, m.available ? "Download" : "Coming soon"))));
+      : el("button", {class: "btn pri", disabled: !m.available, onclick: () => pull(m.ref)}, m.available ? "Download" : m.requires ? "Engine update needed" : "Coming soon"))));
 }
 $("#search").addEventListener("input", renderModels);
 async function pull(r) {

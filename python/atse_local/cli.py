@@ -94,7 +94,8 @@ EXAMPLES = {
 def cmd_models(a) -> int:
     cat = K.load(a.catalog)
     rows = [[r["ref"], r["title"], _mib(r["size_mib"]) if r["size_mib"] else "-", _mib(r["min_vram_mib"]),
-             r["license"] or "?", "yes" if r["available"] else "soon"] for r in K.rows(cat)]
+             r["license"] or "?", "yes" if r["available"] else f"needs {r['requires']}" if r["requires"] else "soon"]
+            for r in K.rows(cat)]
     print(_table(rows, ["model", "name", "size", "min VRAM", "license", "available"]))
     print("\nany Hugging Face model: atse-local convert <org/repo> --quant <" + "|".join(Q.QUANTS) + ">")
     return 0

@@ -59,5 +59,6 @@ def rows(cat: dict) -> list[dict]:
         for q, e in m["quants"].items():
             out.append({"ref": f"{m['name']}:{q}", "title": m["title"], "size_mib": (e.get("bytes") or 0) >> 20,
                         "min_vram_mib": e.get("min_vram_mib"), "license": m.get("license"),
-                        "available": bool(m.get("published", True)), "desc": e.get("desc") or m.get("desc", "")})
+                        "available": bool(m.get("published", True)), "requires": m.get("requires"),
+                        "desc": e.get("desc") or m.get("desc", "")})
     return out

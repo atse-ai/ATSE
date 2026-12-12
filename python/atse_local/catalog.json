@@ -1,58 +1,546 @@
 {
  "version": 1,
  "hf_org": "atse-ai",
- "note": "Ready ATSE conversions of open-license models. Entries with \"published\": false are listed but cannot be pulled until uploaded. Each quant names its Hugging Face repo, file, sha256 and size; the upstream license and source travel with the model.",
+ "note": "Ready ATSE conversions of open-license models. Entries with \"published\": false are listed but cannot be pulled until uploaded; \"requires\" names engine support that is still being built. Each quant names its Hugging Face repo, file, sha256 and size; the upstream license and source travel with the model.",
  "models": [
+  {
+   "name": "qwen3.5-0.8b",
+   "title": "Qwen3.5 0.8B",
+   "desc": "Smallest current Qwen: quick answers on almost any GPU.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3.5-0.8B",
+   "tags": [
+    "chat",
+    "small",
+    "multilingual"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3.5-0.8b-atse",
+     "file": "qwen3.5-0.8b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 2048
+    }
+   }
+  },
+  {
+   "name": "qwen3-1.7b",
+   "title": "Qwen3 1.7B",
+   "desc": "Tiny and quick, with a thinking mode: runs on 4 GB GPUs and older cards.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-1.7B",
+   "tags": [
+    "chat",
+    "small",
+    "thinking"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3-1.7b-atse",
+     "file": "qwen3-1.7b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 3072
+    }
+   }
+  },
+  {
+   "name": "qwen3.5-2b",
+   "title": "Qwen3.5 2B",
+   "desc": "Small, current and multilingual, with very long context.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3.5-2B",
+   "tags": [
+    "chat",
+    "small",
+    "multilingual",
+    "long-context"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3.5-2b-atse",
+     "file": "qwen3.5-2b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 3072
+    }
+   }
+  },
+  {
+   "name": "qwen3-4b-instruct-2507",
+   "title": "Qwen3 4B Instruct 2507",
+   "desc": "The popular 4B: strong for its size, fast on 6 GB GPUs and laptops.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-4B-Instruct-2507",
+   "tags": [
+    "chat",
+    "code",
+    "small"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3-4b-instruct-2507-atse",
+     "file": "qwen3-4b-instruct-2507-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 4096
+    }
+   }
+  },
+  {
+   "name": "qwen3.5-4b",
+   "title": "Qwen3.5 4B",
+   "desc": "Current Qwen generation at 4B, long context, many languages.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3.5-4B",
+   "tags": [
+    "chat",
+    "multilingual",
+    "long-context",
+    "small"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3.5-4b-atse",
+     "file": "qwen3.5-4b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 4096
+    }
+   }
+  },
+  {
+   "name": "mistral-7b-instruct-v0.3",
+   "title": "Mistral 7B Instruct v0.3",
+   "desc": "The classic general assistant, with function calling.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Mistral-7B-Instruct-v0.3",
+   "tags": [
+    "chat",
+    "tools"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/mistral-7b-instruct-v0.3-atse",
+     "file": "mistral-7b-instruct-v0.3-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 6144
+    }
+   }
+  },
   {
    "name": "qwen3-8b",
    "title": "Qwen3 8B",
    "desc": "Strong all-round chat and code model with a thinking mode, many languages.",
    "license": "apache-2.0",
    "upstream": "Qwen/Qwen3-8B",
-   "tags": ["chat", "code", "multilingual", "thinking"],
+   "tags": [
+    "chat",
+    "code",
+    "multilingual",
+    "thinking"
+   ],
    "published": false,
    "quants": {
-    "b4": {"repo": "atse-ai/qwen3-8b-atse", "file": "qwen3-8b-b4.atse", "sha256": null, "bytes": null,
-           "min_vram_mib": 7168, "desc": "ATSE 4-bit grid, best quality per byte"}
+    "b4": {
+     "repo": "atse-ai/qwen3-8b-atse",
+     "file": "qwen3-8b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 7168
+    }
    }
   },
   {
-   "name": "qwen3-4b",
-   "title": "Qwen3 4B",
-   "desc": "Fast model for 6-8 GB GPUs and laptops, with a thinking mode.",
-   "license": "apache-2.0",
-   "upstream": "Qwen/Qwen3-4B",
-   "tags": ["chat", "code", "multilingual", "thinking", "small"],
+   "name": "deepseek-r1-0528-qwen3-8b",
+   "title": "DeepSeek R1 0528 Qwen3 8B",
+   "desc": "DeepSeek R1 reasoning distilled into an 8B model: maths and step-by-step thinking.",
+   "license": "mit",
+   "upstream": "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+   "tags": [
+    "reasoning",
+    "thinking",
+    "math"
+   ],
    "published": false,
    "quants": {
-    "b4": {"repo": "atse-ai/qwen3-4b-atse", "file": "qwen3-4b-b4.atse", "sha256": null, "bytes": null,
-           "min_vram_mib": 4096, "desc": "ATSE 4-bit grid"}
+    "b4": {
+     "repo": "atse-ai/deepseek-r1-0528-qwen3-8b-atse",
+     "file": "deepseek-r1-0528-qwen3-8b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 7168
+    }
    }
   },
   {
-   "name": "qwen3-1.7b",
-   "title": "Qwen3 1.7B",
-   "desc": "Tiny and quick: runs on 4 GB GPUs and older cards.",
+   "name": "mistral-nemo-instruct-2407",
+   "title": "Mistral Nemo 12B Instruct",
+   "desc": "Mistral and NVIDIA's 12B: good writing and many languages, 128K context.",
    "license": "apache-2.0",
-   "upstream": "Qwen/Qwen3-1.7B",
-   "tags": ["chat", "small"],
+   "upstream": "mistralai/Mistral-Nemo-Instruct-2407",
+   "tags": [
+    "chat",
+    "multilingual",
+    "long-context"
+   ],
    "published": false,
    "quants": {
-    "b4": {"repo": "atse-ai/qwen3-1.7b-atse", "file": "qwen3-1.7b-b4.atse", "sha256": null, "bytes": null,
-           "min_vram_mib": 2048, "desc": "ATSE 4-bit grid"}
+    "b4": {
+     "repo": "atse-ai/mistral-nemo-instruct-2407-atse",
+     "file": "mistral-nemo-instruct-2407-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 8192
+    }
    }
   },
   {
-   "name": "mistral-7b-instruct",
-   "title": "Mistral 7B Instruct v0.3",
-   "desc": "Well-known general assistant model with function calling.",
+   "name": "qwen3-14b",
+   "title": "Qwen3 14B",
+   "desc": "A step up in quality for 12 GB GPUs, with a thinking mode.",
    "license": "apache-2.0",
-   "upstream": "mistralai/Mistral-7B-Instruct-v0.3",
-   "tags": ["chat", "tools"],
+   "upstream": "Qwen/Qwen3-14B",
+   "tags": [
+    "chat",
+    "code",
+    "thinking"
+   ],
    "published": false,
    "quants": {
-    "b4": {"repo": "atse-ai/mistral-7b-instruct-v0.3-atse", "file": "mistral-7b-instruct-v0.3-b4.atse", "sha256": null,
-           "bytes": null, "min_vram_mib": 6144, "desc": "ATSE 4-bit grid"}
+    "b4": {
+     "repo": "atse-ai/qwen3-14b-atse",
+     "file": "qwen3-14b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 9728
+    }
+   }
+  },
+  {
+   "name": "mistral-small-24b-instruct-2501",
+   "title": "Mistral Small 24B Instruct",
+   "desc": "Big, fast and capable general model for 16 GB GPUs.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Mistral-Small-24B-Instruct-2501",
+   "tags": [
+    "chat",
+    "tools",
+    "big"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/mistral-small-24b-instruct-2501-atse",
+     "file": "mistral-small-24b-instruct-2501-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 13312
+    }
+   }
+  },
+  {
+   "name": "devstral-small-2507",
+   "title": "Devstral Small 24B",
+   "desc": "Mistral's coding-agent model: edits code across whole repositories.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Devstral-Small-2507",
+   "tags": [
+    "code",
+    "agent",
+    "big"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/devstral-small-2507-atse",
+     "file": "devstral-small-2507-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 13312
+    }
+   }
+  },
+  {
+   "name": "magistral-small-2507",
+   "title": "Magistral Small 24B",
+   "desc": "Mistral's reasoning model: thinks step by step before answering.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Magistral-Small-2507",
+   "tags": [
+    "reasoning",
+    "thinking",
+    "big"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/magistral-small-2507-atse",
+     "file": "magistral-small-2507-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 13312
+    }
+   }
+  },
+  {
+   "name": "qwen3.6-27b",
+   "title": "Qwen3.6 27B",
+   "desc": "Large current Qwen with very long context; fits a 16 GB GPU.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3.6-27B",
+   "tags": [
+    "chat",
+    "code",
+    "long-context",
+    "big"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3.6-27b-atse",
+     "file": "qwen3.6-27b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 15360
+    }
+   }
+  },
+  {
+   "name": "qwen3-32b",
+   "title": "Qwen3 32B",
+   "desc": "The largest dense Qwen3, for 24 GB GPUs.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3-32B",
+   "tags": [
+    "chat",
+    "code",
+    "thinking",
+    "big"
+   ],
+   "published": false,
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3-32b-atse",
+     "file": "qwen3-32b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": 18432
+    }
+   }
+  },
+  {
+   "name": "qwen4-35b-a3b",
+   "title": "Qwen4 35B-A3B",
+   "desc": "The newest Qwen: mixture of experts, only ~3B active per token, so it is fast for its size.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen4-35B-A3B",
+   "tags": [
+    "chat",
+    "code",
+    "moe",
+    "big"
+   ],
+   "published": false,
+   "requires": "moe",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen4-35b-a3b-atse",
+     "file": "qwen4-35b-a3b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "qwen3.6-35b-a3b",
+   "title": "Qwen3.6 35B-A3B",
+   "desc": "Fast mixture-of-experts Qwen with long context.",
+   "license": "apache-2.0",
+   "upstream": "Qwen/Qwen3.6-35B-A3B",
+   "tags": [
+    "chat",
+    "code",
+    "moe",
+    "big"
+   ],
+   "published": false,
+   "requires": "moe",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/qwen3.6-35b-a3b-atse",
+     "file": "qwen3.6-35b-a3b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "gpt-oss-20b",
+   "title": "gpt-oss 20B",
+   "desc": "OpenAI's open-weight mixture-of-experts reasoning model.",
+   "license": "apache-2.0",
+   "upstream": "openai/gpt-oss-20b",
+   "tags": [
+    "reasoning",
+    "tools",
+    "moe"
+   ],
+   "published": false,
+   "requires": "moe",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/gpt-oss-20b-atse",
+     "file": "gpt-oss-20b-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "ministral-3-8b-instruct-2512",
+   "title": "Ministral 3 8B Instruct",
+   "desc": "Mistral's current small model, long context.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Ministral-3-8B-Instruct-2512",
+   "tags": [
+    "chat",
+    "long-context"
+   ],
+   "published": false,
+   "requires": "mistral3",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/ministral-3-8b-instruct-2512-atse",
+     "file": "ministral-3-8b-instruct-2512-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "mistral-small-3.2-24b-instruct-2506",
+   "title": "Mistral Small 3.2 24B",
+   "desc": "Newest Mistral Small: better instruction following and function calling.",
+   "license": "apache-2.0",
+   "upstream": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+   "tags": [
+    "chat",
+    "tools",
+    "big"
+   ],
+   "published": false,
+   "requires": "mistral3",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/mistral-small-3.2-24b-instruct-2506-atse",
+     "file": "mistral-small-3.2-24b-instruct-2506-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "gemma-4-12b-it",
+   "title": "Gemma 4 12B",
+   "desc": "Google's Gemma 4 at 12B: strong, many languages.",
+   "license": "apache-2.0",
+   "upstream": "google/gemma-4-12B-it",
+   "tags": [
+    "chat",
+    "multilingual"
+   ],
+   "published": false,
+   "requires": "gemma4",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/gemma-4-12b-it-atse",
+     "file": "gemma-4-12b-it-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "gemma-4-31b-it",
+   "title": "Gemma 4 31B",
+   "desc": "Google's largest dense Gemma 4.",
+   "license": "apache-2.0",
+   "upstream": "google/gemma-4-31B-it",
+   "tags": [
+    "chat",
+    "multilingual",
+    "big"
+   ],
+   "published": false,
+   "requires": "gemma4",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/gemma-4-31b-it-atse",
+     "file": "gemma-4-31b-it-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "llama-3.1-8b-instruct",
+   "title": "Llama 3.1 8B Instruct",
+   "desc": "Meta's classic 8B assistant.",
+   "license": "llama3.1",
+   "upstream": "meta-llama/Llama-3.1-8B-Instruct",
+   "tags": [
+    "chat",
+    "tools"
+   ],
+   "published": false,
+   "requires": "llama3-rope",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/llama-3.1-8b-instruct-atse",
+     "file": "llama-3.1-8b-instruct-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
+   }
+  },
+  {
+   "name": "llama-3.3-70b-instruct",
+   "title": "Llama 3.3 70B Instruct",
+   "desc": "Meta's 70B: top quality for 48 GB of GPU memory.",
+   "license": "llama3.3",
+   "upstream": "meta-llama/Llama-3.3-70B-Instruct",
+   "tags": [
+    "chat",
+    "tools",
+    "big"
+   ],
+   "published": false,
+   "requires": "llama3-rope",
+   "quants": {
+    "b4": {
+     "repo": "atse-ai/llama-3.3-70b-instruct-atse",
+     "file": "llama-3.3-70b-instruct-b4.atse",
+     "sha256": null,
+     "bytes": null,
+     "min_vram_mib": null
+    }
    }
   }
  ]
