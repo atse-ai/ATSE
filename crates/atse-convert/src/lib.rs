@@ -85,10 +85,12 @@ impl QuantPolicy {
     /// Defaults follow common practice for LLM weight-only quantization:
     /// quantize 2-D linear weights; keep embeddings, the output head
     /// (often tied to the embedding), norms and biases in full precision.
+    /// MoE routers (`mlp.gate.weight`, `block_sparse_moe.gate.weight`) stay dense too: the expert choice depends on
+    /// small score differences (the dense MLP's `gate_proj` does not match `.gate.weight`).
     pub fn new(params: QuantParams) -> Self {
         QuantPolicy {
             params,
-            skip: ["embed", "lm_head", "norm", "bias"].map(String::from).to_vec(),
+            skip: ["embed", "lm_head", "norm", "bias", ".gate.weight"].map(String::from).to_vec(),
             min_numel: 1 << 16,
         }
     }

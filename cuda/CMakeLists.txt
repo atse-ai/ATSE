@@ -37,6 +37,7 @@ add_library(atse_cuda SHARED
     kernels/kvc8.cu
     kernels/hybrid.cu
     kernels/hybrid_long.cu
+    kernels/moe.cu
 )
 target_include_directories(atse_cuda PUBLIC include)
 target_compile_definitions(atse_cuda PRIVATE ATSE_CUDA_BUILDING)

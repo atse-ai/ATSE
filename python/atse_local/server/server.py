@@ -7,7 +7,11 @@ POST /detokenize, GET /notice (the model's embedded NOTICE and LICENSE). While t
 
 How it differs from llama-server, by design of the engine and these models:
   * Text only. The vision encoder in the file is not loaded: a request with an image is refused (HTTP 400).
-  * One request at a time (no batching). Requests queue in arrival order; past --max-queue waiting, HTTP 503.
+  * One request at a time by default. With --parallel N, up to N requests generate together (continuous batching:
+    one batched decode step for every generating request; prompts are read in chunks between steps), each with its
+    own KV cache (N extra caches of --ctx tokens in VRAM) and sampling. In that mode there is no KV reuse between
+    requests (every prompt is read in full), and --speculative / --snapshots are not available.
+    Requests queue in arrival order; past --max-queue waiting, HTTP 503.
   * The KV cache is reused only when a prompt extends the previous sequence exactly. Qwen3.5's linear-attention
     state cannot be rewound, so anything else is a fresh prefill of the whole conversation.
   * `stop` strings are applied to the answer text; `response_format` is accepted but not enforced (no grammar
@@ -21,6 +25,9 @@ It listens on 127.0.0.1 by default: there is no authentication.
 
 import argparse
 import asyncio
+import collections
+import concurrent.futures
+import queue
 import json
 import logging
 import os
@@ -57,6 +64,20 @@ class AtseBackend:
         self.seed = int(args.seed)
         self.loaded_at = 0.0
         self.notice = ""
+        self.batch: Optional["BatchRunner"] = None   # --parallel > 1
+        self.fit: Optional[int] = None                # users whose caches fit in free VRAM after loading
+        self.seq_bytes = 0                            # one user's cache (--parallel)
+        self.seq_bytes_1k = 0                         # one user's cache at 1K tokens (paged KV), 0 = not growable
+        self.fit_1k: Optional[int] = None
+
+    def full(self) -> bool:
+        """No room for another request: --max-queue waiting beyond the --parallel slots (counted from arrival, so
+        requests arriving together are not refused before the engine thread takes them)."""
+        return self.waiting >= self.args.max_queue + (self.args.parallel if self.batch is not None else 0)
+
+    def queued(self) -> int:
+        """Requests waiting for the engine (in parallel mode the running ones are not counted)."""
+        return max(0, self.waiting - self.batch.active()) if self.batch is not None else self.waiting
 
     # ---- loading ----
     def load(self) -> None:
@@ -149,6 +170,17 @@ class AtseBackend:
         self.think_end = single(th["end"]) if self.think_supported else None
         self.force = self.encode(th["force_close"]) if self.think_supported else []
         self.think_start_text = th.get("start", "<think>")
+        # --mtp: speculative decoding with the model's own multi-token-prediction head (hybrid checkpoints with mtp.*)
+        # one request at a time: N drafts per round in the single-sequence loop (S2, 2026-12-12: rejected drafts roll
+        # back from per-token snapshots; 9B hybrid model, temperature 0.6: 117 -> 159 tok/s at N = 2); --parallel 2+: the
+        # scheduler drafts 1 token while 1 user generates (plain batching is faster from 2 users)
+        self.mtp = bool(self.args.mtp) and bool(info.get("mtp")) and self.args.parallel > 1
+        self.mtp_single = bool(self.args.mtp) and bool(info.get("mtp")) and self.args.parallel <= 1
+        if self.args.mtp and not info.get("mtp"):
+            log.warning("--mtp: this model has no MTP head; decoding without drafts")
+        if self.args.draft_vocab and info.get("mtp"):
+            ids = [int(x) for x in open(self.args.draft_vocab, encoding="utf-8").read().split()][: self.args.draft_vocab_size]
+            log.info("MTP draft vocabulary: %d tokens (%s)", self.engine.set_draft_vocab(ids), self.args.draft_vocab)
         self.turn_open = single("<|im_start|>") if self.args.snapshots > 0 else None
         # A short sampled reply through the engine, as a request would run: the first call captures CUDA graphs and
         # sets up the sampler (~2.5 s), better here than in the first user's request.
@@ -159,6 +191,60 @@ class AtseBackend:
         self.engine._e.continue_generate(0, warm, 8, 0.6, 20, 0.95, 0.0, 0.0, 0, self.stop_ids, **kw)
         log.info("warm-up %.1f s", time.perf_counter() - t0)
         self.kv = []
+        self.batch: Optional[BatchRunner] = None
+        if self.args.parallel > 1:
+            t0 = time.perf_counter()
+            self.engine.batch_config(max_batch=self.args.parallel)
+            if self.mtp:
+                # before any request: sequences made from now on get their own MTP cache
+                k, mu, _, _ = self.engine.batch_spec(1, 1)
+                log.info("MTP drafts: %d per step while at most %d users generate", k, mu)
+            rid = self.engine.batch_submit(warm, 8, temperature=0.6, top_k=20, top_p=0.95, seed=0,
+                                           stop=self.stop_ids)
+            while self.engine.batch_active():
+                self.engine.batch_step()
+            # every batch size once (each has its own CUDA graph) and a long prompt (its kernels load on first use:
+            # 12 s for the first users of a cold 9B server, 2026-12-12): user i stops after i + 2 tokens, so the
+            # batch shrinks from --parallel to 1 one step at a time
+            long_warm = (warm * (600 // max(1, len(warm)) + 1))[:600]
+            for i in range(self.args.parallel):
+                self.engine.batch_submit(long_warm if i == 0 else warm, i + 2, stop=[])
+            while self.engine.batch_active():
+                self.engine.batch_step()
+            log.info("batched warm-up %.1f s (request %d); %d parallel slots", time.perf_counter() - t0, rid,
+                     self.args.parallel)
+            if self.args.prefix_cache > 0:
+                # prompt states kept across requests (after the warm-up, so its prompt is not one of them)
+                self.engine.batch_prefix_cache(self.args.prefix_cache, 64)
+                log.info("prompt-prefix cache: up to %d prompt states kept (dropped first when VRAM runs short)",
+                         self.args.prefix_cache)
+            if hasattr(self.engine._e, "trim_memory"):
+                self.engine._e.trim_memory()      # the warm-up's freed buffers back to the driver: true free VRAM
+            # VRAM admission: each user needs its own cache; new_seq keeps a 768 MiB margin (ATSE_VRAM_MARGIN_MIB).
+            # Hybrid models: a user's cache starts at its prompt's length and grows (paged KV), so short chats take
+            # far less than a whole context. Users past what fits wait for a running request to end.
+            info = self.engine.info()
+            per = int(info.get("seq_bytes") or 0)
+            self.seq_bytes = per
+            self.seq_bytes_1k = int(info.get("seq_bytes_1k") or 0) if info.get("kv_growable") else 0
+            try:
+                free_now = next(d["free_mem_bytes"] for d in cuda_devices() if d["index"] == self.args.device)
+            except Exception:  # noqa: BLE001
+                free_now = None
+            margin = int(os.environ.get("ATSE_VRAM_MARGIN_MIB", "768")) << 20
+            self.fit = max(0, (free_now - margin) // per) if per and free_now is not None else None
+            if self.seq_bytes_1k and free_now is not None:
+                self.fit_1k = max(0, (free_now - margin) // self.seq_bytes_1k)
+                log.info("user caches grow with use: %.0f MiB for 1K tokens, %.0f MiB for the whole context; %.1f GiB "
+                         "free -> %d users at 1K tokens, %d at the whole context", self.seq_bytes_1k / 2**20,
+                         per / 2**20, free_now / 2**30, self.fit_1k, self.fit)
+            elif self.fit is not None:
+                log.info("one user's cache: %.0f MiB; %.1f GiB free -> %d users fit at once%s", per / 2**20,
+                         free_now / 2**30, self.fit,
+                         "" if self.fit >= self.args.parallel else
+                         f" (fewer than --parallel {self.args.parallel}: the others wait for a free cache; "
+                         f"lower --ctx to fit more)")
+            self.batch = BatchRunner(self, self.args.parallel)
 
     # ---- text ----
     def encode(self, text: str) -> List[int]:
@@ -221,6 +307,8 @@ class AtseBackend:
                       think_budget=job["budget"], think_open=job["opened"])
         if self.args.speculative:
             kw.update(speculative=self.args.speculative, history=list(ids), ngram_min=2)
+        elif self.mtp_single:
+            kw.update(speculative=min(self.args.mtp, 3), history=list(ids), drafter="mtp")
         t0 = time.perf_counter()
         self.kv = []      # unknown until the call returns: a failure must not leave a stale cache behind
         cached, pos = keep, keep
@@ -270,6 +358,197 @@ class AtseBackend:
                 "cut_off_thinking": job["thinking"] and job["opened"] and not splitter.think_closed}
 
 
+def _no_vram(exc: Exception) -> bool:
+    """The engine had no GPU memory for another user's cache (new_seq's check, or a failed allocation)."""
+    m = str(exc)
+    return "not enough GPU memory" in m or "out of device memory" in m
+
+
+GATHER_S = max(0.0, float(os.environ.get("ATSE_SERVER_GATHER_MS", "2"))) / 1000.0
+
+
+class _Live:
+    """One request in the batched engine (BatchRunner's thread only)."""
+
+    def __init__(self, job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event,
+                 fut: "concurrent.futures.Future", queued_at: float):
+        self.job, self.splitter, self.cancel, self.fut = job, splitter, cancel, fut
+        self.queued_at, self.started = queued_at, time.perf_counter()
+        self.first: Optional[float] = None
+        self.n = 0
+        self.forced_left = 0
+        self.in_think = bool(job["thinking"] and job["opened"])
+        self.think_done = False
+        self.think_tokens = 0
+        self.think_forced = False
+        self.cached = 0                  # prompt tokens copied from the prefix cache
+
+
+class BatchRunner:
+    """--parallel N: one engine thread drives the continuous-batching scheduler (Engine.batch_*); up to N requests
+    are in the engine at once, the rest wait here in arrival order."""
+
+    def __init__(self, backend: AtseBackend, slots: int):
+        self.b, self.e, self.slots = backend, backend.engine, slots
+        self.inbox: "queue.Queue[tuple]" = queue.Queue()
+        self.waiting: "collections.deque[tuple]" = collections.deque()
+        self.live: Dict[int, _Live] = {}
+        self.busy = [0, 0.0, 0.0]                          # steps, engine s, host s since the batch went busy
+        threading.Thread(target=self._loop, name="atse-batch", daemon=True).start()
+
+    def submit(self, job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event
+               ) -> "concurrent.futures.Future":
+        fut: "concurrent.futures.Future" = concurrent.futures.Future()
+        self.inbox.put((job, splitter, cancel, fut, time.perf_counter()))
+        return fut
+
+    def active(self) -> int:
+        return len(self.live)
+
+    # ---- engine thread ----
+    def _loop(self) -> None:
+        while True:
+            try:
+                self._tick()
+            except Exception as exc:  # noqa: BLE001 - an engine failure ends every request in it, not the server
+                log.exception("batched step failed")
+                for rid, st in list(self.live.items()):
+                    try:
+                        self.e.batch_cancel(rid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not st.fut.done():
+                        st.fut.set_exception(exc)
+                self.live.clear()
+
+    def _tick(self) -> None:
+        if not self.live and not self.waiting:
+            self.waiting.append(self.inbox.get())          # idle: block until a request comes
+            # P1 (2026-12-13): requests sent together arrive a few ms apart; gather them so their prompts are read in
+            # one packed pass (ATSE_SERVER_GATHER_MS, default 2; 0 = off)
+            end = time.perf_counter() + GATHER_S
+            while True:
+                left = end - time.perf_counter()
+                if left <= 0:
+                    break
+                try:
+                    self.waiting.append(self.inbox.get(timeout=left))
+                except queue.Empty:
+                    break
+        while True:
+            try:
+                self.waiting.append(self.inbox.get_nowait())
+            except queue.Empty:
+                break
+        self._admit()
+        for rid, st in list(self.live.items()):
+            if st.cancel.is_set():                         # client gone
+                self.e.batch_cancel(rid)
+                self._finish(rid, "cancelled")
+        if not self.live:
+            return
+        t0 = time.perf_counter()
+        out = self.e.batch_step()
+        t1 = time.perf_counter()
+        for rid, tok, fin in out:
+            st = self.live.get(rid)
+            if st is None:
+                continue
+            if tok is not None and not self._token(rid, st, tok):
+                self.e.batch_cancel(rid)                   # a stop string matched
+                self._finish(rid, "stop")
+                continue
+            if fin is not None:
+                self._finish(rid, fin)
+        busy = self.busy
+        busy[0] += 1
+        busy[1] += t1 - t0
+        busy[2] += time.perf_counter() - t1
+        if not self.live and busy[0]:
+            log.info("batch idle: %d steps, engine %.2f ms/step, server %.2f ms/step", busy[0],
+                     busy[1] * 1000 / busy[0], busy[2] * 1000 / busy[0])
+            self.busy = [0, 0.0, 0.0]
+
+    def _admit(self) -> None:
+        b = self.b
+        while self.waiting and len(self.live) < self.slots:
+            job, splitter, cancel, fut, queued_at = self.waiting.popleft()
+            if cancel.is_set():
+                fut.set_exception(Cancelled())
+                continue
+            s = job["sampling"]
+            try:
+                rid = self.e.batch_submit(job["ids"], job["max_new"], temperature=s.temperature, top_k=s.top_k,
+                                          top_p=s.top_p, min_p=s.min_p, presence_penalty=s.presence_penalty,
+                                          seed=s.seed, stop=b.stop_ids)
+            except Exception as exc:  # noqa: BLE001
+                if _no_vram(exc) and self.live:
+                    # no VRAM for another KV cache now: wait for a running request to end
+                    self.waiting.appendleft((job, splitter, cancel, fut, queued_at))
+                    return
+                fut.set_exception(exc)
+                continue
+            st = self.live[rid] = _Live(job, splitter, cancel, fut, queued_at)
+            st.cached = self.e.batch_cached(rid) or 0
+
+    def _token(self, rid: int, st: _Live, tok: int) -> bool:
+        """One generated token of request `rid`: thinking budget (as continue_generate), then the splitter."""
+        b = self.b
+        if st.first is None:
+            st.first = time.perf_counter()
+        st.n += 1
+        forced = st.forced_left > 0
+        if forced:
+            st.forced_left -= 1
+        elif st.job["thinking"]:
+            if st.in_think:
+                if tok == b.think_end:
+                    st.in_think, st.think_done = False, True
+                else:
+                    st.think_tokens += 1
+            elif not st.think_done and tok == b.think_start:
+                st.in_think = True
+                st.think_tokens += 1
+            budget = st.job["budget"]
+            if (st.in_think and budget is not None and st.think_tokens >= budget and tok not in b.stop_ids
+                    and st.n < st.job["max_new"] and b.force):
+                if self.e.batch_force(rid, b.force):
+                    st.forced_left = len(b.force)
+                    st.in_think, st.think_done, st.think_forced = False, True, True
+        return st.splitter.push(tok, forced)
+
+    def _finish(self, rid: int, reason: str) -> None:
+        st = self.live.pop(rid)
+        st.splitter.finish()
+        end = time.perf_counter()
+        job = st.job
+        n_prompt = len(job["ids"])
+        n_read = n_prompt - st.cached
+        first = st.first or end
+        prompt_s = first - st.started
+        dec_s = end - first
+        dec_n = max(0, st.n - 1)
+        finish = "length" if reason == "length" and not st.splitter.stopped else "stop"
+        timings = {
+            "prompt_n": n_read, "cache_n": st.cached,
+            "prompt_ms": round(prompt_s * 1000, 1),
+            "prompt_per_second": round(n_read / prompt_s, 1) if prompt_s > 0 else None,
+            "predicted_n": st.n,
+            "predicted_ms": round(dec_s * 1000, 1),
+            "predicted_per_second": round(dec_n / dec_s, 1) if dec_s > 0 else 0.0,
+            "think_tokens": st.think_tokens, "think_forced": st.think_forced,
+            "queue_ms": round((st.started - st.queued_at) * 1000, 1), "batched_with": len(self.live),
+        }
+        log.info("request %d: prompt %d (%d from cache), queued %.0f ms, first token %.0f ms, %d generated at %.1f tok/s, think %d%s, "
+                 "%s (%s), %d still running", rid, n_prompt, st.cached, timings["queue_ms"], timings["prompt_ms"], st.n,
+                 timings["predicted_per_second"], st.think_tokens, " (budget hit)" if st.think_forced else "", finish,
+                 reason, len(self.live))
+        usage = {"prompt_tokens": n_prompt, "completion_tokens": st.n, "total_tokens": n_prompt + st.n,
+                 "prompt_tokens_details": {"cached_tokens": st.cached}}
+        st.fut.set_result({"finish_reason": finish, "usage": usage, "timings": timings,
+                           "cut_off_thinking": job["thinking"] and job["opened"] and not st.splitter.think_closed})
+
+
 # ---- HTTP ----
 
 def oai_error(message: str, code: int, type_: str = "invalid_request_error") -> Dict[str, Any]:
@@ -295,7 +574,9 @@ def build_app(backend: AtseBackend):
     @app.get("/health")
     @app.get("/v1/health")
     async def health():
-        return {"status": "ok", "engine": "atse", "model": alias, "queue": backend.waiting}
+        return {"status": "ok", "engine": "atse", "model": alias, "queue": backend.queued(),
+                "slots": backend.args.parallel, "active": backend.batch.active() if backend.batch else None,
+                "vram_fits": backend.fit}
 
     @app.get("/v1/models")
     @app.get("/models")
@@ -308,7 +589,17 @@ def build_app(backend: AtseBackend):
 
     @app.get("/props")
     async def props():
-        return {"model_alias": alias, "model_path": backend.args.model, "total_slots": 1,
+        return {"model_alias": alias, "model_path": backend.args.model, "total_slots": backend.args.parallel,
+                "vram": {"cache_per_user_mib": round(backend.seq_bytes / 2**20, 1) if backend.seq_bytes else None,
+                         "users_fit": backend.fit,
+                         "cache_grows": bool(backend.seq_bytes_1k),
+                         "cache_per_user_1k_tokens_mib":
+                             round(backend.seq_bytes_1k / 2**20, 1) if backend.seq_bytes_1k else None,
+                         "users_fit_1k_tokens": backend.fit_1k},
+                "mtp": {"on": backend.mtp or backend.mtp_single, "max_users": 1 if (backend.mtp or backend.mtp_single) else 0,
+                        "drafts_per_round": (min(backend.args.mtp, 3) if backend.mtp_single else 1 if backend.mtp else 0),
+                        **(dict(zip(("drafted", "accepted"), backend.engine.batch_spec()[2:]))
+                           if backend.mtp and backend.batch is not None else {})},
                 "modalities": {"vision": False, "audio": False},
                 "default_generation_settings": {"n_ctx": backend.ctx}, "engine": "atse"}
 
@@ -339,8 +630,8 @@ def build_app(backend: AtseBackend):
             job = await asyncio.to_thread(backend.prepare, req)
         except RequestError as exc:
             return JSONResponse(oai_error(str(exc), 400), status_code=400)
-        if backend.waiting >= backend.args.max_queue:
-            return JSONResponse(oai_error(f"{alias} is busy ({backend.waiting} requests waiting); try again shortly",
+        if backend.full():
+            return JSONResponse(oai_error(f"{alias} is busy ({backend.queued()} requests waiting); try again shortly",
                                           503, "unavailable_error"), status_code=503)
         cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -356,8 +647,10 @@ def build_app(backend: AtseBackend):
 
     async def _submit(job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event):
         backend.waiting += 1
-        loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(backend.pool, backend.run, job, splitter, cancel)
+        if backend.batch is not None:
+            fut = asyncio.wrap_future(backend.batch.submit(job, splitter, cancel))
+        else:
+            fut = asyncio.get_running_loop().run_in_executor(backend.pool, backend.run, job, splitter, cancel)
         fut.add_done_callback(lambda _f: setattr(backend, "waiting", backend.waiting - 1))
         return fut
 
@@ -434,14 +727,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="thinking tokens when a request names no budget (-1 = unlimited); as llama-server's flag")
     ap.add_argument("--speculative", type=int, default=0,
                     help="n-gram speculative decoding, drafts per step (0 = off)")
+    ap.add_argument("--mtp", type=int, default=0,
+                    help="speculative decoding with the model's own MTP head (models that have one), output unchanged: "
+                         "drafts per round while one request generates (1-3; 2 measured best; 0 = off); with "
+                         "--parallel 2+ the scheduler drafts 1 token while a single user generates")
+    ap.add_argument("--draft-vocab", default=None,
+                    help="with --mtp: token ids most frequent first (scripts/draft_vocab.py); drafts score only the top "
+                         "--draft-vocab-size of them (cheaper drafts, same output)")
+    ap.add_argument("--draft-vocab-size", type=int, default=32768)
     ap.add_argument("--snapshots", type=int, default=0,
                     help="Qwen3.5 recurrent-state snapshots kept for chat reuse (edits / regeneration); 0 = off "
                          "(sets ATSE_HYB_SNAPSHOTS before the engine loads)")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="requests generating at once (continuous batching, 1-32); each needs its own KV cache in "
+                         "VRAM (hybrid models: it grows with the conversation up to --ctx tokens; others: --ctx tokens)")
+    ap.add_argument("--prefix-cache", type=int, default=8,
+                    help="with --parallel: prompt states kept for later requests that start the same way (a shared "
+                         "system prompt, a chat's next turn), each the size of one user's cache; dropped first when "
+                         "VRAM runs short; 0 = off")
     ap.add_argument("--max-queue", type=int, default=16, help="requests allowed to wait for the engine")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--atse-python", default=os.environ.get("ATSE_PYTHON"),
                     help="folder that contains the atse package")
     args = ap.parse_args(argv)
+    if not 1 <= args.parallel <= 32:
+        ap.error("--parallel must be 1-32")
+    if args.parallel > 1 and (args.speculative or args.snapshots):
+        ap.error("--parallel > 1 does not support --speculative or --snapshots (use --mtp)")
+    if args.mtp and args.speculative:
+        ap.error("--mtp and --speculative: choose one")
     if args.reasoning_budget is not None and args.reasoning_budget < 0:
         args.reasoning_budget = None
     args.alias = args.alias or os.path.splitext(os.path.basename(args.model))[0]

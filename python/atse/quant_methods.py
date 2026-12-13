@@ -56,7 +56,7 @@ def rtn_uniform(w: torch.Tensor, bits: int, group: int = 128) -> Result:
     x = _groups(w.float(), group)
     mn, mx = x.amin(-1, keepdim=True), x.amax(-1, keepdim=True)
     q = 2 ** bits - 1
-    s = ((mx - mn) / q).clamp_min(1e-12).half().float()
+    s = ((mx - mn) / q).half().float().clamp_min(2 ** -24)
     mn = mn.half().float()
     codes = ((x - mn) / s).round().clamp(0, q)
     return Result((codes * s + mn).reshape(w.shape), bits + 2 * F16_BITS / group, codes.reshape(w.shape).to(torch.int16))
@@ -65,7 +65,7 @@ def rtn_uniform(w: torch.Tensor, bits: int, group: int = 128) -> Result:
 # ---------------------------------------------------------- codebook helpers
 def _absmax_normalize(w: torch.Tensor, group: int):
     x = _groups(w.float(), group)
-    s = x.abs().amax(-1, keepdim=True).clamp_min(1e-12).half().float()
+    s = x.abs().amax(-1, keepdim=True).half().float().clamp_min(2 ** -24)
     return x / s, s
 
 
@@ -199,11 +199,11 @@ def gptq(w: torch.Tensor, H: torch.Tensor, bits: int, group: int = 128, codebook
                 cur = torch.cat([W1[:, i:], W[:, i2:]], 1)[:, :group]
                 if codebook is None:
                     mn, mx = cur.amin(1, keepdim=True), cur.amax(1, keepdim=True)
-                    scale = ((mx - mn) / qmax).clamp_min(1e-12).half().float()
+                    scale = ((mx - mn) / qmax).half().float().clamp_min(2 ** -24)
                     zero = mn.half().float()
                     Z[:, col // group] = zero[:, 0]
                 else:
-                    scale = cur.abs().amax(1, keepdim=True).clamp_min(1e-12).half().float()
+                    scale = cur.abs().amax(1, keepdim=True).half().float().clamp_min(2 ** -24)
                 S[:, col // group] = scale[:, 0]
             x = W1[:, i:i + 1]
             if codebook is None:
@@ -254,7 +254,7 @@ def gptq_vector(w: torch.Tensor, H: torch.Tensor, codebook: torch.Tensor, group:
     scale = None
     for c0 in range(0, k, d):
         if c0 % group == 0:
-            scale = W[:, c0:c0 + group].abs().amax(1, keepdim=True).clamp_min(1e-12).half().float()
+            scale = W[:, c0:c0 + group].abs().amax(1, keepdim=True).half().float().clamp_min(2 ** -24)
             S[:, c0 // group] = scale[:, 0]
         x = W[:, c0:c0 + d] / scale                               # [n, d]
         a = (imp[c0:c0 + d].unsqueeze(0) * scale ** 2).expand(n, d)

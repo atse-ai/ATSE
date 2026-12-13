@@ -1,4 +1,4 @@
-//! VRAM plan step 1 check (rule M.1, NEXT_SESSION_1130b): the prefill MLP in token tiles (ATSE_MLP_TILE) must give
+//! VRAM plan step 1 check (rule M.1): the prefill MLP in token tiles (ATSE_MLP_TILE) must give
 //! BIT-IDENTICAL results to the untiled MLP on the NRA MMQ path.
 //!
 //! `cargo run --release -p atse-runtime --example mlp_tile_check -- <model.atse> [tile=512] [chunk=2048] [tokens=6000]`

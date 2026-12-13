@@ -363,6 +363,9 @@ impl Cuda {
     pub fn context(self: &Arc<Self>, device: i32) -> Result<Context> {
         let mut raw = std::ptr::null_mut();
         self.check(unsafe { (self.api.ctx_create)(device, &mut raw) })?;
+        // M1: the recurrent-state element size the kernels of this build use (2 with ATSE_HYB_STATE16)
+        let eb = self.api.hyb_state_elem_bytes.map_or(4, |f| unsafe { f() }.clamp(2, 4) as u64);
+        HYB_STATE_ELEM.store(eb, std::sync::atomic::Ordering::Relaxed);
         Ok(Context(Arc::new(CtxInner { cuda: self.clone(), raw, device })))
     }
 }
@@ -529,6 +532,9 @@ impl Drop for PinnedBuffer {
         unsafe { (self.cuda.api.host_free_pinned)(self.ptr.cast()) };
     }
 }
+
+/// M1 (2026-12-12): bytes per recurrent-state element (set at context creation from the backend).
+static HYB_STATE_ELEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4);
 
 /// Element sizes used in shape checks.
 const F32: u64 = 4;
@@ -1182,6 +1188,41 @@ impl Context {
         self.check(unsafe { f(self.raw(), x.ptr, w.ptr, state.ptr, out.ptr, i32c(tokens)?, i32c(channels)?) })
     }
 
+    /// S2 (2026-12-12): true when the backend has the verify-step kernels with per-token state snapshots.
+    pub fn has_hyb_snap(&self) -> bool {
+        self.api().hyb_conv_silu_snap.is_some() && self.api().hyb_delta_rule_snap.is_some()
+    }
+
+    /// S2: [`Context::hyb_conv_silu`] that also writes the conv state after each token but the last into `snap`
+    /// ([tokens - 1][3][channels] f32).
+    pub fn hyb_conv_silu_snap(&self, x: DView, w: DView, state: DView, out: DView, tokens: usize, channels: usize, snap: DView)
+        -> Result<()> {
+        let f = self.api().hyb_conv_silu_snap.ok_or_else(|| bad("hyb_conv_silu_snap: not in this CUDA backend build"))?;
+        x.need((tokens * channels) as u64 * F32, "hyb_conv_silu_snap x")?;
+        out.need((tokens * channels) as u64 * F32, "hyb_conv_silu_snap out")?;
+        w.need((channels * 4) as u64 * F32, "hyb_conv_silu_snap w")?;
+        state.need((channels * 3) as u64 * F32, "hyb_conv_silu_snap state")?;
+        snap.need((tokens.saturating_sub(1) * channels * 3) as u64 * F32, "hyb_conv_silu_snap snap")?;
+        // SAFETY: sizes checked above.
+        self.check(unsafe { f(self.raw(), x.ptr, w.ptr, state.ptr, out.ptr, i32c(tokens)?, i32c(channels)?, snap.ptr) })
+    }
+
+    /// S2: the recurrent delta rule (the verify step's kernel) that also writes the state after each token but the
+    /// last into `snap` ([tokens - 1] x [`Context::hyb_state_bytes`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_delta_rule_snap(&self, x: DView, gb: DView, state: DView, out: DView, tokens: usize, v_heads: usize,
+                               k_heads: usize, channels: usize, v_dim: usize, out_stride: usize, snap: DView) -> Result<()> {
+        let f = self.api().hyb_delta_rule_snap.ok_or_else(|| bad("hyb_delta_rule_snap: not in this CUDA backend build"))?;
+        let sb = Self::hyb_state_bytes(v_heads, v_dim);
+        state.need(sb, "hyb_delta_rule_snap state")?;
+        snap.need(sb * tokens.saturating_sub(1) as u64, "hyb_delta_rule_snap snap")?;
+        x.need((tokens * channels) as u64 * F32, "hyb_delta_rule_snap x")?;
+        out.need(((tokens - 1) * out_stride + v_heads * v_dim) as u64 * F32, "hyb_delta_rule_snap out")?;
+        // SAFETY: sizes checked above.
+        self.check(unsafe { f(self.raw(), x.ptr, gb.ptr, state.ptr, out.ptr, i32c(tokens)?, i32c(v_heads)?, i32c(k_heads)?,
+                              i32c(channels)?, i32c(v_dim)?, i32c(out_stride)?, snap.ptr) })
+    }
+
     /// L2-normalize the q and k heads (dk 128) of the conv output `x` [tokens][channels] in place.
     pub fn hyb_l2norm_qk(&self, x: DView, tokens: usize, k_heads: usize, channels: usize) -> Result<()> {
         let f = self.api().hyb_l2norm_qk.ok_or_else(|| bad("hyb_l2norm_qk: not in this CUDA backend build"))?;
@@ -1206,7 +1247,7 @@ impl Context {
 
     /// Bytes of the delta-rule state of one layer.
     pub fn hyb_state_bytes(v_heads: usize, v_dim: usize) -> u64 {
-        (v_heads * v_dim * 128) as u64 * F32
+        (v_heads * v_dim * 128) as u64 * HYB_STATE_ELEM.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Recurrent gated delta rule over `tokens`; `x` is the normalized conv output [tokens][channels].
@@ -1899,9 +1940,93 @@ impl Context {
         })
     }
 
+    /// M1: rows per launch of the multi-token q8 GEMVs (8 in builds before 2026-12-12).
+    pub fn q8_mt_rows(&self) -> usize {
+        // SAFETY: a constant in the library.
+        self.api().q8_mt_max_rows.map_or(8, |f| unsafe { f() }.clamp(1, 32) as usize)
+    }
+
     /// True when the backend has the Track 2.1 multi-token q8 GEMVs (speculative-decoding verify step).
     pub fn has_q8_mt(&self) -> bool {
         self.api().nra_q8_gemv_mt.is_some() && self.api().q8_i8_gemv_mt.is_some()
+    }
+
+    /// MoE step X2 (2026-12-13): true when the backend has the device-routed MoE kernels.
+    pub fn has_moe_dev(&self) -> bool {
+        let a = self.api();
+        a.moe_b4_scratch.is_some() && a.moe_route.is_some() && a.moe_b4_decode.is_some()
+    }
+
+    /// Scratch bytes of [`Self::moe_b4_decode`] for t tokens, k experts each, hidden H, expert width I.
+    pub fn moe_b4_scratch(&self, t: usize, k: usize, h: usize, i: usize) -> Result<u64> {
+        let f = self.api().moe_b4_scratch.ok_or_else(|| bad("moe_b4_scratch: not in this CUDA backend build"))?;
+        // SAFETY: pure function of its arguments.
+        let n = unsafe { f(i32c(t)?, i32c(k)?, i32c(h)?, i32c(i)?) };
+        u64::try_from(n).map_err(|_| bad("moe_b4_scratch: bad shape"))
+    }
+
+    /// MoE step X2 (UNTESTED): softmax top-k routing on the device. logits [t][e] f32; glog [t] (shared-expert gate
+    /// logits) and sg [t] optional; idx [t][k] i32 and w [t][k] f32 written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route(&self, logits: DView, glog: Option<DView>, t: usize, e: usize, k: usize, norm: bool, idx: DView,
+                     w: DView, sg: Option<DView>) -> Result<()> {
+        let f = self.api().moe_route.ok_or_else(|| bad("moe_route: not in this CUDA backend build"))?;
+        logits.need((t * e) as u64 * F32, "moe_route logits")?;
+        idx.need((t * k) as u64 * 4, "moe_route idx")?;
+        w.need((t * k) as u64 * F32, "moe_route w")?;
+        if let Some(g) = glog { g.need(t as u64 * F32, "moe_route glog")?; }
+        if let Some(s) = sg { s.need(t as u64 * F32, "moe_route sg")?; }
+        // SAFETY: sizes checked above; the library validates the shape.
+        self.check(unsafe {
+            f(self.raw(), logits.ptr, glog.map_or(0, |g| g.ptr), i32c(t)?, i32c(e)?, i32c(k)?, norm as i32, idx.ptr,
+              w.ptr, sg.map_or(0, |s| s.ptr))
+        })
+    }
+
+    /// MoE step X2 (UNTESTED): the routed experts of t tokens on the device (see atse_cuda.h). `tab` holds
+    /// 6 u64 device addresses per expert (gate words / aux, up words / aux, down words / aux), every expert NRA b4 of
+    /// spec `q`; out [t][h] = routed sum (+ sg * shared).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_b4_decode(&self, x: DView, tab: DView, idx: DView, w: DView, t: usize, k: usize, h: usize, i: usize,
+                         q: NraSpec, scratch: DView, shared: Option<DView>, sg: Option<DView>, out: DView) -> Result<()> {
+        let f = self.api().moe_b4_decode.ok_or_else(|| bad("moe_b4_decode: not in this CUDA backend build"))?;
+        x.need((t * h) as u64 * F32, "moe_b4_decode x")?;
+        idx.need((t * k) as u64 * 4, "moe_b4_decode idx")?;
+        w.need((t * k) as u64 * F32, "moe_b4_decode w")?;
+        out.need((t * h) as u64 * F32, "moe_b4_decode out")?;
+        scratch.need(self.moe_b4_scratch(t, k, h, i)?, "moe_b4_decode scratch")?;
+        if let Some(s) = shared { s.need((t * h) as u64 * F32, "moe_b4_decode shared")?; }
+        if let Some(s) = sg { s.need(t as u64 * F32, "moe_b4_decode sg")?; }
+        if q.bits != 4 || !(q.kind == 1 || q.kind == 2) {
+            return Err(bad("moe_b4_decode: b4 SSF / SSFG experts only"));
+        }
+        // SAFETY: sizes checked above (the expert table's addresses come from live device buffers of the engine).
+        self.check(unsafe {
+            f(self.raw(), x.ptr, tab.ptr, idx.ptr, w.ptr, i32c(t)?, i32c(k)?, i32c(h)?, i32c(i)?, q.kind as i32,
+              i32c(q.group)?, scratch.ptr, shared.map_or(0, |s| s.ptr), sg.map_or(0, |s| s.ptr), out.ptr)
+        })
+    }
+
+    /// P2 (2026-12-13): true when the backend has the tensor-core small-batch NRA b4 GEMM ([`Self::nra_tc_small`]).
+    pub fn has_nra_tc_small(&self) -> bool {
+        self.api().nra_tc_small.is_some()
+    }
+
+    /// P2 (2026-12-13, UNTESTED): [`Self::nra_q8_gemv_mt`] through the tensor cores for batched decode, m (1..16) tokens,
+    /// NRA b4 (SSF / SSFG) only, sm_80+. Not bit-identical to it (another f32 summation order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nra_tc_small(&self, qbuf: DView, words: DView, aux: DView, y: DView, n: usize, k: usize, q: NraSpec,
+                        row0: usize, nrows: usize, m: usize) -> Result<()> {
+        let f = self.api().nra_tc_small.ok_or_else(|| bad("nra_tc_small: not in this CUDA backend build"))?;
+        qbuf.need((m * k + m * (k / 32) * 4) as u64, "nra_tc_small activations")?;
+        words.need(q.word_bytes(n, k), "nra_tc_small words")?;
+        aux.need((q.aux_len(n, k) * 4) as u64, "nra_tc_small aux")?;
+        y.need((m * nrows) as u64 * F32, "nra_tc_small y")?;
+        // SAFETY: sizes checked above; the library validates shape and row range.
+        self.check(unsafe {
+            f(self.raw(), qbuf.ptr, words.ptr, aux.ptr, y.ptr, i32c(n)?, i32c(k)?, q.kind as i32, q.bits as i32,
+              i32c(q.group)?, i32c(row0)?, i32c(nrows)?, i32c(m)?)
+        })
     }
 
     /// Gen 1 Track 2.1 (UNTESTED): y [m, nrows] = rows [row0, row0 + nrows) of an NRA weight (b4 or planar b5) applied to
@@ -1925,6 +2050,45 @@ impl Context {
     /// Gen 1 Track 2.1 (UNTESTED): [`Context::q8_i8_gemv`] for m (1..8) rows of x [m, k]; scratch >= m (k + k/8) bytes;
     /// y [m, n]. Per row bit-identical to the m = 1 call.
     #[allow(clippy::too_many_arguments)]
+    /// S3.4: [`Self::q8_i4_gemv`] for `m` (1..32) rows of x [m, k]; per row bit-identical to it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_i4_gemv_mt(&self, x: DView, scratch: DView, payload: DView, y: DView, n: usize, k: usize, group: usize,
+                         symmetric: bool, m: usize) -> Result<()> {
+        let f = self.api().q8_i4_gemv_mt.ok_or_else(|| bad("q8_i4_gemv_mt: not in this CUDA backend build"))?;
+        let need = self.q8_i4_scratch_bytes(k).ok_or_else(|| bad("q8_i4_gemv_mt: no scratch size"))?;
+        x.need((m * k) as u64 * F32, "q8_i4_gemv_mt x")?;
+        scratch.need(m as u64 * need, "q8_i4_gemv_mt scratch")?;
+        y.need((m * n) as u64 * F32, "q8_i4_gemv_mt y")?;
+        let gpr = k / group.max(1);
+        payload.need((n * k / 2 + n * gpr * 2 * if symmetric { 1 } else { 2 }) as u64, "q8_i4_gemv_mt payload")?;
+        // SAFETY: sizes checked above; the library validates the shape and alignment.
+        self.check(unsafe {
+            f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(k)?, i32c(group)?, symmetric as i32, i32c(m)?)
+        })
+    }
+
+    /// S3.4: tensor-core int4 GEMM for batched decode (not bit-identical to [`Self::q8_i4_gemv_mt`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_i4_gemm_tc(&self, x: DView, scratch: DView, payload: DView, y: DView, n: usize, k: usize, group: usize,
+                         symmetric: bool, m: usize) -> Result<()> {
+        let f = self.api().q8_i4_gemm_tc.ok_or_else(|| bad("q8_i4_gemm_tc: not in this CUDA backend build"))?;
+        x.need((m * k) as u64 * F32, "q8_i4_gemm_tc x")?;
+        scratch.need((m * (k + k / 4)) as u64, "q8_i4_gemm_tc scratch")?;
+        y.need((m * n) as u64 * F32, "q8_i4_gemm_tc y")?;
+        let gpr = k / group.max(1);
+        payload.need((n * k / 2 + n * gpr * 2 * if symmetric { 1 } else { 2 }) as u64, "q8_i4_gemm_tc payload")?;
+        // SAFETY: sizes checked above; the library validates the rest.
+        self.check(unsafe {
+            f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(k)?, i32c(group)?, symmetric as i32, i32c(m)?)
+        })
+    }
+
+    /// S3.4: true when the backend has [`Self::q8_i4_gemm_tc`].
+    pub fn has_q4_tc(&self) -> bool { self.api().q8_i4_gemm_tc.is_some() }
+
+    /// S3.4: true when the backend has [`Self::q8_i4_gemv_mt`].
+    pub fn has_q8_i4_mt(&self) -> bool { self.api().q8_i4_gemv_mt.is_some() }
+
     pub fn q8_i8_gemv_mt(&self, x: DView, scratch: DView, payload: DView, y: DView, n: usize, k: usize, group: usize,
                          m: usize) -> Result<()> {
         let f = self.api().q8_i8_gemv_mt.ok_or_else(|| bad("q8_i8_gemv_mt: not in this CUDA backend build"))?;
@@ -1933,6 +2097,203 @@ impl Context {
         y.need((m * n) as u64 * F32, "q8_i8_gemv_mt y")?;
         // SAFETY: sizes checked above; the library validates the rest.
         self.check(unsafe { f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(k)?, i32c(group)?, i32c(m)?) })
+    }
+
+    /// M1 (2026-12-12): true when the backend has the tensor-core int8 GEMM ([`Context::q8_i8_gemm_tc`]).
+    pub fn has_q8_tc(&self) -> bool { self.api().q8_i8_gemm_tc.is_some() }
+
+    /// M1: tensor-core int8 GEMM for batched decode, any m; scratch >= m (k + k/8) bytes; y [m, n]. Not bit-identical
+    /// to [`Context::q8_i8_gemv_mt`] (summation order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_i8_gemm_tc(&self, x: DView, scratch: DView, payload: DView, y: DView, n: usize, k: usize, group: usize,
+                         m: usize) -> Result<()> {
+        let f = self.api().q8_i8_gemm_tc.ok_or_else(|| bad("q8_i8_gemm_tc: not in this CUDA backend build"))?;
+        x.need((m * k) as u64 * F32, "q8_i8_gemm_tc x")?;
+        scratch.need((m * (k + k / 8)) as u64, "q8_i8_gemm_tc scratch")?;
+        y.need((m * n) as u64 * F32, "q8_i8_gemm_tc y")?;
+        // SAFETY: sizes checked above; the library validates the rest.
+        self.check(unsafe { f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(k)?, i32c(group)?, i32c(m)?) })
+    }
+
+    /// True when the backend has the MoE / GLM-4.5 helpers (kernels/moe.cu).
+    pub fn has_moe(&self) -> bool {
+        let a = self.api();
+        a.add_bias.is_some() && a.rope_partial.is_some() && a.gather_rows.is_some() && a.scatter_add_scaled.is_some()
+    }
+
+    /// `x` [rows][cols] += `b` [cols] (f32).
+    pub fn add_bias(&self, x: DView, b: DView, rows: usize, cols: usize) -> Result<()> {
+        let f = self.api().add_bias.ok_or_else(|| bad("add_bias: not in this CUDA backend build"))?;
+        x.need((rows * cols) as u64 * F32, "add_bias x")?;
+        b.need(cols as u64 * F32, "add_bias b")?;
+        // SAFETY: sizes checked above.
+        self.check(unsafe { f(self.raw(), x.ptr, b.ptr, i32c(rows)?, i32c(cols)?) })
+    }
+
+    /// Rotate-half RoPE on the first `rot_dim` dims of each head of `x` [tokens][heads][head_dim] (f32, in place);
+    /// the other dims are untouched. Uses the scaled-RoPE table when one is set (its size must be rot_dim / 2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_partial(&self, x: DView, positions: DView, tokens: usize, heads: usize, head_dim: usize, rot_dim: usize,
+                        theta: f32) -> Result<()> {
+        let f = self.api().rope_partial.ok_or_else(|| bad("rope_partial: not in this CUDA backend build"))?;
+        x.need((tokens * heads * head_dim) as u64 * F32, "rope_partial x")?;
+        positions.need(tokens as u64 * I32, "rope_partial positions")?;
+        // SAFETY: sizes checked above.
+        self.check(unsafe {
+            f(self.raw(), x.ptr, positions.ptr, i32c(tokens)?, i32c(heads)?, i32c(head_dim)?, i32c(rot_dim)?, theta)
+        })
+    }
+
+    /// `dst` [n][cols] = `src` [idx[i]][cols] (f32; `idx` int32 [n] on the device, every entry < src rows).
+    pub fn gather_rows(&self, src: DView, idx: DView, dst: DView, n: usize, cols: usize) -> Result<()> {
+        let f = self.api().gather_rows.ok_or_else(|| bad("gather_rows: not in this CUDA backend build"))?;
+        idx.need(n as u64 * I32, "gather_rows idx")?;
+        dst.need((n * cols) as u64 * F32, "gather_rows dst")?;
+        // SAFETY: sizes checked above; the caller guarantees idx < src rows.
+        self.check(unsafe { f(self.raw(), src.ptr, idx.ptr, dst.ptr, i32c(n)?, i32c(cols)?) })
+    }
+
+    /// `dst` [idx[i]][cols] += `w`[i] * `src` [i][cols] (f32; idx int32 [n] distinct, w f32 [n], both on the device).
+    pub fn scatter_add_scaled(&self, src: DView, idx: DView, w: DView, dst: DView, n: usize, cols: usize) -> Result<()> {
+        let f = self.api().scatter_add_scaled.ok_or_else(|| bad("scatter_add_scaled: not in this CUDA backend build"))?;
+        src.need((n * cols) as u64 * F32, "scatter_add_scaled src")?;
+        idx.need(n as u64 * I32, "scatter_add_scaled idx")?;
+        w.need(n as u64 * F32, "scatter_add_scaled w")?;
+        // SAFETY: sizes checked above; the caller guarantees idx < dst rows and distinct.
+        self.check(unsafe { f(self.raw(), src.ptr, idx.ptr, w.ptr, dst.ptr, i32c(n)?, i32c(cols)?) })
+    }
+
+    /// True when the backend has the multi-user hybrid kernels (2026-12-12).
+    pub fn has_hyb_batch(&self) -> bool {
+        let a = self.api();
+        a.hyb_conv_silu_batch.is_some() && a.hyb_delta_rule_batch.is_some()
+    }
+
+    /// True when the backend has the multi-user full-attention kernels (2026-12-12).
+    pub fn has_hyb_attn_batch(&self) -> bool {
+        let a = self.api();
+        a.hyb_qk_rope_kv_batch.is_some() && a.hyb_attn_decode_batch.is_some()
+    }
+
+    /// True when the backend has the multi-user 8-bit-cache kernels (2026-12-12).
+    pub fn has_hyb_kv8_batch(&self) -> bool {
+        let a = self.api();
+        a.hyb_kv8_store_batch.is_some() && a.hyb_kv8_attn_decode_batch.is_some()
+    }
+
+    /// 8-bit cache store (group close + V row + K ring) of one roped K / V row per user.
+    #[allow(clippy::too_many_arguments)]
+    /// `caps`: each user's cache capacity in positions (the stride of its cache; None = max_tokens for all).
+    pub fn hyb_kv8_store_batch(&self, k: DView, v: DView, k_tab: DView, v_tab: DView, positions: DView,
+                               caps: Option<DView>, rows: usize, kv_heads: usize, max_tokens: usize) -> Result<()> {
+        let f = self.api().hyb_kv8_store_batch.ok_or_else(|| bad("hyb_kv8_store_batch: not in this CUDA backend build"))?;
+        k.need((rows * kv_heads * 256) as u64 * F32, "hyb_kv8_store_batch k")?;
+        v.need((rows * kv_heads * 256) as u64 * F32, "hyb_kv8_store_batch v")?;
+        k_tab.need(rows as u64 * 8, "hyb_kv8_store_batch k_tab")?;
+        v_tab.need(rows as u64 * 8, "hyb_kv8_store_batch v_tab")?;
+        positions.need(rows as u64 * I32, "hyb_kv8_store_batch positions")?;
+        caps.map_or(Ok(()), |c| c.need(rows as u64 * I32, "hyb_kv8_store_batch caps"))?;
+        // SAFETY: sizes checked above; the caller guarantees the table pointers are packed caches of this shape.
+        self.check(unsafe {
+            f(self.raw(), k.ptr, v.ptr, k_tab.ptr, v_tab.ptr, positions.ptr, caps.map_or(0, |c| c.ptr), i32c(rows)?,
+              i32c(kv_heads)?, i32c(max_tokens)?)
+        })
+    }
+
+    /// Split-K decode attention over the 8-bit caches, one query row per user (scratch as hyb_attn_decode_batch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_kv8_attn_decode_batch(&self, q: DView, k_tab: DView, v_tab: DView, positions: DView,
+                                     caps: Option<DView>, out: DView, scratch: DView, rows: usize, heads: usize, kv_heads: usize, max_tokens: usize,
+                                     n_ctx: usize) -> Result<()> {
+        let f = self.api().hyb_kv8_attn_decode_batch.ok_or_else(|| bad("hyb_kv8_attn_decode_batch: not in this CUDA backend build"))?;
+        let per = self.hyb_attn_decode_scratch_bytes(heads, n_ctx).ok_or_else(|| bad("hyb_kv8_attn_decode_batch: no scratch size"))?;
+        scratch.need(per * rows as u64, "hyb_kv8_attn_decode_batch scratch")?;
+        q.need((rows * heads * 256) as u64 * F32, "hyb_kv8_attn_decode_batch q")?;
+        out.need((rows * heads * 256) as u64 * F32, "hyb_kv8_attn_decode_batch out")?;
+        k_tab.need(rows as u64 * 8, "hyb_kv8_attn_decode_batch k_tab")?;
+        v_tab.need(rows as u64 * 8, "hyb_kv8_attn_decode_batch v_tab")?;
+        positions.need(rows as u64 * I32, "hyb_kv8_attn_decode_batch positions")?;
+        caps.map_or(Ok(()), |c| c.need(rows as u64 * I32, "hyb_kv8_attn_decode_batch caps"))?;
+        // SAFETY: sizes checked above; the caller guarantees the table pointers are packed caches of this shape.
+        self.check(unsafe {
+            f(self.raw(), q.ptr, k_tab.ptr, v_tab.ptr, positions.ptr, caps.map_or(0, |c| c.ptr), out.ptr, scratch.ptr,
+              i32c(rows)?, i32c(heads)?, i32c(kv_heads)?, i32c(max_tokens)?, i32c(n_ctx)?)
+        })
+    }
+
+    /// q / k norm + partial RoPE + KV store of one token for each of `rows` users (caches through `k_tab` / `v_tab`,
+    /// `rows` u64 device pointers each).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_qk_rope_kv_batch(&self, qg: DView, k: DView, v: DView, q_norm: DView, k_norm: DView, q_out: DView,
+                                k_tab: DView, v_tab: DView, positions: DView, caps: Option<DView>, rows: usize, heads: usize,
+                                kv_heads: usize, head_dim: usize, rot_dim: usize, max_tokens: usize, eps: f32,
+                                theta: f32) -> Result<()> {
+        let f = self.api().hyb_qk_rope_kv_batch.ok_or_else(|| bad("hyb_qk_rope_kv_batch: not in this CUDA backend build"))?;
+        qg.need((rows * heads * 2 * head_dim) as u64 * F32, "hyb_qk_rope_kv_batch qg")?;
+        k.need((rows * kv_heads * head_dim) as u64 * F32, "hyb_qk_rope_kv_batch k")?;
+        v.need((rows * kv_heads * head_dim) as u64 * F32, "hyb_qk_rope_kv_batch v")?;
+        q_out.need((rows * heads * head_dim) as u64 * F32, "hyb_qk_rope_kv_batch q_out")?;
+        k_tab.need(rows as u64 * 8, "hyb_qk_rope_kv_batch k_tab")?;
+        v_tab.need(rows as u64 * 8, "hyb_qk_rope_kv_batch v_tab")?;
+        positions.need(rows as u64 * I32, "hyb_qk_rope_kv_batch positions")?;
+        caps.map_or(Ok(()), |c| c.need(rows as u64 * I32, "hyb_qk_rope_kv_batch caps"))?;
+        // SAFETY: sizes checked above; the caller guarantees the table pointers are caches of this shape and every
+        // position is below max_tokens.
+        self.check(unsafe {
+            f(self.raw(), qg.ptr, k.ptr, v.ptr, q_norm.ptr, k_norm.ptr, q_out.ptr, k_tab.ptr, v_tab.ptr, positions.ptr,
+              caps.map_or(0, |c| c.ptr), i32c(rows)?, i32c(heads)?, i32c(kv_heads)?, i32c(head_dim)?, i32c(rot_dim)?, i32c(max_tokens)?, eps, theta)
+        })
+    }
+
+    /// Split-K decode attention (head_dim 256) of one query row for each of `rows` users; `scratch` >= rows x
+    /// hyb_attn_decode_scratch_bytes(heads, n_ctx), n_ctx = the largest position + 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_attn_decode_batch(&self, q: DView, k_tab: DView, v_tab: DView, positions: DView,
+                                 caps: Option<DView>, out: DView, scratch: DView, rows: usize, heads: usize, kv_heads: usize, head_dim: usize,
+                                 max_tokens: usize, n_ctx: usize) -> Result<()> {
+        let f = self.api().hyb_attn_decode_batch.ok_or_else(|| bad("hyb_attn_decode_batch: not in this CUDA backend build"))?;
+        let per = self.hyb_attn_decode_scratch_bytes(heads, n_ctx).ok_or_else(|| bad("hyb_attn_decode_batch: no scratch size"))?;
+        scratch.need(per * rows as u64, "hyb_attn_decode_batch scratch")?;
+        q.need((rows * heads * head_dim) as u64 * F32, "hyb_attn_decode_batch q")?;
+        out.need((rows * heads * head_dim) as u64 * F32, "hyb_attn_decode_batch out")?;
+        k_tab.need(rows as u64 * 8, "hyb_attn_decode_batch k_tab")?;
+        v_tab.need(rows as u64 * 8, "hyb_attn_decode_batch v_tab")?;
+        positions.need(rows as u64 * I32, "hyb_attn_decode_batch positions")?;
+        caps.map_or(Ok(()), |c| c.need(rows as u64 * I32, "hyb_attn_decode_batch caps"))?;
+        // SAFETY: sizes checked above; the caller guarantees the table pointers are caches of this shape.
+        self.check(unsafe {
+            f(self.raw(), q.ptr, k_tab.ptr, v_tab.ptr, positions.ptr, caps.map_or(0, |c| c.ptr), out.ptr, scratch.ptr,
+              i32c(rows)?, i32c(heads)?, i32c(kv_heads)?, i32c(head_dim)?, i32c(max_tokens)?, i32c(n_ctx)?)
+        })
+    }
+
+    /// Conv + SiLU of one token for each of `rows` users; `states` holds `rows` device pointers (u64) to the users'
+    /// conv states [3][channels].
+    pub fn hyb_conv_silu_batch(&self, x: DView, w: DView, states: DView, out: DView, rows: usize, channels: usize) -> Result<()> {
+        let f = self.api().hyb_conv_silu_batch.ok_or_else(|| bad("hyb_conv_silu_batch: not in this CUDA backend build"))?;
+        x.need((rows * channels) as u64 * F32, "hyb_conv_silu_batch x")?;
+        out.need((rows * channels) as u64 * F32, "hyb_conv_silu_batch out")?;
+        w.need((channels * 4) as u64 * F32, "hyb_conv_silu_batch w")?;
+        states.need(rows as u64 * 8, "hyb_conv_silu_batch states")?;
+        // SAFETY: sizes checked above; the caller guarantees every pointer in `states` is a conv state of `channels`.
+        self.check(unsafe { f(self.raw(), x.ptr, w.ptr, states.ptr, out.ptr, i32c(rows)?, i32c(channels)?) })
+    }
+
+    /// Gated delta rule of one token for each of `rows` users; `states` holds `rows` device pointers (u64) to the
+    /// users' recurrent states.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_delta_rule_batch(&self, x: DView, gb: DView, states: DView, out: DView, rows: usize, v_heads: usize,
+                                k_heads: usize, channels: usize, v_dim: usize, out_stride: usize) -> Result<()> {
+        let f = self.api().hyb_delta_rule_batch.ok_or_else(|| bad("hyb_delta_rule_batch: not in this CUDA backend build"))?;
+        x.need((rows * channels) as u64 * F32, "hyb_delta_rule_batch x")?;
+        gb.need((rows * 2 * v_heads) as u64 * F32, "hyb_delta_rule_batch gb")?;
+        out.need((rows * out_stride) as u64 * F32, "hyb_delta_rule_batch out")?;
+        states.need(rows as u64 * 8, "hyb_delta_rule_batch states")?;
+        // SAFETY: sizes checked above; the caller guarantees every pointer in `states` is a state of this shape.
+        self.check(unsafe {
+            f(self.raw(), x.ptr, gb.ptr, states.ptr, out.ptr, i32c(rows)?, i32c(v_heads)?, i32c(k_heads)?,
+              i32c(channels)?, i32c(v_dim)?, i32c(out_stride)?)
+        })
     }
 
     /// True when the backend has the Track 1.1 fused decode prologues (add_norm_q8, silu_q8, parts_mixed_nq).

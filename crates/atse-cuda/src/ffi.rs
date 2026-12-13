@@ -173,6 +173,12 @@ api! {
         nra_fp8_linear: "atse_cuda_nra_fp8_linear" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, i32, u64, u64, i32) -> i32;
         nra_q8_gemv_mt: "atse_cuda_nra_q8_gemv_mt" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, i32) -> i32;
         q8_i8_gemv_mt: "atse_cuda_q8_i8_gemv_mt" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32) -> i32;
+        nra_tc_small: "atse_cuda_nra_tc_small" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, i32) -> i32;
+        moe_b4_scratch: "atse_cuda_moe_b4_scratch" => fn(i32, i32, i32, i32) -> i64;
+        moe_route: "atse_cuda_moe_route" => fn(Ctx, u64, u64, i32, i32, i32, i32, u64, u64, u64) -> i32;
+        moe_b4_decode: "atse_cuda_moe_b4_decode" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64, u64, u64, u64) -> i32;
+        q8_mt_max_rows: "atse_cuda_q8_mt_max_rows" => fn() -> i32;
+        q8_i8_gemm_tc: "atse_cuda_q8_i8_gemm_tc" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32) -> i32;
         attention_set_q8out: "atse_cuda_attention_set_q8out" => fn(u64, i32, u64) -> i32;
         add_norm_q8: "atse_cuda_add_norm_q8" => fn(Ctx, u64, u64, u64, u64, f32, i32, u64, i32, *const u64, *const i32) -> i32;
         silu_q8: "atse_cuda_silu_q8" => fn(Ctx, u64, u64, u64, i32, i32, u64) -> i32;
@@ -192,6 +198,8 @@ api! {
         hyb_delta_rule: "atse_cuda_hyb_delta_rule" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         q8_i4_scratch_bytes: "atse_cuda_q8_i4_scratch_bytes" => fn(i32) -> u64;
         q8_i4_gemv: "atse_cuda_q8_i4_gemv" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32) -> i32;
+        q8_i4_gemv_mt: "atse_cuda_q8_i4_gemv_mt" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32) -> i32;
+        q8_i4_gemm_tc: "atse_cuda_q8_i4_gemm_tc" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32) -> i32;
         embed_quant: "atse_cuda_embed_quant" => fn(Ctx, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         hyb_attn_decode_scratch_bytes: "atse_cuda_hyb_attn_decode_scratch_bytes" => fn(i32, i32) -> u64;
         hyb_attn_decode: "atse_cuda_hyb_attn_decode" => fn(Ctx, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32) -> i32;
@@ -212,6 +220,20 @@ api! {
         hyb_kvq_attn_prefill: "atse_cuda_hyb_kvq_attn_prefill" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         hyb_kvq_dequant: "atse_cuda_hyb_kvq_dequant" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         hyb_kvq_reopen: "atse_cuda_hyb_kvq_reopen" => fn(Ctx, u64, i32, i32, i32, i32) -> i32;
+        // MoE / GLM-4.5 (kernels/moe.cu, 2026-12-12)
+        add_bias: "atse_cuda_add_bias" => fn(Ctx, u64, u64, i32, i32) -> i32;
+        rope_partial: "atse_cuda_rope_partial" => fn(Ctx, u64, u64, i32, i32, i32, i32, f32) -> i32;
+        gather_rows: "atse_cuda_gather_rows" => fn(Ctx, u64, u64, u64, i32, i32) -> i32;
+        scatter_add_scaled: "atse_cuda_scatter_add_scaled" => fn(Ctx, u64, u64, u64, u64, i32, i32) -> i32;
+        hyb_conv_silu_batch: "atse_cuda_hyb_conv_silu_batch" => fn(Ctx, u64, u64, u64, u64, i32, i32) -> i32;
+        hyb_state_elem_bytes: "atse_cuda_hyb_state_elem_bytes" => fn() -> i32;
+        hyb_conv_silu_snap: "atse_cuda_hyb_conv_silu_snap" => fn(Ctx, u64, u64, u64, u64, i32, i32, u64) -> i32;
+        hyb_delta_rule_snap: "atse_cuda_hyb_delta_rule_snap" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64) -> i32;
+        hyb_delta_rule_batch: "atse_cuda_hyb_delta_rule_batch" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
+        hyb_qk_rope_kv_batch: "atse_cuda_hyb_qk_rope_kv_batch" => fn(Ctx, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, f32, f32) -> i32;
+        hyb_attn_decode_batch: "atse_cuda_hyb_attn_decode_batch" => fn(Ctx, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
+        hyb_kv8_store_batch: "atse_cuda_hyb_kv8_store_batch" => fn(Ctx, u64, u64, u64, u64, u64, u64, i32, i32, i32) -> i32;
+        hyb_kv8_attn_decode_batch: "atse_cuda_hyb_kv8_attn_decode_batch" => fn(Ctx, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32) -> i32;
     }
 }
 

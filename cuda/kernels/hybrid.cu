@@ -13,6 +13,7 @@
 //   delta output, z      [tokens][value_dim]
 //   gated q projection   [tokens][heads][2 * d] (q | gate per head);   compact q [tokens][heads][d]
 //   KV caches (half)     [kv_heads][max_tokens][d] (the engine's half cache layout)
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
 
@@ -93,6 +94,43 @@ __global__ void k_hyb_qk_rope_kv(const float* qg, float* k, const float* v, cons
     }
 }
 
+// Multi-user decode (A3, 2026-12-12): as k_hyb_qk_rope_kv<false> with row t = user t, whose caches are at kct[t] /
+// vct[t]. grid users * (heads + kv_heads), block d.
+__global__ void k_hyb_qk_rope_kv_batch(const float* qg, const float* k, const float* v, const float* qn, const float* kn,
+                                       float* qc, const unsigned long long* kct, const unsigned long long* vct,
+                                       const int* pos, const int* __restrict__ caps, int heads, int kv_heads, int d,
+                                       int rot, int max_tokens, float eps, float theta, const float* __restrict__ yarn_inv,
+                                       float yarn_msc) {
+    extern __shared__ float hv[];
+    const int hh = blockIdx.x % (heads + kv_heads), t = blockIdx.x / (heads + kv_heads), i = threadIdx.x;
+    const bool is_q = hh < heads;
+    const int kh = hh - heads;
+    const float* src = is_q ? qg + ((size_t)t * heads + hh) * 2 * d : k + ((size_t)t * kv_heads + kh) * d;
+    const float x = src[i];
+    const float ss = hyb_block_sum(x * x);
+    const float inv = rsqrtf(ss / d + eps);
+    hv[i] = x * inv * (is_q ? qn[i] : kn[i]);
+    __syncthreads();
+    float out = hv[i];
+    const int half = rot / 2;
+    if (i < rot) {
+        const int pi = i < half ? i : i - half;
+        const float inv_freq = yarn_inv ? yarn_inv[pi] : 1.0f / powf(theta, (2.0f * pi) / rot);
+        const float ang = (float)pos[t] * inv_freq;
+        const float c = yarn_inv ? cosf(ang) * yarn_msc : cosf(ang), s = yarn_inv ? sinf(ang) * yarn_msc : sinf(ang);
+        out = i < half ? hv[i] * c - hv[i + half] * s : hv[i] * c + hv[i - half] * s;
+    }
+    if (is_q) {
+        qc[((size_t)t * heads + hh) * d + i] = out;
+    } else {
+        __half* kc = reinterpret_cast<__half*>(kct[t]);
+        __half* vc = reinterpret_cast<__half*>(vct[t]);
+        const size_t dst = ((size_t)kh * (caps ? caps[t] : max_tokens) + pos[t]) * d + i;
+        kc[dst] = __float2half(out);
+        vc[dst] = __float2half(v[((size_t)t * kv_heads + kh) * d + i]);
+    }
+}
+
 // attn[t, h * d + i] *= sigmoid(gate), gate = qg[t][h][d + i]. grid tokens * heads, block d.
 __global__ void k_hyb_attn_gate(float* attn, const float* qg, int heads, int d) {
     const int h = blockIdx.x % heads, t = blockIdx.x / heads, i = threadIdx.x;
@@ -104,7 +142,9 @@ __global__ void k_hyb_attn_gate(float* attn, const float* qg, int heads, int d) 
 // ---- linear attention
 // causal depthwise conv (kernel 4) + SiLU over the chunk, continuing from / advancing the 3-input state.
 // one thread per channel.
-__global__ void k_hyb_conv_silu(const float* x, const float* w, float* st, float* out, int tokens, int C) {
+// snap (S2, optional): the state after token t (t < tokens - 1) at snap + t * 3C, for a verify step's rollback.
+__global__ void k_hyb_conv_silu(const float* x, const float* w, float* st, float* out, int tokens, int C,
+                                float* snap = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
@@ -116,6 +156,12 @@ __global__ void k_hyb_conv_silu(const float* x, const float* w, float* st, float
         p0 = p1;
         p1 = p2;
         p2 = xt;
+        if (snap && t + 1 < tokens) {
+            float* sn = snap + (size_t)t * 3 * C;
+            sn[c] = p0;
+            sn[C + c] = p1;
+            sn[2 * C + c] = p2;
+        }
     }
     st[c] = p0;
     st[C + c] = p1;
@@ -149,20 +195,33 @@ __global__ void k_hyb_gbeta(const float* bb, const float* aa, const float* alog,
 // gated delta rule, recurrent over the chunk: per value head, S <- exp(g) S; delta = (v - S^T k) beta;
 // S <- S + k delta^T; out = S^T q. block = 4 warps x 4 columns = 16 columns of one head; grid (nv, dv / 16).
 constexpr int HYB_DK = 128;
+// M1 (2026-12-12): element type of the recurrent state in memory (ATSE_HYB_STATE16: 0 = f32, unset / b = bf16,
+// h = fp16). The arithmetic stays f32; only the stored state is rounded, once per kernel call.
+__device__ __forceinline__ float st_ld(const float* p) { return *p; }
+__device__ __forceinline__ float st_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ float st_ld(const __half* p) { return __half2float(*p); }
+__device__ __forceinline__ void st_st(float* p, float v) { *p = v; }
+__device__ __forceinline__ void st_st(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void st_st(__half* p, float v) { *p = __float2half_rn(v); }
+// the value a store + load of the state gives (identity for f32)
+__device__ __forceinline__ float st_rt(float v, const float*) { return v; }
+__device__ __forceinline__ float st_rt(float v, const __nv_bfloat16*) { return __bfloat162float(__float2bfloat16_rn(v)); }
+__device__ __forceinline__ float st_rt(float v, const __half*) { return __half2float(__float2half_rn(v)); }
 constexpr int HYB_LANES = 8;                      // lanes per column
 constexpr int HYB_ROWS = HYB_DK / HYB_LANES;      // state values per lane
-__global__ void __launch_bounds__(128) k_hyb_delta_rule(const float* x, const float* gb, float* state, float* out,
-                                                        int tokens, int nv, int ratio, int C, int key_dim, int voff,
-                                                        int ostride, int dv) {
+template <typename ST>
+__device__ __forceinline__ void hyb_delta_rule_body(const float* x, const float* gb, ST* state, float* out,
+                                                    int tokens, int nv, int ratio, int C, int key_dim, int voff,
+                                                    int ostride, int dv, ST* snap = nullptr) {
     const int hv = blockIdx.x;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int col = blockIdx.y * 16 + warp * 4 + lane / HYB_LANES;
     const int li = lane % HYB_LANES;
     const int kh = hv / ratio;
-    float* sc = state + ((size_t)hv * dv + col) * HYB_DK;
+    ST* sc = state + ((size_t)hv * dv + col) * HYB_DK;
     float s[HYB_ROWS];
 #pragma unroll
-    for (int r = 0; r < HYB_ROWS; ++r) s[r] = sc[r * HYB_LANES + li];
+    for (int r = 0; r < HYB_ROWS; ++r) s[r] = st_ld(sc + r * HYB_LANES + li);
     for (int t = 0; t < tokens; ++t) {
         const float* row = x + (size_t)t * C;
         const float* qr = row + kh * HYB_DK;
@@ -190,9 +249,54 @@ __global__ void __launch_bounds__(128) k_hyb_delta_rule(const float* x, const fl
 #pragma unroll
         for (int o = HYB_LANES / 2; o > 0; o >>= 1) op += __shfl_xor_sync(0xffffffff, op, o);
         if (li == 0) out[(size_t)t * ostride + hv * dv + col] = op;
+        // 16-bit state: round after every token as a store between single-token calls would, so a multi-token call
+        // (the verify step of speculative decoding) gives the decode step's states and outputs exactly
+        if (t + 1 < tokens) {
+#pragma unroll
+            for (int r = 0; r < HYB_ROWS; ++r) s[r] = st_rt(s[r], sc);
+            if (snap) {   // S2: the state after token t for a verify step's rollback (same layout as the state)
+                ST* sn = snap + (size_t)t * nv * dv * HYB_DK + (sc - state);
+#pragma unroll
+                for (int r = 0; r < HYB_ROWS; ++r) st_st(sn + r * HYB_LANES + li, s[r]);
+            }
+        }
     }
 #pragma unroll
-    for (int r = 0; r < HYB_ROWS; ++r) sc[r * HYB_LANES + li] = s[r];
+    for (int r = 0; r < HYB_ROWS; ++r) st_st(sc + r * HYB_LANES + li, s[r]);
+}
+
+template <typename ST>
+__global__ void __launch_bounds__(128) k_hyb_delta_rule(const float* x, const float* gb, ST* state, float* out,
+                                                        int tokens, int nv, int ratio, int C, int key_dim, int voff,
+                                                        int ostride, int dv, ST* snap = nullptr) {
+    hyb_delta_rule_body(x, gb, state, out, tokens, nv, ratio, C, key_dim, voff, ostride, dv, snap);
+}
+
+// Multi-user decode (A3, 2026-12-12): one token for each of gridDim.z users, user z's recurrent state at states[z];
+// rows of x / gb / out are the users' rows. Same arithmetic per user as k_hyb_delta_rule with tokens = 1.
+template <typename ST>
+__global__ void __launch_bounds__(128) k_hyb_delta_rule_batch(const float* x, const float* gb,
+                                                              const unsigned long long* states, float* out, int nv,
+                                                              int ratio, int C, int key_dim, int voff, int ostride,
+                                                              int dv) {
+    const int r = blockIdx.z;
+    hyb_delta_rule_body(x + (size_t)r * C, gb + (size_t)r * 2 * nv, reinterpret_cast<ST*>(states[r]),
+                        out + (size_t)r * ostride, 1, nv, ratio, C, key_dim, voff, ostride, dv);
+}
+
+// Multi-user decode: causal conv + SiLU of one token for each of gridDim.y users, user y's conv state at states[y].
+__global__ void k_hyb_conv_silu_batch(const float* x, const float* w, const unsigned long long* states, float* out,
+                                      int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int r = blockIdx.y;
+    float* st = reinterpret_cast<float*>(states[r]);
+    const float xt = x[(size_t)r * C + c];
+    const float s = w[c * 4] * st[c] + w[c * 4 + 1] * st[C + c] + w[c * 4 + 2] * st[2 * C + c] + w[c * 4 + 3] * xt;
+    out[(size_t)r * C + c] = hyb_silu(s);
+    st[c] = st[C + c];
+    st[C + c] = st[2 * C + c];
+    st[2 * C + c] = xt;
 }
 
 // Chunked gated delta rule for multi-token steps (prompt), 2026-12-02. Same recurrence as k_hyb_delta_rule, evaluated
@@ -203,7 +307,8 @@ __global__ void __launch_bounds__(128) k_hyb_delta_rule(const float* x, const fl
 //   S_C = exp(G_C) S0 + sum_s exp(G_C - G_s) k_s u_s^T.
 // Every exp argument is <= 0 (G is non-increasing). Block = one value head x 32 state columns, 256 threads.
 constexpr int HYB_GC = 16;
-__global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const float* gb, float* state, float* out,
+template <typename ST>
+__global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const float* gb, ST* state, float* out,
                                                          int tokens, int nv, int ratio, int C, int key_dim, int voff,
                                                          int ostride, int dv) {
     const int hv = blockIdx.x, cb = blockIdx.y, tid = threadIdx.x;
@@ -213,10 +318,10 @@ __global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const f
     __shared__ float A[HYB_GC][HYB_GC], P[HYB_GC][HYB_GC], T[HYB_GC][HYB_GC];
     __shared__ float R[HYB_GC][32], U[HYB_GC][32];
     __shared__ float Gc[HYB_GC], Bc[HYB_GC];
-    float* sg = state + (size_t)hv * dv * HYB_DK;   // transposed: element (row i, column c) at c * 128 + i
+    ST* sg = state + (size_t)hv * dv * HYB_DK;   // transposed: element (row i, column c) at c * 128 + i
     for (int e = tid; e < HYB_DK * 32; e += 256) {
         const int i = e % HYB_DK, c = e / HYB_DK;
-        S[i][c] = sg[(size_t)(cb * 32 + c) * HYB_DK + i];
+        S[i][c] = st_ld(sg + (size_t)(cb * 32 + c) * HYB_DK + i);
     }
     for (int t0 = 0; t0 < tokens; t0 += HYB_GC) {
         const int nc = min(HYB_GC, tokens - t0);
@@ -313,7 +418,7 @@ __global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const f
     __syncthreads();
     for (int e = tid; e < HYB_DK * 32; e += 256) {
         const int i = e % HYB_DK, c = e / HYB_DK;
-        sg[(size_t)(cb * 32 + c) * HYB_DK + i] = S[i][c];
+        st_st(sg + (size_t)(cb * 32 + c) * HYB_DK + i, S[i][c]);
     }
 }
 
@@ -328,8 +433,9 @@ __global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const f
 constexpr int TC_C = 32, TC_LDK = 136, TC_LD = 40;
 constexpr int TC_SMEM_FLOATS = 2 * TC_C * TC_LDK + HYB_DK * TC_LD + 6 * TC_C * TC_LD + 2 * TC_C;
 constexpr int TC_SMEM_BYTES = TC_SMEM_FLOATS * 4;
+template <typename ST>
 __global__ void __launch_bounds__(256) k_hyb_delta_tc(const float* __restrict__ x, const float* __restrict__ gb,
-                                                      float* state, float* out, int tokens, int nv, int ratio, int C,
+                                                      ST* state, float* out, int tokens, int nv, int ratio, int C,
                                                       int key_dim, int voff, int ostride, int dv) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace nvcuda;
@@ -352,14 +458,14 @@ __global__ void __launch_bounds__(256) k_hyb_delta_tc(const float* __restrict__ 
     float* Bc = Gc + TC_C;                // [32]       beta
     const int hv = blockIdx.x, cb = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int kh = hv / ratio;
-    float* sg = state + (size_t)hv * dv * HYB_DK;   // transposed: (row i, column c) at c * 128 + i
+    ST* sg = state + (size_t)hv * dv * HYB_DK;   // transposed: (row i, column c) at c * 128 + i
     auto tf32 = [](auto& f) {
 #pragma unroll
         for (int e = 0; e < f.num_elements; ++e) f.x[e] = wmma::__float_to_tf32(f.x[e]);
     };
     for (int e = tid; e < HYB_DK * 32; e += 256) {
         const int i = e % HYB_DK, c = e / HYB_DK;
-        S[i * TC_LD + c] = sg[(size_t)(cb * 32 + c) * HYB_DK + i];
+        S[i * TC_LD + c] = st_ld(sg + (size_t)(cb * 32 + c) * HYB_DK + i);
     }
     for (int t0 = 0; t0 < tokens; t0 += TC_C) {
         const int nc = min(TC_C, tokens - t0);
@@ -510,7 +616,7 @@ __global__ void __launch_bounds__(256) k_hyb_delta_tc(const float* __restrict__ 
     __syncthreads();
     for (int e = tid; e < HYB_DK * 32; e += 256) {
         const int i = e % HYB_DK, c = e / HYB_DK;
-        sg[(size_t)(cb * 32 + c) * HYB_DK + i] = S[i * TC_LD + c];
+        st_st(sg + (size_t)(cb * 32 + c) * HYB_DK + i, S[i * TC_LD + c]);
     }
 #endif
 }
@@ -522,11 +628,10 @@ __global__ void __launch_bounds__(256) k_hyb_delta_tc(const float* __restrict__ 
 // present even when the launch is sized for max_tokens (CUDA-graph decode). k_hyb_attn_merge combines the splits.
 constexpr int HYB_AHD = 256, HYB_ASPLIT = 128, HYB_APART = HYB_AHD + 2;
 template <int G>
-__global__ void __launch_bounds__(128) k_hyb_attn_split(const float* __restrict__ q, const __half* __restrict__ kc,
-                                                        const __half* __restrict__ vc, const int* __restrict__ pos,
-                                                        float* __restrict__ part, int heads, int max_tokens, float scale) {
+__device__ __forceinline__ void hyb_attn_split_body(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                    const __half* __restrict__ vc, const int p,
+                                                    float* __restrict__ part, int heads, int max_tokens, float scale) {
     const int split = blockIdx.x, kvh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int p = pos[0];
     const int base = split * HYB_ASPLIT;
     if (base > p) return;
     __shared__ float qs[G][HYB_AHD];
@@ -605,11 +710,34 @@ __global__ void __launch_bounds__(128) k_hyb_attn_split(const float* __restrict_
     }
 }
 
+template <int G>
+__global__ void __launch_bounds__(128) k_hyb_attn_split(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                        const __half* __restrict__ vc, const int* __restrict__ pos,
+                                                        float* __restrict__ part, int heads, int max_tokens, float scale) {
+    hyb_attn_split_body<G>(q, kc, vc, pos[0], part, heads, max_tokens, scale);
+}
+
+// Multi-user decode (A3, 2026-12-12): one query row per user (gridDim.z users); user r's caches at kct[r] / vct[r],
+// its position pos[r], its partials at part + r * part_stride floats. Same arithmetic per user as k_hyb_attn_split.
+template <int G>
+__global__ void __launch_bounds__(128) k_hyb_attn_split_batch(const float* __restrict__ q,
+                                                              const unsigned long long* __restrict__ kct,
+                                                              const unsigned long long* __restrict__ vct,
+                                                              const int* __restrict__ pos,
+                                                              const int* __restrict__ caps, float* __restrict__ part,
+                                                              size_t part_stride, int heads, int max_tokens,
+                                                              float scale) {
+    const int r = blockIdx.z;
+    hyb_attn_split_body<G>(q + (size_t)r * heads * HYB_AHD, reinterpret_cast<const __half*>(kct[r]),
+                           reinterpret_cast<const __half*>(vct[r]), pos[r], part + r * part_stride, heads,
+                           caps ? caps[r] : max_tokens, scale);
+}
+
 // out[h * 256 + d] = sum_s acc_s[d] exp(m_s - M) / sum_s l_s exp(m_s - M) over the splits up to the current position.
-__global__ void k_hyb_attn_merge(const float* __restrict__ part, const int* __restrict__ pos, float* __restrict__ out,
-                                 int heads) {
+__device__ __forceinline__ void hyb_attn_merge_body(const float* __restrict__ part, const int p, float* __restrict__ out,
+                                                    int heads) {
     const int h = blockIdx.x, d = threadIdx.x;
-    const int ns = pos[0] / HYB_ASPLIT + 1;
+    const int ns = p / HYB_ASPLIT + 1;
     float M = -FLT_MAX;
     for (int s = 0; s < ns; ++s) M = fmaxf(M, part[((size_t)s * heads + h) * HYB_APART]);
     float L = 0.f, a = 0.f;
@@ -620,6 +748,18 @@ __global__ void k_hyb_attn_merge(const float* __restrict__ part, const int* __re
         a += pp[2 + d] * f;
     }
     out[(size_t)h * HYB_AHD + d] = a / L;
+}
+
+__global__ void k_hyb_attn_merge(const float* __restrict__ part, const int* __restrict__ pos, float* __restrict__ out,
+                                 int heads) {
+    hyb_attn_merge_body(part, pos[0], out, heads);
+}
+
+// Multi-user: grid (heads, users).
+__global__ void k_hyb_attn_merge_batch(const float* __restrict__ part, size_t part_stride, const int* __restrict__ pos,
+                                       float* __restrict__ out, int heads) {
+    const int r = blockIdx.y;
+    hyb_attn_merge_body(part + r * part_stride, pos[r], out + (size_t)r * heads * HYB_AHD, heads);
 }
 
 // gated RMSNorm per value head, in place: o = w * (o * rsqrt(mean(o^2) + eps)) * silu(z). grid tokens * nv, block dv.
@@ -702,13 +842,12 @@ __device__ float q8_block_minmax(float v, bool is_max) {
 
 // 1) groups closed by this store: block = (token, head) whose position ends a group, thread = channel. Rows of earlier
 //    steps come from the ring, rows of this step from the f32 k. Runs before k_q8_store. grid tokens * kv_heads, block 256.
-__global__ void k_q8_close(const float* __restrict__ k, void* kbuf, const int* __restrict__ pos, int kv_heads,
-                           int max_tokens) {
-    const int t = blockIdx.x / kv_heads, h = blockIdx.x % kv_heads, d = threadIdx.x;
-    const int p = pos[t];
+__device__ __forceinline__ void q8_close_body(const float* __restrict__ k, void* kbuf, const int p, const int p0,
+                                              int kv_heads, int max_tokens) {
+    const int h = blockIdx.x % kv_heads, d = threadIdx.x;
     if ((p + 1) % Q8GT) return;   // block-uniform
     const Q8KLayout L = q8_klayout(kbuf, kv_heads, max_tokens);
-    const int p0 = pos[0], start = p + 1 - Q8GT;
+    const int start = p + 1 - Q8GT;
     auto val = [&](int pp) -> float {
         return pp >= p0 ? q8_h16(k[((uint64_t)(pp - p0) * kv_heads + h) * Q8HD + d])
                         : __half2float(L.ring[((uint64_t)h * Q8GT + pp % Q8GT) * Q8HD + d]);
@@ -724,6 +863,42 @@ __global__ void k_q8_close(const float* __restrict__ k, void* kbuf, const int* _
     L.lo[gi * Q8HD + d] = lo;
     L.s[gi * Q8HD + d] = s;
     for (int i = 0; i < Q8GT; ++i) L.codes[((uint64_t)h * max_tokens + start + i) * Q8HD + d] = q8_code(val(start + i), lo, s);
+}
+
+__global__ void k_q8_close(const float* __restrict__ k, void* kbuf, const int* __restrict__ pos, int kv_heads,
+                           int max_tokens) {
+    q8_close_body(k, kbuf, pos[blockIdx.x / kv_heads], pos[0], kv_heads, max_tokens);
+}
+
+// Multi-user decode (A3, 2026-12-12): one token per user; user r = blockIdx.x / kv_heads, its K row r of k, its cache
+// at ktab[r]. Same arithmetic per user as a one-token k_q8_close / k_q8_store step.
+__global__ void k_q8_close_batch(const float* __restrict__ k, const unsigned long long* ktab, const int* __restrict__ pos,
+                                 const int* __restrict__ caps, int kv_heads, int max_tokens) {
+    const int r = blockIdx.x / kv_heads;
+    const int p = pos[r];
+    q8_close_body(k + (size_t)r * kv_heads * Q8HD, reinterpret_cast<void*>(ktab[r]), p, p, kv_heads,
+                  caps ? caps[r] : max_tokens);
+}
+
+__global__ void k_q8_store_batch(const float* __restrict__ k, const float* __restrict__ v, const unsigned long long* ktab,
+                                 const unsigned long long* vtab, const int* __restrict__ pos,
+                                 const int* __restrict__ caps, int kv_heads, int max_tokens_all) {
+    const int r = blockIdx.x / kv_heads, h = blockIdx.x % kv_heads, d = threadIdx.x;
+    const int p = pos[r];
+    const int max_tokens = caps ? caps[r] : max_tokens_all;
+    const uint64_t src = ((uint64_t)r * kv_heads + h) * Q8HD + d;
+    const Q8KLayout L = q8_klayout(reinterpret_cast<void*>(ktab[r]), kv_heads, max_tokens);
+    L.ring[((uint64_t)h * Q8GT + p % Q8GT) * Q8HD + d] = __float2half(k[src]);   // one token: always into the ring
+    void* vbuf = reinterpret_cast<void*>(vtab[r]);
+    uint8_t* vc = reinterpret_cast<uint8_t*>(vbuf);
+    float* vlo = q8_vlo(vbuf, kv_heads, max_tokens);
+    float* vs = vlo + (uint64_t)kv_heads * max_tokens;
+    const float x = q8_h16(v[src]);
+    const float lo = q8_block_minmax(x, false), hi = q8_block_minmax(x, true);
+    const float sc = (hi - lo) / 255.f;
+    const uint64_t row = (uint64_t)h * max_tokens + p;
+    vc[row * Q8HD + d] = q8_code(x, lo, sc);
+    if (d == 0) { vlo[row] = lo; vs[row] = sc; }
 }
 
 // 2) V rows (all tokens) and the K rows of the group still open after this step (ring). grid tokens * kv_heads, block 256.
@@ -786,12 +961,10 @@ __global__ void k_q8_dequant(const void* kbuf, const void* vbuf, __half* __restr
 //    per-channel scales fold into q (score = sum_d (q_d s_d) code_d + sum_d q_d lo_d); open group: the f16 ring.
 //    V: lo + code * s per row, lane = 8 dims.
 template <int G>
-__global__ void __launch_bounds__(128) k_q8_attn_split(const float* __restrict__ q, const void* kbuf,
-                                                      const void* vbuf, const int* __restrict__ pos,
-                                                      float* __restrict__ part, int heads, int kv_heads, int max_tokens,
-                                                      float scale) {
+__device__ __forceinline__ void q8_attn_split_body(const float* __restrict__ q, const void* kbuf, const void* vbuf,
+                                                   const int p, float* __restrict__ part, int heads, int kv_heads,
+                                                   int max_tokens, float scale) {
     const int split = blockIdx.x, kvh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int p = pos[0];
     const int base = split * HYB_ASPLIT;
     if (base > p) return;
     __shared__ float qs[G][Q8HD];
@@ -905,6 +1078,30 @@ __global__ void __launch_bounds__(128) k_q8_attn_split(const float* __restrict__
     }
 }
 
+template <int G>
+__global__ void __launch_bounds__(128) k_q8_attn_split(const float* __restrict__ q, const void* kbuf,
+                                                      const void* vbuf, const int* __restrict__ pos,
+                                                      float* __restrict__ part, int heads, int kv_heads, int max_tokens,
+                                                      float scale) {
+    q8_attn_split_body<G>(q, kbuf, vbuf, pos[0], part, heads, kv_heads, max_tokens, scale);
+}
+
+// Multi-user decode (A3, 2026-12-12): one query row per user (gridDim.z users), user r's packed caches at ktab[r] /
+// vtab[r], position pos[r], partials at part + r * part_stride floats.
+template <int G>
+__global__ void __launch_bounds__(128) k_q8_attn_split_batch(const float* __restrict__ q,
+                                                            const unsigned long long* __restrict__ ktab,
+                                                            const unsigned long long* __restrict__ vtab,
+                                                            const int* __restrict__ pos,
+                                                            const int* __restrict__ caps, float* __restrict__ part,
+                                                            size_t part_stride, int heads, int kv_heads, int max_tokens,
+                                                            float scale) {
+    const int r = blockIdx.z;
+    q8_attn_split_body<G>(q + (size_t)r * heads * Q8HD, reinterpret_cast<const void*>(ktab[r]),
+                          reinterpret_cast<const void*>(vtab[r]), pos[r], part + r * part_stride, heads, kv_heads,
+                          caps ? caps[r] : max_tokens, scale);
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ C ABI (optional)
@@ -971,6 +1168,21 @@ atse_cuda_status atse_cuda_hyb_conv_silu(atse_cuda_ctx* ctx, uint64_t x, uint64_
     return launch_status("hyb_conv_silu");
 }
 
+// S2 (optional symbols, 2026-12-12): the verify step's conv / recurrent delta rule, also writing the state after each
+// token but the last (conv: [tokens - 1][3][channels] f32; delta: [tokens - 1][state elements] in the state's type),
+// so a rejected draft rolls back by a copy instead of a re-run. Same outputs and final state as the plain calls.
+atse_cuda_status atse_cuda_hyb_conv_silu_snap(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t state, uint64_t out,
+                                              int32_t tokens, int32_t channels, uint64_t snap) {
+    ATSE_ENTER(ctx);
+    if (tokens <= 0 || channels <= 0) {
+        set_error("hyb_conv_silu_snap: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_hyb_conv_silu<<<(unsigned)((channels + 255) / 256), 256, 0, ctx->stream>>>(
+        dptr<float>(x), dptr<float>(w), dptr<float>(state), dptr<float>(out), tokens, channels, dptr<float>(snap));
+    return launch_status("hyb_conv_silu_snap");
+}
+
 atse_cuda_status atse_cuda_hyb_l2norm_qk(atse_cuda_ctx* ctx, uint64_t x, int32_t tokens, int32_t k_heads,
                                          int32_t channels) {
     ATSE_ENTER(ctx);
@@ -997,6 +1209,23 @@ atse_cuda_status atse_cuda_hyb_gbeta(atse_cuda_ctx* ctx, uint64_t b, uint64_t a,
 
 // The tensor-core kernel can run on this device (sm_80+, enough opt-in shared memory); sets its shared-memory limit
 // once per device.
+// M1 (2026-12-12): 0 = f32, 1 = bf16, 2 = fp16 recurrent state (ATSE_HYB_STATE16; the runtime sizes the buffers from
+// atse_cuda_hyb_state_bytes_per_elem).
+static int hyb_state_kind() {
+    static const int k = [] {
+        const char* e = getenv("ATSE_HYB_STATE16");
+        // default bf16 since 2026-12-12 (decode-path ppl over 3 x 2,048 tokens 8.7052 vs f32 8.7043; fp16 8.6872)
+        return !e ? 1 : (e[0] == '0' || e[0] == 0) ? 0 : (e[0] == 'h') ? 2 : 1;
+    }();
+    return k;
+}
+template <typename F>
+static void hyb_st_dispatch(F&& f) {
+    const int sk = hyb_state_kind();
+    if (sk == 1) f(__nv_bfloat16{});
+    else if (sk == 2) f(__half{});
+    else f(0.f);
+}
 static bool hyb_tc_ready() {
     static int ok[64];   // 0 = unknown, 1 = yes, 2 = no
     int dev = 0;
@@ -1006,7 +1235,11 @@ static bool hyb_tc_ready() {
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         bool y = major >= 8 && optin >= TC_SMEM_BYTES &&
-                 cudaFuncSetAttribute(k_hyb_delta_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM_BYTES) ==
+                 cudaFuncSetAttribute(k_hyb_delta_tc<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM_BYTES) ==
+                     cudaSuccess &&
+                 cudaFuncSetAttribute(k_hyb_delta_tc<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      TC_SMEM_BYTES) == cudaSuccess &&
+                 cudaFuncSetAttribute(k_hyb_delta_tc<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM_BYTES) ==
                      cudaSuccess;
         (void)cudaGetLastError();
         ok[dev] = y ? 1 : 2;
@@ -1035,23 +1268,85 @@ atse_cuda_status atse_cuda_hyb_delta_rule_mode(atse_cuda_ctx* ctx, uint64_t x, u
     if (tokens < 2) mode = 1;
     if (mode == 3) {
         if (v_dim % 32 == 0 && hyb_tc_ready()) {
-            k_hyb_delta_tc<<<dim3((unsigned)v_heads, (unsigned)(v_dim / 32)), 256, TC_SMEM_BYTES, ctx->stream>>>(
-                dptr<float>(x), dptr<float>(gb), dptr<float>(state), dptr<float>(out), tokens, v_heads,
-                v_heads / k_heads, channels, key_dim, 2 * key_dim, out_stride, v_dim);
+            hyb_st_dispatch([&](auto tag) {
+                using ST = decltype(tag);
+                k_hyb_delta_tc<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 32)), 256, TC_SMEM_BYTES, ctx->stream>>>(
+                    dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads,
+                    v_heads / k_heads, channels, key_dim, 2 * key_dim, out_stride, v_dim);
+            });
             return launch_status("hyb_delta_tc");
         }
         mode = 2;
     }
     if (mode == 2 && v_dim % 32 == 0) {
-        k_hyb_delta_chunk<<<dim3((unsigned)v_heads, (unsigned)(v_dim / 32)), 256, 0, ctx->stream>>>(
-            dptr<float>(x), dptr<float>(gb), dptr<float>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
-            channels, key_dim, 2 * key_dim, out_stride, v_dim);
+        hyb_st_dispatch([&](auto tag) {
+            using ST = decltype(tag);
+            k_hyb_delta_chunk<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 32)), 256, 0, ctx->stream>>>(
+                dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
+                channels, key_dim, 2 * key_dim, out_stride, v_dim);
+        });
         return launch_status("hyb_delta_chunk");
     }
-    k_hyb_delta_rule<<<dim3((unsigned)v_heads, (unsigned)(v_dim / 16)), 128, 0, ctx->stream>>>(
-        dptr<float>(x), dptr<float>(gb), dptr<float>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
-        channels, key_dim, 2 * key_dim, out_stride, v_dim);
+    hyb_st_dispatch([&](auto tag) {
+        using ST = decltype(tag);
+        k_hyb_delta_rule<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 16)), 128, 0, ctx->stream>>>(
+            dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
+            channels, key_dim, 2 * key_dim, out_stride, v_dim);
+    });
     return launch_status("hyb_delta_rule");
+}
+
+atse_cuda_status atse_cuda_hyb_conv_silu_batch(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t states, uint64_t out,
+                                               int32_t rows, int32_t channels) {
+    ATSE_ENTER(ctx);
+    if (rows <= 0 || rows > 65535 || channels <= 0) {
+        set_error("hyb_conv_silu_batch: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_hyb_conv_silu_batch<<<dim3((unsigned)((channels + 255) / 256), (unsigned)rows), 256, 0, ctx->stream>>>(
+        dptr<float>(x), dptr<float>(w), dptr<unsigned long long>(states), dptr<float>(out), channels);
+    return launch_status("hyb_conv_silu_batch");
+}
+
+atse_cuda_status atse_cuda_hyb_delta_rule_snap(atse_cuda_ctx* ctx, uint64_t x, uint64_t gb, uint64_t state, uint64_t out,
+                                               int32_t tokens, int32_t v_heads, int32_t k_heads, int32_t channels,
+                                               int32_t v_dim, int32_t out_stride, uint64_t snap) {
+    ATSE_ENTER(ctx);
+    if (tokens <= 0 || v_heads <= 0 || k_heads <= 0 || v_heads % k_heads || v_dim % 16 ||
+        channels != 2 * k_heads * HYB_DK + v_heads * v_dim) {
+        set_error("hyb_delta_rule_snap: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const int key_dim = k_heads * HYB_DK;
+    hyb_st_dispatch([&](auto tag) {
+        using ST = decltype(tag);
+        k_hyb_delta_rule<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 16)), 128, 0, ctx->stream>>>(
+            dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
+            channels, key_dim, 2 * key_dim, out_stride, v_dim, dptr<ST>(snap));
+    });
+    return launch_status("hyb_delta_rule_snap");
+}
+
+// M1 (optional symbol, 2026-12-12): bytes per element of the recurrent state (4 f32; 2 with ATSE_HYB_STATE16).
+int32_t atse_cuda_hyb_state_elem_bytes(void) { return hyb_state_kind() ? 2 : 4; }
+
+atse_cuda_status atse_cuda_hyb_delta_rule_batch(atse_cuda_ctx* ctx, uint64_t x, uint64_t gb, uint64_t states,
+                                                uint64_t out, int32_t rows, int32_t v_heads, int32_t k_heads,
+                                                int32_t channels, int32_t v_dim, int32_t out_stride) {
+    ATSE_ENTER(ctx);
+    if (rows <= 0 || rows > 65535 || v_heads <= 0 || k_heads <= 0 || v_heads % k_heads || v_dim % 16 ||
+        channels != 2 * k_heads * HYB_DK + v_heads * v_dim || out_stride < v_heads * v_dim) {
+        set_error("hyb_delta_rule_batch: bad shape (dk must be 128, dv a multiple of 16)");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const int key_dim = k_heads * HYB_DK;
+    hyb_st_dispatch([&](auto tag) {
+        using ST = decltype(tag);
+        k_hyb_delta_rule_batch<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 16), (unsigned)rows), 128, 0, ctx->stream>>>(
+            dptr<float>(x), dptr<float>(gb), dptr<unsigned long long>(states), dptr<float>(out), v_heads, v_heads / k_heads,
+            channels, key_dim, 2 * key_dim, out_stride, v_dim);
+    });
+    return launch_status("hyb_delta_rule_batch");
 }
 
 atse_cuda_status atse_cuda_hyb_delta_rule(atse_cuda_ctx* ctx, uint64_t x, uint64_t gb, uint64_t state, uint64_t out,
@@ -1094,6 +1389,58 @@ atse_cuda_status atse_cuda_hyb_attn_decode(atse_cuda_ctx* ctx, uint64_t q, uint6
     k_hyb_attn_merge<<<(unsigned)heads, HYB_AHD, 0, ctx->stream>>>(dptr<float>(scratch), dptr<int>(positions),
                                                                   dptr<float>(out), heads);
     return launch_status("hyb_attn_merge");
+}
+
+atse_cuda_status atse_cuda_hyb_qk_rope_kv_batch(atse_cuda_ctx* ctx, uint64_t qg, uint64_t k, uint64_t v, uint64_t q_norm,
+                                                uint64_t k_norm, uint64_t q_out, uint64_t k_tab, uint64_t v_tab,
+                                                uint64_t positions, uint64_t caps, int32_t rows, int32_t heads, int32_t kv_heads,
+                                                int32_t head_dim, int32_t rot_dim, int32_t max_tokens, float eps,
+                                                float theta) {
+    ATSE_ENTER(ctx);
+    if (head_dim % 32 || head_dim > 1024 || rot_dim % 2 || rot_dim > head_dim || rows <= 0 || heads <= 0 ||
+        kv_heads <= 0) {
+        set_error("hyb_qk_rope_kv_batch: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_hyb_qk_rope_kv_batch<<<(unsigned)(rows * (heads + kv_heads)), head_dim, head_dim * sizeof(float), ctx->stream>>>(
+        dptr<float>(qg), dptr<float>(k), dptr<float>(v), dptr<float>(q_norm), dptr<float>(k_norm), dptr<float>(q_out),
+        dptr<unsigned long long>(k_tab), dptr<unsigned long long>(v_tab), dptr<int>(positions), dptr<int>(caps), heads,
+        kv_heads, head_dim, rot_dim, max_tokens, eps, theta, hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale);
+    return launch_status("hyb_qk_rope_kv_batch");
+}
+
+atse_cuda_status atse_cuda_hyb_attn_decode_batch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_tab, uint64_t v_tab,
+                                                 uint64_t positions, uint64_t caps, uint64_t out, uint64_t scratch, int32_t rows,
+                                                 int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t max_tokens,
+                                                 int32_t n_ctx) {
+    ATSE_ENTER(ctx);
+    if (head_dim != HYB_AHD || kv_heads <= 0 || heads % kv_heads || n_ctx <= 0 || n_ctx > max_tokens || rows <= 0 ||
+        rows > 65535) {
+        set_error("hyb_attn_decode_batch: head_dim 256, heads % kv_heads == 0, 1 <= n_ctx <= max_tokens");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const int G = heads / kv_heads;
+    const unsigned splits = (unsigned)((n_ctx + HYB_ASPLIT - 1) / HYB_ASPLIT);
+    const size_t stride = (size_t)splits * heads * HYB_APART;
+    const dim3 gs(splits, (unsigned)kv_heads, (unsigned)rows);
+    const float scale = 1.0f / sqrtf((float)head_dim);
+#define HYB_ATTB(GG) k_hyb_attn_split_batch<GG><<<gs, 128, 0, ctx->stream>>>(dptr<float>(q),                                   dptr<unsigned long long>(k_tab), dptr<unsigned long long>(v_tab), dptr<int>(positions), dptr<int>(caps), dptr<float>(scratch), stride, heads, max_tokens, scale)
+    switch (G) {
+        case 1: HYB_ATTB(1); break;
+        case 2: HYB_ATTB(2); break;
+        case 3: HYB_ATTB(3); break;
+        case 4: HYB_ATTB(4); break;
+        case 6: HYB_ATTB(6); break;
+        case 8: HYB_ATTB(8); break;
+        default: set_error("hyb_attn_decode_batch: query heads per KV head must be 1, 2, 3, 4, 6 or 8");
+                 return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+#undef HYB_ATTB
+    atse_cuda_status s = launch_status("hyb_attn_split_batch");
+    if (s != ATSE_CUDA_OK) return s;
+    k_hyb_attn_merge_batch<<<dim3((unsigned)heads, (unsigned)rows), HYB_AHD, 0, ctx->stream>>>(
+        dptr<float>(scratch), stride, dptr<int>(positions), dptr<float>(out), heads);
+    return launch_status("hyb_attn_merge_batch");
 }
 
 atse_cuda_status atse_cuda_hyb_gated_norm(atse_cuda_ctx* ctx, uint64_t o, uint64_t z, uint64_t w, int32_t tokens,
@@ -1193,6 +1540,56 @@ atse_cuda_status atse_cuda_hyb_kv8_attn_decode(atse_cuda_ctx* ctx, uint64_t q, u
     k_hyb_attn_merge<<<(unsigned)heads, HYB_AHD, 0, ctx->stream>>>(dptr<float>(scratch), dptr<int>(positions),
                                                                   dptr<float>(out), heads);
     return launch_status("hyb_kv8_attn_merge");
+}
+
+atse_cuda_status atse_cuda_hyb_kv8_store_batch(atse_cuda_ctx* ctx, uint64_t k, uint64_t v, uint64_t k_tab, uint64_t v_tab,
+                                               uint64_t positions, uint64_t caps, int32_t rows, int32_t kv_heads, int32_t max_tokens) {
+    ATSE_ENTER(ctx);
+    if (rows <= 0 || kv_heads <= 0 || max_tokens <= 0) {
+        set_error("hyb_kv8_store_batch: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const unsigned grid = (unsigned)(rows * kv_heads);
+    k_q8_close_batch<<<grid, Q8HD, 0, ctx->stream>>>(dptr<float>(k), dptr<unsigned long long>(k_tab), dptr<int>(positions),
+                                                      dptr<int>(caps), kv_heads, max_tokens);
+    atse_cuda_status st = launch_status("hyb_kv8_store_batch close");
+    if (st != ATSE_CUDA_OK) return st;
+    k_q8_store_batch<<<grid, Q8HD, 0, ctx->stream>>>(dptr<float>(k), dptr<float>(v), dptr<unsigned long long>(k_tab),
+                                                      dptr<unsigned long long>(v_tab), dptr<int>(positions),
+                                                      dptr<int>(caps), kv_heads, max_tokens);
+    return launch_status("hyb_kv8_store_batch store");
+}
+
+atse_cuda_status atse_cuda_hyb_kv8_attn_decode_batch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_tab, uint64_t v_tab,
+                                                     uint64_t positions, uint64_t caps, uint64_t out, uint64_t scratch, int32_t rows,
+                                                     int32_t heads, int32_t kv_heads, int32_t max_tokens, int32_t n_ctx) {
+    ATSE_ENTER(ctx);
+    if (kv_heads <= 0 || heads % kv_heads || n_ctx <= 0 || n_ctx > max_tokens || rows <= 0 || rows > 65535) {
+        set_error("hyb_kv8_attn_decode_batch: heads % kv_heads == 0, 0 < n_ctx <= max_tokens required");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const int G = heads / kv_heads;
+    const unsigned splits = (unsigned)((n_ctx + HYB_ASPLIT - 1) / HYB_ASPLIT);
+    const size_t stride = (size_t)splits * heads * HYB_APART;
+    const dim3 gs(splits, (unsigned)kv_heads, (unsigned)rows);
+    const float scale = 1.0f / sqrtf((float)Q8HD);
+#define Q8_ATTB(GG) k_q8_attn_split_batch<GG><<<gs, 128, 0, ctx->stream>>>(dptr<float>(q),                                      dptr<unsigned long long>(k_tab), dptr<unsigned long long>(v_tab), dptr<int>(positions), dptr<int>(caps), dptr<float>(scratch), stride, heads, kv_heads, max_tokens, scale)
+    switch (G) {
+        case 1: Q8_ATTB(1); break;
+        case 2: Q8_ATTB(2); break;
+        case 3: Q8_ATTB(3); break;
+        case 4: Q8_ATTB(4); break;
+        case 6: Q8_ATTB(6); break;
+        case 8: Q8_ATTB(8); break;
+        default: set_error("hyb_kv8_attn_decode_batch: query heads per KV head must be 1, 2, 3, 4, 6 or 8");
+                 return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+#undef Q8_ATTB
+    atse_cuda_status s = launch_status("hyb_kv8_attn_split_batch");
+    if (s != ATSE_CUDA_OK) return s;
+    k_hyb_attn_merge_batch<<<dim3((unsigned)heads, (unsigned)rows), HYB_AHD, 0, ctx->stream>>>(
+        dptr<float>(scratch), stride, dptr<int>(positions), dptr<float>(out), heads);
+    return launch_status("hyb_kv8_attn_merge_batch");
 }
 
 atse_cuda_status atse_cuda_hyb_kv8_dequant(atse_cuda_ctx* ctx, uint64_t k_buf, uint64_t v_buf, uint64_t k_out,

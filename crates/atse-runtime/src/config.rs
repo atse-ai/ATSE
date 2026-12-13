@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::{Result, RuntimeError};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Arch {
     /// Llama / Mistral family: no q/k norms, no attention bias.
     Llama,
@@ -14,6 +14,29 @@ pub enum Arch {
     /// attention in most layers, gated full attention (partial RoPE) in every `full_attention_interval`-th layer,
     /// zero-centered RMSNorm weights (1 + w).
     Hybrid,
+    /// GLM-4.5 MoE (`glm4_moe`, e.g. GLM-4.5-Air): Llama-style blocks with q/k/v bias and partial rotate-half RoPE;
+    /// the MLP of layers >= `first_k_dense_replace` is a routed MoE ([`Moe`]).
+    Glm4Moe,
+}
+
+/// Routed mixture-of-experts MLP ([`Arch::Glm4Moe`]): sigmoid router, `e_score_correction_bias` added for choosing the
+/// top-k only, the chosen experts' sigmoid scores renormalized (`norm_topk`) and scaled, plus `shared` always-on
+/// experts (one MLP of `shared_inter` = n_shared_experts x moe_intermediate_size).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moe {
+    pub experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub shared_inter: usize,
+    /// Layers below this index have a dense MLP (`intermediate_size`).
+    pub first_dense: usize,
+    pub norm_topk: bool,
+    pub scaling: f32,
+    /// Router: softmax over all experts, top-k, renormalized (hybrid MoE, transformers `Qwen3_5MoeTopKRouter`)
+    /// instead of GLM's sigmoid with a selection bias.
+    pub softmax: bool,
+    /// The shared expert's output is scaled per token by sigmoid(x . w) (`mlp.shared_expert_gate`, hybrid MoE).
+    pub shared_gate: bool,
 }
 
 /// Linear-attention (Gated DeltaNet) shape of a [`Arch::Hybrid`] model.
@@ -53,13 +76,18 @@ pub struct ModelConfig {
     pub rot_dim: usize,
     /// Hybrid: linear-attention layout.
     pub hybrid: Option<Hybrid>,
+    /// q / k / v projections have a bias (GLM-4.5).
+    pub attn_bias: bool,
+    /// Routed MoE MLP ([`Arch::Glm4Moe`]).
+    pub moe: Option<Moe>,
 }
 
 impl ModelConfig {
     pub fn from_json(text: &str) -> Result<ModelConfig> {
         let top: Value = serde_json::from_str(text).map_err(|e| RuntimeError::Unsupported(format!("config.json: {e}")))?;
         let mt = top.get("model_type").and_then(Value::as_str).unwrap_or("");
-        if matches!(mt, "qwen3_5" | "qwen3_5_text") {
+        if matches!(mt, "qwen3_5" | "qwen3_5_text"
+                      | "hybmoe1_0" | "hybmoe1_0_text" | "qwen3_5_moe" | "qwen3_5_moe_text") {
             return Self::hybrid(&top);
         }
         let v = top;
@@ -69,13 +97,16 @@ impl ModelConfig {
         let arch = match model_type {
             "qwen3" => Arch::Qwen3,
             "llama" | "mistral" => Arch::Llama,
+            "glm4_moe" => Arch::Glm4Moe,
             other => return Err(RuntimeError::Unsupported(format!(
-                "model_type '{other}' (supported: llama, mistral, qwen3)"
+                "model_type '{other}' (supported: llama, mistral, qwen3, glm4_moe)"
             ))),
         };
-        if v.get("attention_bias").and_then(Value::as_bool).unwrap_or(false) {
+        let attn_bias = v.get("attention_bias").and_then(Value::as_bool).unwrap_or(false);
+        if attn_bias && arch != Arch::Glm4Moe {
             return Err(RuntimeError::Unsupported("attention_bias = true".into()));
         }
+        let moe = if arch == Arch::Glm4Moe { Some(Self::glm4_moe(&v)?) } else { None };
         // RoPE: legacy top-level `rope_theta` / `rope_scaling`, or the
         // `rope_parameters` block written by transformers >= 5. Default and YaRN RoPE are implemented.
         let max_position = get("max_position_embeddings");
@@ -126,9 +157,75 @@ impl ModelConfig {
             tie_embeddings: v.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             bos_token_id: v.get("bos_token_id").and_then(Value::as_u64).map(|x| x as u32),
             eos_token_ids,
-            rot_dim: get("head_dim").unwrap_or(hidden / heads),
+            rot_dim: {
+                let hd = get("head_dim").unwrap_or(hidden / heads);
+                let f = if arch == Arch::Glm4Moe {
+                    v.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                ((hd as f64) * f) as usize
+            },
             hybrid: None,
+            attn_bias,
+            moe,
         })
+    }
+
+    /// The MoE section of a `glm4_moe` config.
+    fn glm4_moe(v: &Value) -> Result<Moe> {
+        let get = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let req = |k: &str| get(k).ok_or_else(|| RuntimeError::Unsupported(format!("config.json (glm4_moe) lacks '{k}'")));
+        if v.get("use_qk_norm").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(RuntimeError::Unsupported("glm4_moe: use_qk_norm = true is not implemented".into()));
+        }
+        if get("n_group").unwrap_or(1) != 1 || get("topk_group").unwrap_or(1) != 1 {
+            return Err(RuntimeError::Unsupported("glm4_moe: group-limited routing (n_group > 1) is not implemented".into()));
+        }
+        let inter = req("moe_intermediate_size")?;
+        let moe = Moe {
+            experts: req("n_routed_experts")?,
+            top_k: req("num_experts_per_tok")?,
+            inter,
+            shared_inter: get("n_shared_experts").unwrap_or(0) * inter,
+            first_dense: get("first_k_dense_replace").unwrap_or(0),
+            norm_topk: v.get("norm_topk_prob").and_then(Value::as_bool).unwrap_or(true),
+            scaling: v.get("routed_scaling_factor").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+            softmax: false,
+            shared_gate: false,
+        };
+        if moe.top_k == 0 || moe.top_k > moe.experts {
+            return Err(RuntimeError::Unsupported(format!("glm4_moe: top_k {} of {} experts", moe.top_k, moe.experts)));
+        }
+        Ok(moe)
+    }
+
+    /// The MoE section of a hybrid MoE config (`num_experts` present): every layer routed, softmax top-k router
+    /// renormalized, one shared expert behind a sigmoid gate.
+    fn hybrid_moe(v: &Value) -> Result<Option<Moe>> {
+        let get = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let Some(experts) = get("num_experts").filter(|&e| e > 0) else { return Ok(None) };
+        let req = |k: &str| get(k).ok_or_else(|| RuntimeError::Unsupported(format!("config.json (hybrid MoE) lacks '{k}'")));
+        if v.get("mlp_only_layers").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            || get("decoder_sparse_step").unwrap_or(1) != 1 {
+            return Err(RuntimeError::Unsupported("hybrid MoE: dense layers (mlp_only_layers / decoder_sparse_step) are not implemented".into()));
+        }
+        let m = Moe {
+            experts,
+            top_k: req("num_experts_per_tok")?,
+            inter: req("moe_intermediate_size")?,
+            shared_inter: get("shared_expert_intermediate_size").unwrap_or(0),
+            first_dense: 0,
+            norm_topk: v.get("norm_topk_prob").and_then(Value::as_bool).unwrap_or(true),
+            scaling: 1.0,
+            softmax: true,
+            shared_gate: true,
+        };
+        if m.top_k == 0 || m.top_k > m.experts || m.shared_inter == 0 {
+            return Err(RuntimeError::Unsupported(format!(
+                "hybrid MoE: top_k {} of {} experts, shared expert width {}", m.top_k, m.experts, m.shared_inter)));
+        }
+        Ok(Some(m))
     }
 
     /// Hybrid text model (the multimodal wrapper's `text_config`, or a text-only config).
@@ -177,10 +274,16 @@ impl ModelConfig {
             Value::Array(a) => a.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect(),
             _ => vec![],
         };
+        let moe = Self::hybrid_moe(v)?;
+        // MoE configs have no dense intermediate_size: the scratch width is the widest expert
+        let intermediate = match (&moe, get("intermediate_size")) {
+            (Some(m), i) => i.unwrap_or(0).max(m.inter).max(m.shared_inter),
+            (None, _) => req("intermediate_size")?,
+        };
         Ok(ModelConfig {
             arch: Arch::Hybrid,
             hidden,
-            intermediate: req("intermediate_size")?,
+            intermediate,
             layers,
             heads,
             kv_heads: get("num_key_value_heads").unwrap_or(heads),
@@ -196,6 +299,8 @@ impl ModelConfig {
             eos_token_ids: v.get("eos_token_id").or_else(|| top.get("eos_token_id")).map(eos).unwrap_or_default(),
             rot_dim,
             hybrid: Some(hy),
+            attn_bias: false,
+            moe,
         })
     }
 }
@@ -288,6 +393,58 @@ impl Yarn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_glm4_moe() {
+        // zai-org/GLM-4.5-Air config.json (2026-12-12), unchanged except for whitespace
+        let air = r#"{"architectures":["Glm4MoeForCausalLM"],"attention_bias":true,"attention_dropout":0.0,
+            "pad_token_id":151329,"eos_token_id":[151329,151336,151338],"head_dim":128,"hidden_act":"silu",
+            "hidden_size":4096,"partial_rotary_factor":0.5,"initializer_range":0.02,"intermediate_size":10944,
+            "max_position_embeddings":131072,"model_type":"glm4_moe","moe_intermediate_size":1408,"norm_topk_prob":true,
+            "num_attention_heads":96,"n_group":1,"topk_group":1,"n_routed_experts":128,"n_shared_experts":1,
+            "routed_scaling_factor":1.0,"num_experts_per_tok":8,"first_k_dense_replace":1,"num_hidden_layers":46,
+            "num_key_value_heads":8,"rms_norm_eps":1e-05,"rope_scaling":null,"rope_theta":1000000,
+            "num_nextn_predict_layers":1,"tie_word_embeddings":false,"torch_dtype":"bfloat16","use_cache":true,
+            "use_qk_norm":false,"vocab_size":151552}"#;
+        let c = ModelConfig::from_json(air).unwrap();
+        assert_eq!((c.arch, c.layers, c.heads, c.kv_heads, c.head_dim, c.rot_dim), (Arch::Glm4Moe, 46, 96, 8, 128, 64));
+        assert!(c.attn_bias && !c.tie_embeddings);
+        assert_eq!(c.eos_token_ids, vec![151329, 151336, 151338]);
+        assert_eq!(c.moe, Some(Moe { experts: 128, top_k: 8, inter: 1408, shared_inter: 1408, first_dense: 1,
+                                     norm_topk: true, scaling: 1.0, softmax: false, shared_gate: false }));
+        // not implemented: qk norm, group-limited routing
+        assert!(ModelConfig::from_json(&air.replace(r#""use_qk_norm":false"#, r#""use_qk_norm":true"#)).is_err());
+        assert!(ModelConfig::from_json(&air.replace(r#""n_group":1"#, r#""n_group":8"#)).is_err());
+        // attention bias stays rejected for the other architectures
+        assert!(ModelConfig::from_json(&air.replace("glm4_moe", "llama")).is_err());
+    }
+
+    #[test]
+    fn parses_hybrid_moe() {
+        // text part of the public 35B-A3B hybrid MoE checkpoint's config.json (2026-12-13), layer_types shortened to
+        // the default pattern (the key is left out: every 4th layer full attention)
+        let cfg = r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe",
+            "text_config":{"attention_bias":false,"attn_output_gate":true,"bos_token_id":248044,"eos_token_id":248044,
+            "full_attention_interval":4,"head_dim":256,"hidden_act":"silu","hidden_size":2048,
+            "linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,"linear_num_value_heads":32,
+            "linear_value_head_dim":128,"max_position_embeddings":262144,"model_type":"qwen3_5_moe_text",
+            "moe_intermediate_size":512,"mtp_num_hidden_layers":1,"num_attention_heads":16,"num_experts":256,
+            "num_experts_per_tok":8,"num_hidden_layers":40,"num_key_value_heads":2,"partial_rotary_factor":0.25,
+            "rms_norm_eps":1e-06,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],
+            "partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"},
+            "shared_expert_intermediate_size":512,"tie_word_embeddings":false,"vocab_size":248320},
+            "tie_word_embeddings":false}"#;
+        let c = ModelConfig::from_json(cfg).unwrap();
+        assert_eq!((c.arch.clone(), c.layers, c.heads, c.kv_heads, c.head_dim, c.rot_dim, c.hidden), (Arch::Hybrid, 40, 16, 2, 256, 64, 2048));
+        assert_eq!(c.intermediate, 512);
+        assert_eq!(c.hybrid.as_ref().unwrap().full.iter().filter(|&&f| f).count(), 10);
+        assert_eq!(c.moe, Some(Moe { experts: 256, top_k: 8, inter: 512, shared_inter: 512, first_dense: 0,
+                                     norm_topk: true, scaling: 1.0, softmax: true, shared_gate: true }));
+        // a dense hybrid config has no MoE section
+        let dense = cfg.replace(r#""num_experts":256,"#, r#""intermediate_size":4096,"#);
+        let d = ModelConfig::from_json(&dense).unwrap();
+        assert!(d.moe.is_none() && d.intermediate == 4096);
+    }
 
     #[test]
     fn parses_qwen3_and_rejects_unsupported() {

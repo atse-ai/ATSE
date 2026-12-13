@@ -1,4 +1,4 @@
-"""Multi-user step 2 (docs/SERVING_PLAN.md, 2026-12-11): several sequences on one engine (Engine.new_seq / swap_seq).
+"""Multi-user step 2 (2026-12-11): several sequences on one engine (Engine.new_seq / swap_seq).
 
 Two users served in turns on one engine, with their states swapped in and out, must get exactly the tokens each
 gets alone on a fresh engine (greedy). Tiny random Llama / Qwen3 models here; the hybrid models are

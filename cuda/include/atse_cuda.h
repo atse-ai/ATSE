@@ -320,9 +320,34 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_nra_fp8_linear(atse_cuda_ctx* ctx, uint
  * verify step; per token bit-identical to the m = 1 kernels (nra_q8_gemv with ATSE_DECODE_Q8_R = 1, q8_i8_gemv).
  * nra_q8_gemv_mt: q = nra_mmq_quant(m) output (xq [m, k] then s [m, k/32]); b4 or planar b5; y [m, nrows].
  * q8_i8_gemv_mt:  x [m, k] f32, scratch >= m (k + k/8) bytes, y [m, n]. */
+/* M1 (2026-12-12): rows per launch of the multi-token q8 GEMVs (32; older builds: 8, without this symbol). */
+ATSE_CUDA_API int32_t atse_cuda_q8_mt_max_rows(void);
+/* M1 (2026-12-12): tensor-core int8 GEMM for batched decode (any m; sm_80+, k % 64 == 0); x [m, k] f32,
+ * scratch >= m (k + k/8) bytes, y [m, n]. Not bit-identical to q8_i8_gemv_mt. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
+                                                      uint64_t y, int32_t n, int32_t k, int32_t group, int32_t m);
 ATSE_CUDA_API atse_cuda_status atse_cuda_nra_q8_gemv_mt(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux,
                                                         uint64_t y, int32_t n, int32_t k, int32_t kind, int32_t bits,
                                                         int32_t group, int32_t row0, int32_t nrows, int32_t m);
+/* P2 (optional, 2026-12-13, UNTESTED): tensor-core multi-token GEMM for batched decode of 1..16 tokens, NRA b4 (SSF /
+ * SSFG); q = nra_mmq_quant(m) output; y [m, nrows]; sm_80+. Not bit-identical to nra_q8_gemv_mt (f32 order). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_nra_tc_small(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux,
+                                                      uint64_t y, int32_t n, int32_t k, int32_t kind, int32_t bits,
+                                                      int32_t group, int32_t row0, int32_t nrows, int32_t m);
+/* MoE step X2 (optional, 2026-12-13, UNTESTED): device-routed MoE for decode steps (kernels/nra.cu).
+ * moe_route: per token, softmax over E (<= 1024) router logits, top-k (<= 16; ties: lower index), weights renormalized
+ * when norm; idx [t][k] int32, w [t][k] f32; sg [t] = sigmoid(glog) when glog and sg are non-zero.
+ * moe_b4_decode: out [t][H] = sum_j w[t][j] * expert_{idx[t][j]}(x[t]) (+ sg[t] * shared[t] when shared != 0; sg = 0
+ * means weight 1). tab = device array of experts, 6 uint64 each: gate words, gate aux, up words, up aux, down words,
+ * down aux (NRA b4 SSF / SSFG, one spec for all); H, I multiples of 128; scratch = moe_b4_scratch(t, k, H, I) bytes. */
+ATSE_CUDA_API int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I);
+ATSE_CUDA_API atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t,
+                                                   int32_t E, int32_t k, int32_t norm, uint64_t idx, uint64_t w,
+                                                   uint64_t sg);
+ATSE_CUDA_API atse_cuda_status atse_cuda_moe_b4_decode(atse_cuda_ctx* ctx, uint64_t x, uint64_t tab, uint64_t idx,
+                                                       uint64_t w, int32_t t, int32_t k, int32_t H, int32_t I,
+                                                       int32_t kind, int32_t group, uint64_t scratch, uint64_t shared,
+                                                       uint64_t sg, uint64_t out);
 ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch,
                                                        uint64_t payload, uint64_t y, int32_t n, int32_t k,
                                                        int32_t group, int32_t m);
@@ -471,6 +496,16 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_delta_rule(atse_cuda_ctx* ctx, uint
 ATSE_CUDA_API uint64_t atse_cuda_q8_i4_scratch_bytes(int32_t k);
 ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i4_gemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
                                                    uint64_t y, int32_t n, int32_t k, int32_t group, int32_t symmetric);
+/* S3.4 (2026-12-12): q8_i4_gemv for m (1..32) rows of x [m, k]; scratch >= m * atse_cuda_q8_i4_scratch_bytes(k);
+ * y [m, n]. Per row bit-identical to atse_cuda_q8_i4_gemv (verify step of speculative decoding, small batches). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i4_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
+                                                      uint64_t y, int32_t n, int32_t k, int32_t group, int32_t symmetric,
+                                                      int32_t m);
+/* S3.4: tensor-core int4 GEMM for batched decode (any m; sm_80+, k % 64 == 0); scratch >= m (k + k/4) bytes.
+ * Not bit-identical to q8_i4_gemv_mt. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i4_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
+                                                      uint64_t y, int32_t n, int32_t k, int32_t group, int32_t symmetric,
+                                                      int32_t m);
 /* Embedding rows from an RTN-quantized table (the stored payload: codes, f16 scales, f16 mins when asymmetric);
  * ids [tokens] on the device; out [tokens][hidden] f32, as atse-compression dequantize_f32. */
 ATSE_CUDA_API atse_cuda_status atse_cuda_embed_quant(atse_cuda_ctx* ctx, uint64_t payload, uint64_t ids, uint64_t out,
@@ -549,6 +584,52 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kvq_dequant(atse_cuda_ctx* ctx, uin
                                                          int32_t kbits, int32_t vbits);
 ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kvq_reopen(atse_cuda_ctx* ctx, uint64_t k_buf, int32_t kv_heads,
                                                         int32_t max_tokens, int32_t group, int32_t kbits);
+
+/* MoE / GLM-4.5 helpers (kernels/moe.cu, 2026-12-12): q/k/v bias, partial rotate-half RoPE, expert row gather and
+ * weighted scatter-add (f32; idx int32, w f32 device arrays of n entries). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_add_bias(atse_cuda_ctx* ctx, uint64_t x, uint64_t b, int32_t rows, int32_t cols);
+ATSE_CUDA_API atse_cuda_status atse_cuda_rope_partial(atse_cuda_ctx* ctx, uint64_t x, uint64_t positions, int32_t tokens,
+                                                      int32_t heads, int32_t head_dim, int32_t rot_dim, float theta);
+ATSE_CUDA_API atse_cuda_status atse_cuda_gather_rows(atse_cuda_ctx* ctx, uint64_t src, uint64_t idx, uint64_t dst,
+                                                     int32_t n, int32_t cols);
+ATSE_CUDA_API atse_cuda_status atse_cuda_scatter_add_scaled(atse_cuda_ctx* ctx, uint64_t src, uint64_t idx, uint64_t w,
+                                                            uint64_t dst, int32_t n, int32_t cols);
+
+/* Multi-user decode (2026-12-12): one token per user; `states` = device array of `rows` uint64 pointers to each user's
+ * conv state [3][channels] / recurrent state; rows of x / gb / out are the users' rows. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_conv_silu_batch(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t states,
+                                                             uint64_t out, int32_t rows, int32_t channels);
+/* M1 (2026-12-12): bytes per recurrent-state element: 4 (f32), 2 with ATSE_HYB_STATE16=b (bf16) / h (fp16). */
+ATSE_CUDA_API int32_t atse_cuda_hyb_state_elem_bytes(void);
+/* S2 (2026-12-12): conv / recurrent delta rule of a verify step that also write the state after each token but the
+ * last (conv: [tokens - 1][3][channels] f32; delta: [tokens - 1][state elements], the state's element type). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_conv_silu_snap(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t state,
+                                                          uint64_t out, int32_t tokens, int32_t channels, uint64_t snap);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_delta_rule_snap(atse_cuda_ctx* ctx, uint64_t x, uint64_t gb, uint64_t state,
+                                                           uint64_t out, int32_t tokens, int32_t v_heads, int32_t k_heads,
+                                                           int32_t channels, int32_t v_dim, int32_t out_stride,
+                                                           uint64_t snap);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_delta_rule_batch(atse_cuda_ctx* ctx, uint64_t x, uint64_t gb, uint64_t states,
+                                                              uint64_t out, int32_t rows, int32_t v_heads, int32_t k_heads,
+                                                              int32_t channels, int32_t v_dim, int32_t out_stride);
+
+/* Multi-user decode, full attention (2026-12-12): row r = user r; k_tab / v_tab = device arrays of `rows` uint64 cache
+ * pointers. attn_decode_batch: head_dim 256; scratch >= rows * atse_cuda_hyb_attn_decode_scratch_bytes(heads, n_ctx),
+ * n_ctx = the largest position + 1 in the batch. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_qk_rope_kv_batch(atse_cuda_ctx* ctx, uint64_t qg, uint64_t k, uint64_t v,
+    uint64_t q_norm, uint64_t k_norm, uint64_t q_out, uint64_t k_tab, uint64_t v_tab, uint64_t positions, uint64_t caps, int32_t rows,
+    int32_t heads, int32_t kv_heads, int32_t head_dim, int32_t rot_dim, int32_t max_tokens, float eps, float theta);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_attn_decode_batch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_tab, uint64_t v_tab,
+    uint64_t positions, uint64_t caps, uint64_t out, uint64_t scratch, int32_t rows, int32_t heads, int32_t kv_heads, int32_t head_dim,
+    int32_t max_tokens, int32_t n_ctx);
+
+/* Multi-user decode, 8-bit cache (head_dim 256, 2026-12-12): k = the roped K rows (atse_cuda_hyb_qk_rope_kout), one per
+ * user; k_tab / v_tab = device arrays of `rows` uint64 pointers to each user's packed K / V buffers. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kv8_store_batch(atse_cuda_ctx* ctx, uint64_t k, uint64_t v, uint64_t k_tab,
+    uint64_t v_tab, uint64_t positions, uint64_t caps, int32_t rows, int32_t kv_heads, int32_t max_tokens);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kv8_attn_decode_batch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_tab,
+    uint64_t v_tab, uint64_t positions, uint64_t caps, uint64_t out, uint64_t scratch, int32_t rows, int32_t heads, int32_t kv_heads,
+    int32_t max_tokens, int32_t n_ctx);
 
 #ifdef __cplusplus
 }

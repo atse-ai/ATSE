@@ -1,10 +1,10 @@
-// MMQ rewrite working copy (made 2026-11-30; opt-in, not the default path).
+// MMQ rewrite working copy (made 2026-11-30 late, before any rewrite code).
 //
 // Included from nra.cu right after k_nra_mmq_b4c (uses NraView, lut16 / lut32, spread4, getbits, cp_async16, MMQ_*
 // and MMQC_LQ from there). Opt-in only: ATSE_MMQ_WM=3b launches k_nra_mmq_v3, ATSE_MMQ_WM=3 k_nra_mmq_pc (below);
 // the original kernel in nra.cu is untouched, so the default path does not change.
 // Written 2026-11-30 late WITHOUT compiling (the user's GPU / CPU were in use): first build = step 1 of
-// MMQ_REWRITE_STEPS.md / NEXT_SESSION_1201.md.
+// the MMQ rewrite plan.
 //
 // k_nra_mmq_v3: verbatim copy of k_nra_mmq_b4c (commit b4eda62), renamed.
 //

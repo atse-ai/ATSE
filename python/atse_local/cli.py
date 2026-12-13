@@ -211,6 +211,14 @@ def cmd_serve(a) -> int:
            "--port", str(a.port), "--ctx", str(a.context or 4096)]
     if a.device is not None:
         cmd += ["--device", str(a.device)]
+    if a.parallel and a.parallel > 1:
+        cmd += ["--parallel", str(a.parallel)]
+        if a.prefix_cache is not None:
+            cmd += ["--prefix-cache", str(a.prefix_cache)]
+    if getattr(a, "mtp", 0):
+        cmd += ["--mtp", str(a.mtp)]
+    if getattr(a, "draft_vocab", None):
+        cmd += ["--draft-vocab", a.draft_vocab]
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"warning: listening on {a.host} with no authentication: anyone on the network can use the model")
     print(f"OpenAI-compatible API: http://{a.host}:{a.port}/v1  (model id {alias!r})")
@@ -273,6 +281,15 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--host", default="127.0.0.1")
             s.add_argument("--port", type=int, default=8080)
             s.add_argument("--alias", default=None)
+            s.add_argument("--parallel", type=int, default=1,
+                           help="users generating at once (1-32); each needs its own KV cache of --context tokens")
+            s.add_argument("--prefix-cache", type=int, default=None,
+                           help="with --parallel: prompt states kept for reuse by later requests (default 8, 0 = off)")
+            s.add_argument("--mtp", type=int, default=0,
+                           help="speculative decoding with the model's MTP head (models that have one): drafts per round "
+                                "while one request generates (1-3, e.g. 2; 0 = off); same output, faster for one user")
+            s.add_argument("--draft-vocab", default=None,
+                           help="with --mtp: frequency-ranked token ids (scripts/draft_vocab.py) for cheaper drafts")
         s.set_defaults(fn=fn)
     return ap
 

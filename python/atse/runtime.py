@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 from . import _atse
 from .model import load
@@ -118,6 +118,54 @@ class Engine:
                                          presence_penalty, seed, list(stop), think_end, think_budget,
                                          list(think_force) if think_force is not None else None, think_start,
                                          think_open, on_token)
+
+    # ---- continuous batching (many users on one engine; docs/SERVING_PLAN.md step 4)
+    def batch_submit(self, prompt_ids: Sequence[int], max_new_tokens: int = 256, *, temperature: float = 0.0,
+                     top_k: int = 0, top_p: float = 1.0, min_p: float = 0.0, presence_penalty: float = 0.0,
+                     seed: int = 0, stop: Sequence[int] | None = None) -> int:
+        """Queue a request; returns its id. Tokens arrive from `batch_step`. `stop` defaults to the EOS ids."""
+        return self._e.batch_submit(list(prompt_ids), max_new_tokens, temperature, top_k, top_p, min_p,
+                                    presence_penalty, seed, list(stop) if stop is not None else None)
+
+    def batch_step(self) -> list[tuple[int, int | None, str | None]]:
+        """One step for every active request: [(id, new token or None, "stop" / "length" or None)]."""
+        return self._e.batch_step()
+
+    def batch_cancel(self, request_id: int) -> bool:
+        return self._e.batch_cancel(request_id)
+
+    def batch_force(self, request_id: int, tokens: list[int]) -> bool:
+        """Make the request emit `tokens` next, one per step, instead of sampling (a thinking budget's close)."""
+        return self._e.batch_force(request_id, list(tokens))
+
+    def batch_active(self) -> int:
+        return self._e.batch_active()
+
+    def batch_prefix_cache(self, cap: Optional[int] = None, min_len: Optional[int] = None) -> tuple:
+        """Prompt-prefix cache: states kept at most (0 = off) and the shortest shared prefix kept. Returns
+        (cap, min_len, states kept, prompt tokens served from the cache so far)."""
+        return self._e.batch_prefix_cache(cap, min_len)
+
+    def batch_spec(self, k: Optional[int] = None, max_users: Optional[int] = None) -> tuple:
+        """A7: MTP speculative decoding in the scheduler (k drafts per user and step, 0 = off; drafting while at most
+        max_users generate). Returns (k, max_users, drafted, accepted)."""
+        return self._e.batch_spec(k, max_users)
+
+    def set_draft_vocab(self, ids: Sequence[int]) -> int:
+        """MTP drafts only from these token ids (frequency-ranked draft vocabulary, e.g.
+        the N most frequent tokens of the model's replies; empty = full head). Output unchanged; returns the size."""
+        return self._e.set_draft_vocab(list(ids))
+
+    def batch_prefix_clear(self) -> None:
+        self._e.batch_prefix_clear()
+
+    def batch_cached(self, request_id: int) -> Optional[int]:
+        """Prompt tokens of a running request that came from the prefix cache."""
+        return self._e.batch_cached(request_id)
+
+    def batch_config(self, *, prefill_budget: int | None = None, max_batch: int | None = None) -> tuple[int, int]:
+        """Prompt tokens read per step (all waiting users together) and rows per batched decode launch."""
+        return self._e.batch_config(prefill_budget, max_batch)
 
     def logits(self, prompt_ids: Sequence[int]):
         """Last-token logits as a NumPy float32 array (fresh sequence)."""

@@ -180,6 +180,13 @@ fn tc_kvc8_direct() -> bool {
 }
 
 /// Debugging (2026-11-30, Track 2): ATSE_DEBUG_LAYERS=n runs only the first n layers (default: all).
+/// Timing experiments only (wrong output): ATSE_DEBUG_SKIP=lin skips the single-sequence linear-attention kernels,
+/// =norm the norms, =add the residual adds, =head the output head.
+fn debug_skip(what: &str) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("ATSE_DEBUG_SKIP").unwrap_or_default()).split(',').any(|w| w == what)
+}
+
 fn debug_layers() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("ATSE_DEBUG_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
@@ -201,6 +208,51 @@ fn prefill_tc_env() -> Option<bool> {
 /// int8 GEMV (nra_mmq_quant with m = 1: int8 x · c per 32-block, then nra_q8_gemv: 128-bit code loads, dp4a) instead
 /// of v6. Approximate (as MMQ); needs a backend with the optional nra_mmq and nra_q8 symbols, else ignored.
 /// ATSE_DECODE_Q8_R = 1 | 2 | 4 (rows per warp) is read by the backend.
+/// A3 (2026-12-12): CUDA graphs of the batched decode step per batch size (default on; ATSE_BATCH_GRAPHS=0 off).
+fn batch_graphs_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_BATCH_GRAPHS").map(|v| v != "0").unwrap_or(true))
+}
+
+/// A3 (2026-12-12): batched hybrid conv / delta-rule kernels over a pointer table (default on; ATSE_HYB_BATCH=0 off).
+fn hyb_batch_kernels() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_HYB_BATCH").map(|v| v != "0").unwrap_or(true))
+}
+
+/// A3 (2026-12-12): quantized linears of 5..8 rows as chunked fused GEMVs (default on; ATSE_CHUNK_SMALL_M=0 off).
+fn chunk_small_m() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_CHUNK_SMALL_M").map(|v| v != "0").unwrap_or(true))
+}
+
+/// M1 (2026-12-12): batched decode steps of up to this many rows run their linears through the multi-token q8 GEMVs
+/// of the verify step (weights read once per 8 rows) instead of the MMQ / dequant paths (ATSE_BATCH_MT, default 8;
+/// 0 = off). Measured on a 9B hybrid b4 model (ms per step): 2 users 17.0 -> 10.0, 8 users 22.0 -> 15.8.
+fn batch_mt_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_BATCH_MT").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
+
+/// P2 (2026-12-13): batched decode NRA b4 linears of 2 up to this many rows take the tensor-core small-batch GEMM
+/// (atse_cuda_nra_tc_small, after vLLM's Marlin idea) instead of the multi-token dp4a GEMV / MMQ (ATSE_NRA_TC,
+/// default 16, at most 16; 0 = off). Never the verify step (not bit-identical to the single-token GEMV).
+fn nra_tc_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_NRA_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(16).min(16))
+}
+
+/// M1 (2026-12-12): batched decode int8 linears (the head) of at least this many rows take the tensor-core int8 GEMM
+/// (ATSE_Q8_TC_MIN, default 9; 0 = off).
+/// S3.4: rows from which an int4 linear of a batched decode step takes the tensor-core GEMM (an int4 head; small
+/// int4 matrices keep their old path: 2026-12-12, the 32-row linear_attn.in_proj_a / b made 16-64 users 13-22% slower).
+const Q4_TC_MIN_ROWS: usize = 16384;
+
+fn q8_tc_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_Q8_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(9))
+}
+
 fn decode_q8() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("ATSE_DECODE").map_or(false, |v| v == "q8"))
@@ -612,6 +664,8 @@ pub struct ContinueStats {
     pub drafted: usize,
     pub accepted: usize,
     pub plain_steps: usize,
+    /// S2.3: verify rounds whose drafts came from earlier text (MTP drafter with ATSE_SPEC_LOOKUP)
+    pub lookup_rounds: usize,
     /// Tokens in the KV cache afterwards (everything returned except the last token, unless it was fed).
     pub seq_len: usize,
 }
@@ -728,6 +782,232 @@ struct Layer {
     vc: DeviceBuffer,
     /// Hybrid linear-attention layer (its output projection is `o`; `qkv` is empty).
     lin: Option<LinLayer>,
+    /// q, k, v projection biases (f32; GLM-4.5).
+    bias: Option<[DeviceBuffer; 3]>,
+    /// Routed MoE MLP (GLM-4.5 layers >= first_k_dense_replace); `gate_up` / `down` then hold the shared expert.
+    moe: Option<MoeLayer>,
+}
+
+/// A7 (2026-12-12): the multi-token-prediction head of a hybrid checkpoint (mtp.*): from the main model's last hidden
+/// state at position p and the embedding of token p + 1 it predicts token p + 2 (a draft for speculative decoding).
+/// fc(cat[norm_e(embed(token)), norm_h(hidden)]) -> one gated full-attention decoder layer (its own KV cache, `layer.kc
+/// / vc`, per sequence) -> norm -> the model's head.
+struct Mtp {
+    fc: Linear,
+    pre_e: DeviceBuffer,
+    pre_h: DeviceBuffer,
+    layer: Layer,
+    norm: DeviceBuffer,
+    /// [prefill_chunk, 2 hidden] f32: the concatenated fc input
+    cat: DeviceBuffer,
+    /// ring of MTP_RING rows [hidden] f32: the main model's final-normed hidden state per position (row = pos % ring)
+    hid: DeviceBuffer,
+    ring: usize,
+    /// positions the MTP cache in `layer` holds (its stride; swapped with a SeqState's own MTP cache)
+    cap: usize,
+    /// [hidden] f32: the MTP output (after its norm) of the last row it ran, the hidden input of a chained draft
+    oh: DeviceBuffer,
+    /// [MAX_BATCH, vocab] f32 logits and [MAX_BATCH] i32 argmax of drafts
+    logits: DeviceBuffer,
+    am: DeviceBuffer,
+    /// tokens per position (same ring)
+    tok: Vec<u32>,
+    /// positions [lo, hi) of `hid` hold the main model's rows of the active sequence
+    lo: usize,
+    hi: usize,
+    /// the MTP cache holds positions [0, len) (from real hidden rows)
+    len: usize,
+    /// on while a speculative call drafts with the head (every step / verify step then keeps its hidden rows)
+    track: bool,
+    /// drafted / accepted counters
+    pub drafted: usize,
+}
+
+/// One routed expert: gate / up (fused when they share an encoding) and down, in any weight format.
+struct Expert {
+    gate_up: Vec<Linear>,
+    down: Linear,
+}
+
+/// Routed experts of one layer (docs/MOE_PLAN.md). The router runs on the GPU; top-k selection runs on the host
+/// (the logits are copied back once per layer), which is also where an expert's tier (GPU / host) gets decided.
+struct MoeLayer {
+    router: Linear,
+    /// e_score_correction_bias: added to the sigmoid scores for choosing the experts only.
+    corr: Vec<f32>,
+    experts: Vec<Expert>,
+    /// hybrid MoE: `mlp.shared_expert_gate` [1][hidden]; the shared expert's output is scaled by sigmoid(x . w)
+    sgate: Option<Linear>,
+    /// MoE step X2: device expert table (6 u64 addresses per expert) and the experts' common NRA spec, when every
+    /// expert is b4 SSF / SSFG with separate gate / up (see [`moe_dev_table`])
+    dev: Option<(DeviceBuffer, atse_cuda::NraSpec)>,
+}
+
+/// MoE scratch, sized for `prefill_chunk` tokens.
+struct MoeWork {
+    /// rows routed to one expert [t][hidden], and that expert's output [t][hidden]
+    mx: DeviceBuffer,
+    mo: DeviceBuffer,
+    /// router logits [t][experts]
+    logits: DeviceBuffer,
+    /// shared-expert gate logits [t] (hybrid MoE), and their sigmoid (device routing)
+    glog: DeviceBuffer,
+    sg: DeviceBuffer,
+    /// device-routed MoE scratch for MOE_DEV_MAX tokens (None: no device routing)
+    dev_scratch: Option<DeviceBuffer>,
+    /// token index (i32) and weight (f32) of each (token, expert) pair, grouped by expert [t * top_k], then the t
+    /// (token, gate) pairs of the gated shared expert
+    idx: DeviceBuffer,
+    w: DeviceBuffer,
+}
+
+/// Most sequences one batched decode step takes ([`Engine::decode_batch`]; also bounded by `prefill_chunk`).
+pub const MAX_BATCH: usize = 128;
+
+/// S2: tokens of a verify step whose following states are kept for rollback (verify steps of up to TOK_SNAP + 1
+/// tokens: 7 drafts; S2.3 lookup drafts are up to 7 long). 9B hybrid model: ~224 MB, allocated on the first verify step.
+const TOK_SNAP: usize = 7;
+
+/// S2: verify-step state snapshots (ATSE_SPEC_SNAP, default on; 0 = save before the step and re-run on rejection).
+fn spec_snap_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_SPEC_SNAP").map_or(true, |v| v != "0"))
+}
+
+/// S2.3: with the MTP drafter, a round first looks for the last `n` tokens earlier in the text (prompt + reply); when
+/// they occurred before and at least two tokens followed, up to `k` of those are the drafts instead of the head's
+/// (repeated code, quotes, lists). With `gate` (default) only when the head's first drafts agree with the lookup's
+/// first tokens (a short match inside ordinary prose often continues differently). ATSE_SPEC_LOOKUP = "n,k,gate"
+/// (default 3,7,1; 0 = off). Drafts depend only on past tokens: output unchanged.
+/// S2.3: head drafts that must equal the lookup's first tokens (ATSE_SPEC_LOOKUP_AGREE, default 2: measured best)
+fn spec_lookup_agree() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_SPEC_LOOKUP_AGREE").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+
+fn spec_lookup_env() -> Option<(usize, usize, bool)> {
+    static V: std::sync::OnceLock<Option<(usize, usize, bool)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let s = std::env::var("ATSE_SPEC_LOOKUP").unwrap_or_else(|_| "3,7,1".into());
+        let mut it = s.split(',').map(|x| x.trim().parse::<usize>().unwrap_or(0));
+        let n = it.next().unwrap_or(0);
+        let k = it.next().unwrap_or(7).min(7);
+        let g = it.next().unwrap_or(1) != 0;
+        (n > 0 && k >= 2).then_some((n, k, g))
+    })
+}
+
+/// Host top-k routing of a sigmoid router with a selection bias (transformers `Glm4MoeTopkRouter`, n_group = 1):
+/// s = sigmoid(logit); the k largest s + corr are chosen; their weights are s, divided by their sum when `norm`
+/// (+ 1e-20), times `scale`. Returns, per expert, the (token, weight) pairs routed to it.
+/// Host top-k routing of a softmax router (transformers `Qwen3_5MoeTopKRouter`): p = softmax(logits) in f32, the k
+/// largest p chosen (ties: lower index), their weights p, divided by their sum when `norm`. Returns, per expert, the
+/// (token, weight) pairs routed to it.
+fn route_softmax(logits: &[f32], e: usize, t: usize, k: usize, norm: bool) -> Vec<Vec<(i32, f32)>> {
+    let mut per: Vec<Vec<(i32, f32)>> = vec![Vec::new(); e];
+    let mut order: Vec<usize> = (0..e).collect();
+    for tok in 0..t {
+        let row = &logits[tok * e..(tok + 1) * e];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let ex: Vec<f32> = row.iter().map(|&l| (l - mx).exp()).collect();
+        let z: f32 = ex.iter().sum();
+        order.sort_unstable_by(|&a, &b| ex[b].total_cmp(&ex[a]).then(a.cmp(&b)));
+        let top = &order[..k];
+        let sum: f32 = top.iter().map(|&j| ex[j] / z).sum();
+        for &j in top {
+            let p = ex[j] / z;
+            per[j].push((tok as i32, if norm { p / sum } else { p }));
+        }
+    }
+    per
+}
+
+fn route_sigmoid(logits: &[f32], corr: &[f32], t: usize, k: usize, norm: bool, scale: f32) -> Vec<Vec<(i32, f32)>> {
+    let e = corr.len();
+    let mut per: Vec<Vec<(i32, f32)>> = vec![Vec::new(); e];
+    let mut order: Vec<usize> = (0..e).collect();
+    for tok in 0..t {
+        let row = &logits[tok * e..(tok + 1) * e];
+        let s: Vec<f32> = row.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+        let choice: Vec<f32> = s.iter().zip(corr).map(|(a, b)| a + b).collect();
+        order.sort_unstable_by(|&a, &b| choice[b].total_cmp(&choice[a]).then(a.cmp(&b)));
+        let top = &order[..k];
+        let sum: f32 = top.iter().map(|&j| s[j]).sum();
+        for &j in top {
+            let w = if norm { s[j] / (sum + 1e-20) } else { s[j] };
+            per[j].push((tok as i32, w * scale));
+        }
+    }
+    per
+}
+
+/// The MLP of decoder layer `l` (`base` = "<prefix>layers.<l>."): dense gate / up / down, or for a routed MoE layer
+/// the shared expert (as gate_up / down) plus the router and experts. GLM names the shared expert
+/// `mlp.shared_experts.*`, the hybrid MoE `mlp.shared_expert.*` (with `mlp.shared_expert_gate.weight`).
+fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(Vec<Linear>, Linear, Option<MoeLayer>)> {
+    let (h, i) = (c.hidden, c.intermediate);
+    let p = |s: &str| format!("{base}{s}");
+    match c.moe.as_ref().filter(|m| l >= m.first_dense) {
+        Some(m) => {
+            let si = m.shared_inter;
+            if si == 0 || si > i || m.inter > i {
+                return Err(RuntimeError::Unsupported(format!(
+                    "MoE: shared expert width {si} / expert width {} must be > 0 and <= intermediate_size {i}",
+                    m.inter
+                )));
+            }
+            let sh = if ld.has(&p("mlp.shared_experts.down_proj.weight")) { "mlp.shared_experts" } else { "mlp.shared_expert" };
+            let gu = ld.projection(&[(&p(&format!("{sh}.gate_proj.weight")), si),
+                                     (&p(&format!("{sh}.up_proj.weight")), si)], h)?;
+            let dn = ld.linear(&p(&format!("{sh}.down_proj.weight")), h, si)?;
+            let mut experts = Vec::with_capacity(m.experts);
+            for e in 0..m.experts {
+                let q = |s: &str| p(&format!("mlp.experts.{e}.{s}"));
+                experts.push(Expert {
+                    gate_up: ld.projection(&[(&q("gate_proj.weight"), m.inter), (&q("up_proj.weight"), m.inter)], h)?,
+                    down: ld.linear(&q("down_proj.weight"), h, m.inter)?,
+                });
+            }
+            let cb = p("mlp.gate.e_score_correction_bias");
+            let corr = if ld.has(&cb) { ld.f32_values(&cb, m.experts)? } else { vec![0.0; m.experts] };
+            let router = ld.linear(&p("mlp.gate.weight"), m.experts, h)?;
+            let sgate = if m.shared_gate { Some(ld.linear(&p("mlp.shared_expert_gate.weight"), 1, h)?) } else { None };
+            let dev = if m.softmax && moe_dev_env() && ld.ctx.has_moe_dev() { moe_dev_table(ld.ctx, &experts, h, m.inter)? } else { None };
+            Ok((gu, dn, Some(MoeLayer { router, corr, experts, sgate, dev })))
+        }
+        None => Ok((ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
+                    ld.linear(&p("mlp.down_proj.weight"), h, i)?, None)),
+    }
+}
+
+/// MoE step X2: the device expert table of one layer (gate words, gate aux, up words, up aux, down words, down aux
+/// per expert), when every expert is NRA b4 SSF / SSFG of one spec with gate and up stored apart (NRA tensors are never
+/// fused) and the shapes suit the kernels (hidden and expert width multiples of 128); otherwise None (host routing).
+fn moe_dev_table(ctx: &Context, experts: &[Expert], h: usize, inter: usize) -> Result<Option<(DeviceBuffer, atse_cuda::NraSpec)>> {
+    if h % 128 != 0 || inter % 128 != 0 {
+        return Ok(None);
+    }
+    let mut spec: Option<atse_cuda::NraSpec> = None;
+    let mut tab: Vec<u64> = Vec::with_capacity(experts.len() * 6);
+    for ex in experts {
+        let [g, u] = ex.gate_up.as_slice() else { return Ok(None) };
+        for (l, n, k) in [(g, inter, h), (u, inter, h), (&ex.down, h, inter)] {
+            let Weights::Nra { words, aux, q } = &l.w else { return Ok(None) };
+            if q.bits != 4 || !(q.kind == 1 || q.kind == 2) || l.n != n || l.k != k || l.parts.len() > 1 {
+                return Ok(None);
+            }
+            match &spec {
+                Some(s) if s.kind != q.kind || s.group != q.group => return Ok(None),
+                Some(_) => {}
+                None => spec = Some(q.clone()),
+            }
+            tab.push(words.view().ptr());
+            tab.push(aux.view().ptr());
+        }
+    }
+    let Some(spec) = spec else { return Ok(None) };
+    let bytes: Vec<u8> = tab.iter().flat_map(|x| x.to_le_bytes()).collect();
+    Ok(Some((ctx.upload(&bytes)?, spec)))
 }
 
 /// Gated DeltaNet linear attention of one hybrid layer (kernels/hybrid.cu).
@@ -810,6 +1090,8 @@ struct Work {
     fp8: Option<DeviceBuffer>,
     /// ATSE_KVC8=1: f16 copies of one layer's K and V for multi-token attention.
     kvc8_deq: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// Routed-MoE scratch (GLM-4.5).
+    moe: Option<MoeWork>,
 }
 
 pub struct Engine {
@@ -832,6 +1114,13 @@ pub struct Engine {
     layers: Vec<Layer>,
     work: Work,
     seq_len: usize,
+    /// A4 paged KV (2026-12-12): positions the active sequence's full-attention caches hold (their stride);
+    /// max_tokens except for a multi-user sequence made smaller by new_seq_cap.
+    kv_cap: usize,
+    /// Each user's cache capacity for the batched kernels ([MAX_BATCH] i32, uploaded every batched step).
+    hyb_caps: Option<DeviceBuffer>,
+    /// (K, V) bytes of each layer's own caches (max_tokens; placeholders for linear-attention layers).
+    layer_kv_bytes: Vec<(u64, u64)>,
     /// Seconds spent loading + uploading weights.
     pub load_seconds: f64,
     /// Bytes of weights resident in VRAM.
@@ -881,8 +1170,37 @@ pub struct Engine {
     hyb_kv8: bool,
     /// Hybrid full-attention layers keep the packed long-context cache (K bits, V bits; ATSE_HYB_KV, 2026-12-09).
     hyb_kvq: Option<(u32, u32)>,
+    /// A7 (2026-12-12): the multi-token-prediction head (hybrid checkpoints with mtp.*), drafts for speculative decoding
+    mtp: Option<Mtp>,
+    /// A7: new sequences get their own MTP cache (multi-user speculative decoding)
+    mtp_seqs: bool,
     /// 2026-12-09: DRY penalty and loop detector of the generate calls (off until [`Engine::set_anti_loop`]).
     anti_loop: AntiLoop,
+    /// A3 (2026-12-12): device table of the batched step's state pointers, per layer [conv x MAX_BATCH][state x
+    /// MAX_BATCH] (u64), refilled by every decode_batch_run; `hyb_tab_rows` > 0 while it holds the step's users.
+    hyb_tab: Option<DeviceBuffer>,
+    hyb_tab_rows: std::cell::Cell<usize>,
+    /// A3: the batched full-attention kernels take this step's users (rows), with their split-K scratch.
+    hyb_att_rows: std::cell::Cell<usize>,
+    /// M1.4: a mixed step's generating rows (> 0: the head runs over them plus the last row, copied to row `mixed_head`)
+    mixed_head: std::cell::Cell<usize>,
+    /// M1.4: rows of the prompt chunks' last tokens in a mixed step (copied to rows mixed_head, mixed_head + 1, ...)
+    mixed_last: RefCell<Vec<usize>>,
+    /// S2 (2026-12-12): the MTP drafter's head over a frequency-ranked subset of the vocabulary (FR-Spec): rows of
+    /// the int8 head for `draft_ids` (sorted); verification keeps the full head, so the output is unchanged.
+    draft_head: Option<Linear>,
+    draft_ids: Vec<u32>,
+    /// S2 (2026-12-12): per-token state snapshots of a verify step (conv [layers][TOK_SNAP][3 C] f32, delta
+    /// [layers][TOK_SNAP][state]), written while `tok_snap_on`; a rejected draft rolls back by a copy, not a re-run.
+    tok_snap: Option<(DeviceBuffer, DeviceBuffer)>,
+    tok_snap_on: std::cell::Cell<bool>,
+    hyb_att_scratch: Option<DeviceBuffer>,
+    /// A3: captured batched decode steps per batch size (state pointers come from hyb_tab, so a graph serves any
+    /// users); dropped when the attention scratch moves. `batch_graphs_off` after a failed capture.
+    batch_graphs: BTreeMap<usize, Graph>,
+    batch_graphs_off: bool,
+    /// X2: every MoE layer has its device expert table (decode / batched / verify steps route on the device)
+    moe_dev_all: bool,
     /// Multi-user step 3: row segments per layer of the batched decode step being enqueued (None = the active
     /// sequence only).
     batch_segs: RefCell<Option<Vec<Vec<SegState>>>>,
@@ -936,16 +1254,19 @@ struct SegState {
     kc: DView,
     vc: DView,
     lin: Option<(DView, DView)>,
+    /// Positions the caches hold (their stride).
+    cap: usize,
 }
 
 impl SegState {
     /// The engine's active sequence for layer `l`, over `rows` rows.
-    fn active(l: &Layer, rows: usize) -> SegState {
-        SegState { rows, kc: l.kc.view(), vc: l.vc.view(), lin: l.lin.as_ref().map(|x| (x.conv_state.view(), x.state.view())) }
+    fn active(l: &Layer, rows: usize, cap: usize) -> SegState {
+        SegState { rows, kc: l.kc.view(), vc: l.vc.view(), lin: l.lin.as_ref().map(|x| (x.conv_state.view(), x.state.view())),
+                   cap }
     }
 }
 
-/// Multi-user step 2 (docs/SERVING_PLAN.md, 2026-12-11): one user's sequence state, kept outside the engine.
+/// Multi-user step 2 (2026-12-11): one user's sequence state, kept outside the engine.
 ///
 /// The engine owns the shared weights and scratch plus one *active* sequence (the KV cache of every full-attention
 /// layer, the conv + delta-rule state of every linear-attention layer, the position, the kvc8 progress, the captured
@@ -960,18 +1281,30 @@ pub struct SeqState {
     lin: Vec<Option<(DeviceBuffer, DeviceBuffer)>>,
     seq_len: usize,
     kvc8_closed: usize,
+    /// Positions its full-attention caches hold (A4 paged KV; see Engine::new_seq_cap / grow_seq).
+    cap: usize,
     decode_graph: Option<Graph>,
     verify_graphs: BTreeMap<usize, Graph>,
     snaps: Vec<HybSnap>,
     snap_free: Vec<DeviceBuffer>,
     snap_tick: u64,
     spec_snap: Option<DeviceBuffer>,
+    /// A7: this sequence's MTP cache (K, V) and its capacity, when the engine keeps one per sequence
+    /// ([`Engine::set_mtp_seqs`]); and the positions it holds from real hidden rows.
+    mtp_kv: Option<(DeviceBuffer, DeviceBuffer)>,
+    mtp_cap: usize,
+    mtp_len: usize,
 }
 
 impl SeqState {
     /// Tokens in this sequence's cache.
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    /// Positions this sequence's caches hold now (it grows with Engine::grow_seq up to max_tokens).
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// Device bytes held by this sequence (caches, recurrent state, snapshots).
@@ -981,8 +1314,58 @@ impl SeqState {
         let snaps: u64 = self.snaps.iter().map(|s| s.buf.bytes()).sum::<u64>()
             + self.snap_free.iter().map(DeviceBuffer::bytes).sum::<u64>()
             + self.spec_snap.as_ref().map_or(0, DeviceBuffer::bytes);
-        kv + lin + snaps
+        let mtp = self.mtp_kv.as_ref().map_or(0, |(k, v)| k.bytes() + v.bytes());
+        kv + lin + snaps + mtp
     }
+
+    /// Forget every state snapshot (the buffers are kept for reuse).
+    fn snaps_drop_all(&mut self) {
+        let old: Vec<HybSnap> = self.snaps.drain(..).collect();
+        self.snap_free.extend(old.into_iter().map(|x| x.buf));
+    }
+}
+
+/// A7: ATSE_MTP=0 leaves a hybrid checkpoint's MTP head unloaded (default: loaded when the file has one).
+/// A7 timing (ATSE_MTP_TIME=1): cumulative seconds from a round's start to: drafts made, state saved, verified,
+/// settled; and the round count. Printed (and reset) by [`mtp_time_report`].
+static MTP_T: std::sync::Mutex<[f64; 5]> = std::sync::Mutex::new([0.0; 5]);
+
+fn mtp_time() -> bool {
+    std::env::var("ATSE_MTP_TIME").is_ok_and(|v| v == "1")
+}
+
+/// A7: the round timing so far (ms per round: draft, save, verify, settle) and reset.
+pub fn mtp_time_report() -> String {
+    let mut g = MTP_T.lock().expect("timer");
+    let n = g[4].max(1.0);
+    let r = format!("rounds {} | draft {:.2} ms, save {:.2}, verify {:.2}, settle {:.2} (cumulative per round)",
+                    g[4], g[0] / n * 1e3, g[1] / n * 1e3, g[2] / n * 1e3, g[3] / n * 1e3);
+    *g = [0.0; 5];
+    r
+}
+
+fn mtp_env() -> bool {
+    std::env::var("ATSE_MTP").map(|v| v.trim() != "0").unwrap_or(true)
+}
+
+/// MoE step X2: device-routed MoE for steps of up to MOE_DEV_MAX tokens (ATSE_MOE_DEV, default on; 0 = the host
+/// routing path for every step). Needs b4 SSF / SSFG experts of one spec and a softmax router.
+fn moe_dev_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_MOE_DEV").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Most tokens of a device-routed MoE step (decode, batched decode, verify); longer steps route on the host.
+const MOE_DEV_MAX: usize = 16;
+
+/// A4 paged KV (2026-12-12): a multi-user sequence's caches grow in steps of this many positions (a multiple of the
+/// 8-bit cache's 128-position groups).
+pub const KV_PAGE: usize = 256;
+
+/// ATSE_KV_GROW=0: every sequence holds max_tokens positions (the behaviour before paged KV).
+fn kv_grow_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_KV_GROW").map(|v| v.trim() != "0").unwrap_or(true))
 }
 
 /// ATSE_HYB_SNAPSHOTS=<n>: how many hybrid state snapshots an engine may keep (0 = off, the default until tested).
@@ -1080,6 +1463,23 @@ struct SpecBufs {
 /// after `history` (prompt + tokens generated so far); fewer (or none) is allowed.
 pub trait Drafter {
     fn propose(&mut self, history: &[u32], k: usize) -> Result<Vec<u32>>;
+    /// A7: drafts come from the engine's own MTP head instead (`propose` is not called).
+    fn mtp(&self) -> bool {
+        false
+    }
+}
+
+/// A7 (2026-12-12): drafts from the model's multi-token-prediction head (hybrid checkpoints with mtp.*). Without a
+/// loaded head no drafts are made (plain decoding).
+pub struct MtpDrafter;
+
+impl Drafter for MtpDrafter {
+    fn propose(&mut self, _history: &[u32], _k: usize) -> Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+    fn mtp(&self) -> bool {
+        true
+    }
 }
 
 /// Track 2.2: n-gram / prompt-lookup drafter (no model, no GPU memory). Finds the latest earlier occurrence of the
@@ -1484,7 +1884,7 @@ fn v(buf: &DeviceBuffer, bytes: usize) -> Result<DView> {
 
 impl Engine {
     /// Load a model (`.atse` file, shard manifest or directory) onto a GPU.
-    pub fn load(path: &Path, opts: EngineOptions) -> Result<Engine> {
+    pub fn load(path: &Path, mut opts: EngineOptions) -> Result<Engine> {
         let t0 = Instant::now();
         let model = Arc::new(ShardedModel::open(path)?);
         if opts.verify {
@@ -1496,6 +1896,12 @@ impl Engine {
             .ok_or_else(|| RuntimeError::Unsupported("model has no embedded config.json".into()))?
             .tensor_data(cfg_name)?;
         let c = ModelConfig::from_json(std::str::from_utf8(&cfg_bytes).map_err(|_| RuntimeError::Unsupported("config.json not UTF-8".into()))?)?;
+        // host routing (one logits copy per layer) cannot be replayed from a graph; device routing (X2) can: graphs come
+        // back on below when every MoE layer has its device table
+        let graphs_asked = opts.cuda_graphs;
+        if c.moe.is_some() {
+            opts.cuda_graphs = false;
+        }
         if opts.max_tokens == 0 || opts.prefill_chunk == 0 {
             return Err(RuntimeError::Input("max_tokens and prefill_chunk must be > 0".into()));
         }
@@ -1593,12 +1999,14 @@ impl Engine {
             t.encoding == Encoding::Quant
                 && QuantParams::decode(&t.encoding_params).is_ok_and(|p| (p.bits == 4 || p.bits == 8) && p.group_size > 0)
         }) && ctx.has_embed_quant();
+        // the hybrid MoE's MTP layer has a routed MLP: not loaded yet
+        let mtp_on = hyb && c.moe.is_none() && ld.has("mtp.fc.weight") && mtp_env();
         // One exact arena for every large persistent buffer (weights, KV cache):
         // separate cudaMallocs are rounded to 2 MiB each by the driver.
         {
             let host_embed = opts.embedding_on_host && !tied;
             // Hybrid checkpoints carry a vision encoder and an MTP head the text engine never loads
-            let unused = |n: &str| hyb && (n.starts_with("model.visual.") || n.starts_with("mtp."));
+            let unused = |n: &str| hyb && (n.starts_with("model.visual.") || (n.starts_with("mtp.") && !mtp_on));
             let mut need = 0u64;
             for name in model.tensor_names() {
                 if name.starts_with("atse.file/") || (host_embed && name == embed_name) || unused(name) {
@@ -1701,6 +2109,7 @@ impl Engine {
         for l in 0..c.layers {
             let p = |s: &str| format!("{pfx}layers.{l}.{s}");
             let nrm = |name: &str, len: usize| if hyb { ld.norm_plus1(name, len) } else { ld.norm(name, len) };
+            let (gate_up, down, moe) = load_mlp(&ld, &c, &format!("{pfx}layers.{l}."), l)?;
             if let Some(hy) = c.hybrid.as_ref().filter(|hy| !hy.full[l]) {
                 // Hybrid linear-attention layer: out_proj plays the role of o_proj
                 let (kd, vd) = (hy.k_heads * hy.k_dim, hy.v_heads * hy.v_dim);
@@ -1713,8 +2122,8 @@ impl Engine {
                     k_norm: None,
                     qkv: Vec::new(),
                     o: ld.linear(&p("linear_attn.out_proj.weight"), h, vd)?,
-                    gate_up: ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
-                    down: ld.linear(&p("mlp.down_proj.weight"), h, i)?,
+                    gate_up,
+                    down,
                     kc: ctx.alloc(4)?,
                     vc: ctx.alloc(4)?,
                     lin: Some(LinLayer {
@@ -1729,6 +2138,8 @@ impl Engine {
                         conv_state: ctx.alloc((3 * cc * 4) as u64)?,
                         state: ctx.alloc(Context::hyb_state_bytes(hy.v_heads, hy.v_dim))?,
                     }),
+                    bias: None,
+                    moe,
                 });
                 continue;
             }
@@ -1737,6 +2148,13 @@ impl Engine {
             let (kv_buf, kv_vbuf) = layer_kv();
             let kc = ctx.alloc(kv_buf)?;
             let vc = ctx.alloc(kv_vbuf)?;
+            let bias = if c.attn_bias {
+                Some([ld.norm(&p("self_attn.q_proj.bias"), qd)?, ld.norm(&p("self_attn.k_proj.bias"), kvd)?,
+                      ld.norm(&p("self_attn.v_proj.bias"), kvd)?])
+            } else {
+                None
+            };
+
             layers.push(Layer {
                 ln1: nrm(&p("input_layernorm.weight"), h)?,
                 ln2: nrm(&p("post_attention_layernorm.weight"), h)?,
@@ -1744,17 +2162,47 @@ impl Engine {
                 k_norm: if qk_norm { Some(nrm(&p("self_attn.k_norm.weight"), d)?) } else { None },
                 qkv: ld.projection(&[(&p("self_attn.q_proj.weight"), qr), (&p("self_attn.k_proj.weight"), kvd), (&p("self_attn.v_proj.weight"), kvd)], h)?,
                 o: ld.linear(&p("self_attn.o_proj.weight"), h, qd)?,
-                gate_up: ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
-                down: ld.linear(&p("mlp.down_proj.weight"), h, i)?,
+                gate_up,
+                down,
                 kc,
                 vc,
                 lin: None,
+                bias,
+                moe,
             });
         }
 
+        // A7: the MTP head (hybrid checkpoints that carry one; ATSE_MTP=0 leaves it out)
+        let mtp_parts = if mtp_on {
+            let p = |s: &str| format!("mtp.layers.0.{s}");
+            let (kv_buf, kv_vbuf) = layer_kv();
+            let layer = Layer {
+                ln1: ld.norm_plus1(&p("input_layernorm.weight"), h)?,
+                ln2: ld.norm_plus1(&p("post_attention_layernorm.weight"), h)?,
+                q_norm: Some(ld.norm_plus1(&p("self_attn.q_norm.weight"), d)?),
+                k_norm: Some(ld.norm_plus1(&p("self_attn.k_norm.weight"), d)?),
+                qkv: ld.projection(&[(&p("self_attn.q_proj.weight"), qr), (&p("self_attn.k_proj.weight"), kvd),
+                                     (&p("self_attn.v_proj.weight"), kvd)], h)?,
+                o: ld.linear(&p("self_attn.o_proj.weight"), h, qd)?,
+                gate_up: ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
+                down: ld.linear(&p("mlp.down_proj.weight"), h, i)?,
+                kc: ctx.alloc(kv_buf)?,
+                vc: ctx.alloc(kv_vbuf)?,
+                lin: None,
+                bias: None,
+                moe: None,
+            };
+            ctx.memset(layer.kc.view(), 0)?;
+            ctx.memset(layer.vc.view(), 0)?;
+            Some((ld.linear("mtp.fc.weight", h, 2 * h)?, ld.norm_plus1("mtp.pre_fc_norm_embedding.weight", h)?,
+                  ld.norm_plus1("mtp.pre_fc_norm_hidden.weight", h)?, layer, ld.norm_plus1("mtp.norm.weight", h)?))
+        } else {
+            None
+        };
         let t = opts.prefill_chunk;
         let f = |n: usize| ctx.alloc((n * 4) as u64);
-        let widest = h.max(qd).max(i);
+        // A7: the MTP fc reads [2 hidden] rows
+        let widest = h.max(qd).max(i).max(if mtp_parts.is_some() { 2 * h } else { 0 });
         // VRAM plan step 1: read at every load (not cached), so one process can compare tile sizes
         let mlp_tile = mlp_tile_env().filter(|&tt| tt < t);
         let mt = mlp_tile.unwrap_or(t);   // tokens the MLP buffers hold
@@ -1763,8 +2211,18 @@ impl Engine {
         let mut nra_k = 0usize;
         let mut weight_bytes = embed.as_ref().map_or(0, DeviceBuffer::bytes) + final_norm.bytes()
             + head.as_ref().map_or(0, Linear::bytes) + embed_q.as_ref().map_or(0, Linear::bytes);
-        for l in &layers {
-            let lin_extra: Vec<&Linear> = l.lin.as_ref().map(|x| x.linears().to_vec()).unwrap_or_default();
+        for l in layers.iter().chain(mtp_parts.as_ref().map(|m| &m.3)) {
+            let mut lin_extra: Vec<&Linear> = l.lin.as_ref().map(|x| x.linears().to_vec()).unwrap_or_default();
+            if let Some(m) = &l.moe {
+                lin_extra.push(&m.router);
+                for e in &m.experts {
+                    lin_extra.extend(e.gate_up.iter());
+                    lin_extra.push(&e.down);
+                }
+            }
+            if let Some(b) = &l.bias {
+                weight_bytes += b.iter().map(DeviceBuffer::bytes).sum::<u64>();
+            }
             if let Some(x) = &l.lin {
                 weight_bytes += x.conv.bytes() + x.a_log.bytes() + x.dt_bias.bytes() + x.norm.bytes();
             }
@@ -1789,9 +2247,12 @@ impl Engine {
             }
             weight_bytes += l.ln1.bytes() + l.ln2.bytes();
         }
-        if let Some(lin) = &head {
+        for lin in head.iter().chain(mtp_parts.as_ref().map(|m| &m.0)) {
             if matches!(lin.w, Weights::Quant { .. } | Weights::Vq { .. } | Weights::Nra { .. } | Weights::Ecsq { .. }) {
                 max_quant = max_quant.max(lin.n * lin.k);
+            }
+            if matches!(lin.w, Weights::Nra { .. } | Weights::Quant { .. }) && lin.k <= 2 * h && mtp_parts.is_some() {
+                nra_k = nra_k.max(lin.k);
             }
         }
         let work = Work {
@@ -1859,6 +2320,23 @@ impl Engine {
             } else {
                 None
             },
+            moe: match &c.moe {
+                Some(m) => Some(MoeWork {
+                    mx: f(t * h)?,
+                    mo: f(t * h)?,
+                    logits: f(t * m.experts)?,
+                    glog: f(t)?,
+                    sg: f(t)?,
+                    dev_scratch: if moe_dev_env() && ctx.has_moe_dev() && layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.dev.is_some())) {
+                        Some(ctx.alloc(ctx.moe_b4_scratch(t.min(MOE_DEV_MAX), m.top_k, h, m.inter)?)?)
+                    } else {
+                        None
+                    },
+                    idx: f(t * (m.top_k + 1))?,
+                    w: f(t * (m.top_k + 1))?,
+                }),
+                None => None,
+            },
         };
         // YaRN: the per-pair inverse frequencies go to the context once; every rope launch (and graph) reads them
         let rope_table = match opts.rope_yarn.clone().or_else(|| c.rope_yarn.clone()) {
@@ -1874,7 +2352,7 @@ impl Engine {
                 }
                 // Hybrid: partial rotary, the table covers the rot_dim rotated dims (transformers: dim = head_dim *
                 // partial_rotary_factor); its kernel takes the table when its half is rot_dim / 2
-                let rd = if hyb { c.rot_dim } else { d };
+                let rd = if hyb || c.rot_dim != d { c.rot_dim } else { d };
                 let (tab, ms) = y.table(rd, c.rope_theta as f64);
                 let buf = ctx.alloc((tab.len() * 4) as u64)?;
                 buf.upload(&tab.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -1950,10 +2428,29 @@ impl Engine {
             None => None,
         };
         let _ = kv_elems;
+        let layer_kv_bytes: Vec<(u64, u64)> = layers.iter().map(|l| (l.kc.bytes(), l.vc.bytes())).collect();
+        let max_tokens_v = opts.max_tokens;
+        // A7: the MTP head needs the device embedding table (full or quantized)
+        let mtp = match mtp_parts {
+            Some((fc, pre_e, pre_h, layer, norm)) if (embed.is_some() && host_embed.is_none()) || embed_q.is_some() => {
+                let ring = t + 8;
+                Some(Mtp { fc, pre_e, pre_h, layer, norm, cat: f(t.max(MAX_BATCH) * 2 * h)?, hid: f(ring.max(MAX_BATCH) * h)?,
+                           ring, cap: opts.max_tokens, oh: f(h)?, logits: f(MAX_BATCH * c.vocab)?, am: f(MAX_BATCH)?, tok: vec![0; ring], lo: 0, hi: 0, len: 0, track: false,
+                           drafted: 0 })
+            }
+            _ => None,
+        };
         let any_table_exact = layers.iter().any(|l| {
             l.qkv.iter().chain(l.gate_up.iter()).chain([&l.o, &l.down]).any(|x| x.table_exact)
         });
+        // X2: every MoE layer routed on the device (decode steps): CUDA graphs as asked
+        let moe_dev_all = c.moe.is_some() && c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_dev()
+            && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()));
+        if moe_dev_all {
+            opts.cuda_graphs = graphs_asked;
+        }
         Ok(Engine {
+            moe_dev_all,
             any_table_exact,
             ctx,
             config: c,
@@ -1967,6 +2464,9 @@ impl Engine {
             layers,
             work,
             seq_len: 0,
+            kv_cap: max_tokens_v,
+            hyb_caps: None,
+            layer_kv_bytes,
             load_seconds: t0.elapsed().as_secs_f64(),
             weight_bytes,
             kv_bytes,
@@ -1988,10 +2488,24 @@ impl Engine {
             snap_free: Vec::new(),
             snap_cap: if hyb { hyb_snapshots_env() } else { 0 },
             snap_tick: 0,
+            hyb_tab: None,
+            hyb_tab_rows: std::cell::Cell::new(0),
+            hyb_att_rows: std::cell::Cell::new(0),
+            mixed_head: std::cell::Cell::new(0),
+            mixed_last: RefCell::new(Vec::new()),
+            draft_head: None,
+            draft_ids: Vec::new(),
+            tok_snap: None,
+            tok_snap_on: std::cell::Cell::new(false),
+            hyb_att_scratch: None,
+            batch_graphs: BTreeMap::new(),
+            batch_graphs_off: false,
             spec_snap: None,
             batch_segs: RefCell::new(None),
             hyb_kv8,
             hyb_kvq,
+            mtp,
+            mtp_seqs: false,
             anti_loop: AntiLoop::default(),
         })
     }
@@ -2125,33 +2639,254 @@ impl Engine {
     pub fn seq_bytes(&self) -> u64 {
         self.layers
             .iter()
-            .map(|l| l.kc.bytes() + l.vc.bytes() + l.lin.as_ref().map_or(0, |x| x.conv_state.bytes() + x.state.bytes()))
+            .zip(&self.layer_kv_bytes)
+            .map(|(l, (kb, vb))| kb + vb + l.lin.as_ref().map_or(0, |x| x.conv_state.bytes() + x.state.bytes()))
             .sum()
+    }
+
+    /// A4 prefix cache (2026-12-12): make `dst` a copy of `src` (caches, recurrent state, length), as if it had read
+    /// the same tokens. Both must come from this engine's [`Engine::new_seq`]; `dst`'s snapshots are dropped.
+    pub fn copy_seq(&self, src: &SeqState, dst: &mut SeqState) -> Result<()> {
+        if src.cap != dst.cap {
+            // A4 paged KV: different capacities; dst must hold src's positions
+            if !self.seq_shape_ok(src) || !self.seq_shape_ok(dst) || src.seq_len > dst.cap {
+                return Err(RuntimeError::Input(format!(
+                    "copy_seq: {} positions do not fit a cache of {} (or not this engine's sequences)", src.seq_len, dst.cap)));
+            }
+            for (l, ((sk, sv), (dk, dv))) in self.layers.iter().zip(src.kv.iter().zip(&dst.kv)) {
+                if l.lin.is_none() {
+                    self.copy_kv(sk.view(), sv.view(), src.cap, dk.view(), dv.view(), dst.cap)?;
+                }
+            }
+            for (s, d) in src.lin.iter().zip(&dst.lin) {
+                if let (Some((sc, ss)), Some((dc, ds))) = (s, d) {
+                    self.ctx.copy(dc.view(), sc.view())?;
+                    self.ctx.copy(ds.view(), ss.view())?;
+                }
+            }
+            dst.seq_len = src.seq_len;
+            dst.kvc8_closed = src.kvc8_closed;
+            dst.snaps_drop_all();
+            self.copy_mtp(src, dst)?;
+            return Ok(());
+        }
+        let same = src.kv.len() == dst.kv.len()
+            && src.kv.iter().zip(&dst.kv).all(|((a, b), (c, d))| a.bytes() == c.bytes() && b.bytes() == d.bytes())
+            && src.lin.len() == dst.lin.len()
+            && src.lin.iter().zip(&dst.lin).all(|(a, b)| match (a, b) {
+                (Some((a1, a2)), Some((b1, b2))) => a1.bytes() == b1.bytes() && a2.bytes() == b2.bytes(),
+                (None, None) => true,
+                _ => false,
+            });
+        if !same {
+            return Err(RuntimeError::Input("copy_seq: sequences of different shapes".into()));
+        }
+        for ((sk, sv), (dk, dv)) in src.kv.iter().zip(&dst.kv) {
+            self.ctx.copy(dk.view(), sk.view())?;
+            self.ctx.copy(dv.view(), sv.view())?;
+        }
+        for (s, d) in src.lin.iter().zip(&dst.lin) {
+            if let (Some((sc, ss)), Some((dc, ds))) = (s, d) {
+                self.ctx.copy(dc.view(), sc.view())?;
+                self.ctx.copy(ds.view(), ss.view())?;
+            }
+        }
+        dst.seq_len = src.seq_len;
+        dst.kvc8_closed = src.kvc8_closed;
+        dst.snaps_drop_all();
+        self.copy_mtp(src, dst)
+    }
+
+    /// A7: copy_seq's part for the sequences' own MTP caches.
+    fn copy_mtp(&self, src: &SeqState, dst: &mut SeqState) -> Result<()> {
+        match (&src.mtp_kv, &dst.mtp_kv) {
+            (Some((sk, sv)), Some((dk, dv))) if src.mtp_len <= dst.mtp_cap => {
+                self.copy_kv(sk.view(), sv.view(), src.mtp_cap, dk.view(), dv.view(), dst.mtp_cap)?;
+                dst.mtp_len = src.mtp_len;
+            }
+            _ => dst.mtp_len = 0,
+        }
+        Ok(())
     }
 
     /// Multi-user step 2: allocate an empty sequence with the active one's shapes (see [`SeqState`]). Refuses when it
     /// would not fit in free VRAM with the ATSE_VRAM_MARGIN_MIB allowance (default 768 MiB): on Windows an overflow
     /// would go to shared system memory and slow every step down.
     pub fn new_seq(&self) -> Result<SeqState> {
-        let need = self.seq_bytes();
-        if let Ok((free, _total)) = self.ctx.mem_info() {
+        self.new_seq_cap(self.opts.max_tokens)
+    }
+
+    /// A4 paged KV (2026-12-12): whether sequences can hold fewer than max_tokens positions and grow (hybrid models
+    /// with the f16 or 8-bit cache; the packed long-context cache and other architectures always hold max_tokens).
+    pub fn kv_growable(&self) -> bool {
+        self.hyb.is_some() && self.hyb_kvq.is_none() && self.config.head_dim == 256 && kv_grow_env()
+    }
+
+    /// The capacity a sequence that needs `tokens` positions gets: a multiple of KV_PAGE, at most max_tokens
+    /// (max_tokens when the caches cannot grow).
+    pub fn kv_cap_for(&self, tokens: usize) -> usize {
+        if !self.kv_growable() {
+            return self.opts.max_tokens;
+        }
+        tokens.max(1).div_ceil(KV_PAGE).saturating_mul(KV_PAGE).min(self.opts.max_tokens)
+    }
+
+    /// Bytes of one full-attention layer's (K, V) caches holding `cap` positions.
+    fn kv_layer_bytes(&self, cap: usize) -> (u64, u64) {
+        let c = &self.config;
+        if self.hyb_kv8 {
+            (Context::hyb_kv8_k_bytes(c.kv_heads, cap), Context::hyb_kv8_v_bytes(c.kv_heads, cap))
+        } else {
+            let b = Context::kv_cache_bytes(c.kv_heads, cap, c.head_dim, true);
+            (b, b)
+        }
+    }
+
+    /// Device bytes of a sequence whose caches hold `cap` positions.
+    pub fn seq_bytes_cap(&self, cap: usize) -> u64 {
+        if !self.kv_growable() {
+            return self.seq_bytes();
+        }
+        (0..self.layers.len())
+            .map(|i| {
+                let (kb, vb) = self.seq_kv_bytes(i, cap);
+                kb + vb + self.layers[i].lin.as_ref().map_or(0, |x| x.conv_state.bytes() + x.state.bytes())
+            })
+            .sum()
+    }
+
+    /// (K, V) bytes of layer `i` of a sequence whose caches hold `cap` positions (linear-attention placeholders and
+    /// non-growable caches: the engine's own sizes).
+    fn seq_kv_bytes(&self, i: usize, cap: usize) -> (u64, u64) {
+        if self.layers[i].lin.is_some() || !self.kv_growable() {
+            self.layer_kv_bytes[i]
+        } else {
+            self.kv_layer_bytes(cap)
+        }
+    }
+
+    /// `s` was made by this engine (every buffer has the size of its capacity).
+    fn seq_shape_ok(&self, s: &SeqState) -> bool {
+        s.kv.len() == self.layers.len()
+            && (self.kv_growable() || s.cap == self.opts.max_tokens)
+            && s.kv.iter().enumerate().all(|(i, (k, v))| (k.bytes(), v.bytes()) == self.seq_kv_bytes(i, s.cap))
+    }
+
+    /// Copy the first min(src_cap, dst_cap) positions of one full-attention layer's caches between capacities.
+    fn copy_kv(&self, sk: DView, sv: DView, c0: usize, dk: DView, dv: DView, c1: usize) -> Result<()> {
+        let kh = self.config.kv_heads as u64;
+        let (c0u, c1u) = (c0 as u64, c1 as u64);
+        let n = c0u.min(c1u);
+        let ctx = &self.ctx;
+        if c0 == c1 {
+            ctx.copy(dk, sk)?;
+            return Ok(ctx.copy(dv, sv)?);
+        }
+        if self.hyb_kv8 {
+            // K: codes [kh][cap][256] u8, lo / scale [kh][groups][256] f32, ring [kh][128][256] f16
+            ctx.copy_2d(dk, c1u * 256, sk, c0u * 256, n * 256, kh)?;
+            let (g0, g1, gn) = (c0u.div_ceil(128), c1u.div_ceil(128), n.div_ceil(128));
+            let (o0, o1) = (kh * c0u * 256, kh * c1u * 256);
+            for part in 0..2u64 {
+                let s0 = o0 + part * kh * g0 * 256 * 4;
+                let d0 = o1 + part * kh * g1 * 256 * 4;
+                ctx.copy_2d(dk.slice(d0, kh * g1 * 256 * 4)?, g1 * 256 * 4, sk.slice(s0, kh * g0 * 256 * 4)?, g0 * 256 * 4,
+                            gn * 256 * 4, kh)?;
+            }
+            let ring = kh * 128 * 256 * 2;
+            ctx.copy(dk.slice(o1 + 2 * kh * g1 * 256 * 4, ring)?, sk.slice(o0 + 2 * kh * g0 * 256 * 4, ring)?)?;
+            // V: codes [kh][cap][256] u8, then lo [kh][cap] and scale [kh][cap] f32
+            ctx.copy_2d(dv, c1u * 256, sv, c0u * 256, n * 256, kh)?;
+            for part in 0..2u64 {
+                let s0 = o0 + part * kh * c0u * 4;
+                let d0 = o1 + part * kh * c1u * 4;
+                ctx.copy_2d(dv.slice(d0, kh * c1u * 4)?, c1u * 4, sv.slice(s0, kh * c0u * 4)?, c0u * 4, n * 4, kh)?;
+            }
+            return Ok(());
+        }
+        // f16 cache [kh][cap][head_dim]
+        let row = self.config.head_dim as u64 * 2;
+        ctx.copy_2d(dk, c1u * row, sk, c0u * row, n * row, kh)?;
+        Ok(ctx.copy_2d(dv, c1u * row, sv, c0u * row, n * row, kh)?)
+    }
+
+    /// VRAM check before allocating `need` bytes (ATSE_VRAM_MARGIN_MIB allowance; ended users' pooled memory is
+    /// handed back first).
+    fn vram_check(&self, need: u64, what: &str) -> Result<()> {
+        if let Ok((mut free, _total)) = self.ctx.mem_info() {
             let margin: u64 =
                 std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768) << 20;
+            if need + margin > free && self.ctx.pool_stats().is_ok_and(|p| p.cached_bytes > 0) {
+                self.ctx.pool_trim()?;
+                free = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(free);
+            }
             if need + margin > free {
                 return Err(RuntimeError::Unsupported(format!(
-                    "not enough GPU memory for another sequence: it needs {:.0} MiB plus a {:.0} MiB margin, {:.0} MiB \
-                     are free; lower max_tokens (context per user) or serve fewer users",
-                    need as f64 / 1048576.0,
-                    margin as f64 / 1048576.0,
-                    free as f64 / 1048576.0
-                )));
+                    "not enough GPU memory for {what}: it needs {:.0} MiB plus a {:.0} MiB margin, {:.0} MiB are free; \
+                     lower max_tokens (context per user) or serve fewer users",
+                    need as f64 / 1048576.0, margin as f64 / 1048576.0, free as f64 / 1048576.0)));
             }
         }
+        Ok(())
+    }
+
+    /// Grow `s`'s caches to hold at least `tokens` positions (doubling, in KV_PAGE steps, at most max_tokens); its
+    /// contents are kept. A no-op when it holds enough already. Not for the active sequence.
+    pub fn grow_seq(&self, s: &mut SeqState, tokens: usize) -> Result<()> {
+        if tokens <= s.cap {
+            return Ok(());
+        }
+        if tokens > self.opts.max_tokens || !self.kv_growable() {
+            return Err(RuntimeError::Input(format!("grow_seq: {tokens} positions exceed max_tokens {}", self.opts.max_tokens)));
+        }
+        let cap = self.kv_cap_for(tokens.max(s.cap.saturating_mul(2)));
+        let (kb, vb) = self.kv_layer_bytes(cap);
+        let full = self.layers.iter().filter(|l| l.lin.is_none()).count() as u64 + s.mtp_kv.is_some() as u64;
+        self.vram_check(full * (kb + vb), "a longer sequence cache")?;
+        for (l, (k, v)) in self.layers.iter().zip(s.kv.iter_mut()) {
+            if l.lin.is_some() {
+                continue;
+            }
+            let (nk, nv) = (self.ctx.alloc(kb)?, self.ctx.alloc(vb)?);
+            self.copy_kv(k.view(), v.view(), s.cap, nk.view(), nv.view(), cap)?;
+            *k = nk;
+            *v = nv;
+        }
+        if let Some((k, v)) = s.mtp_kv.as_mut() {
+            let (nk, nv) = (self.ctx.alloc(kb)?, self.ctx.alloc(vb)?);
+            self.copy_kv(k.view(), v.view(), s.mtp_cap, nk.view(), nv.view(), cap)?;
+            *k = nk;
+            *v = nv;
+            s.mtp_cap = cap;
+        }
+        s.cap = cap;
+        // graphs captured the old buffers and capacity
+        s.decode_graph = None;
+        s.verify_graphs.clear();
+        Ok(())
+    }
+
+    /// A4 paged KV: an empty sequence whose caches hold `cap` positions (rounded up to KV_PAGE; max_tokens when the
+    /// caches cannot grow). Refuses as new_seq does when it would not fit in free VRAM.
+    pub fn new_seq_cap(&self, cap: usize) -> Result<SeqState> {
+        let cap = self.kv_cap_for(cap);
+        self.vram_check(self.seq_bytes_cap(cap) + self.mtp_seq_bytes(cap), "another sequence")?;
+        let mtp_kv = match self.mtp.as_ref().filter(|_| self.mtp_seqs) {
+            Some(_) => {
+                let (kb, vb) = self.mtp_kv_bytes(cap);
+                let (k, v) = (self.ctx.alloc(kb)?, self.ctx.alloc(vb)?);
+                self.ctx.memset(k.view(), 0)?;
+                self.ctx.memset(v.view(), 0)?;
+                Some((k, v))
+            }
+            None => None,
+        };
         let mut kv = Vec::with_capacity(self.layers.len());
         let mut lin = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
-            kv.push((self.ctx.alloc(l.kc.bytes())?, self.ctx.alloc(l.vc.bytes())?));
-            lin.push(match &l.lin {
+        for i in 0..self.layers.len() {
+            let (kb, vb) = self.seq_kv_bytes(i, cap);
+            kv.push((self.ctx.alloc(kb)?, self.ctx.alloc(vb)?));
+            lin.push(match &self.layers[i].lin {
                 Some(x) => Some((self.ctx.alloc(x.conv_state.bytes())?, self.ctx.alloc(x.state.bytes())?)),
                 None => None,
             });
@@ -2161,21 +2896,56 @@ impl Engine {
             lin,
             seq_len: 0,
             kvc8_closed: 0,
+            cap,
             decode_graph: None,
             verify_graphs: BTreeMap::new(),
             snaps: Vec::new(),
             snap_free: Vec::new(),
             snap_tick: 0,
             spec_snap: None,
+            mtp_kv,
+            mtp_cap: if self.kv_growable() { cap } else { self.opts.max_tokens },
+            mtp_len: 0,
         })
+    }
+
+    /// A7: (K, V) bytes of a sequence's own MTP cache of `cap` positions.
+    fn mtp_kv_bytes(&self, cap: usize) -> (u64, u64) {
+        if self.kv_growable() {
+            self.kv_layer_bytes(cap)
+        } else {
+            self.kv_layer_bytes(self.opts.max_tokens)
+        }
+    }
+
+    /// A7: device bytes a new sequence's own MTP cache takes (0 unless [`Engine::set_mtp_seqs`] is on).
+    pub fn mtp_seq_bytes(&self, cap: usize) -> u64 {
+        if self.mtp.is_some() && self.mtp_seqs {
+            let (k, v) = self.mtp_kv_bytes(self.kv_cap_for(cap));
+            k + v
+        } else {
+            0
+        }
+    }
+
+    /// A7: give every sequence made from now on its own MTP cache (multi-user speculative decoding with the MTP
+    /// head); false when the model has no MTP head.
+    pub fn set_mtp_seqs(&mut self, on: bool) -> bool {
+        self.mtp_seqs = on && self.mtp.is_some();
+        self.mtp_seqs
+    }
+
+    /// A7: keep the hidden rows of every step for the MTP head (prompt reading before MTP drafts).
+    pub fn set_mtp_track(&mut self, on: bool) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.track = on;
+        }
     }
 
     /// Multi-user step 2: exchange the active sequence with `s` (pointer swaps only). Afterwards the engine continues
     /// `s`'s sequence and `s` holds the one that was active. `s` must come from this engine's [`Engine::new_seq`].
     pub fn swap_seq(&mut self, s: &mut SeqState) -> Result<()> {
-        if s.kv.len() != self.layers.len()
-            || s.kv.iter().zip(&self.layers).any(|((k, v), l)| k.bytes() != l.kc.bytes() || v.bytes() != l.vc.bytes())
-        {
+        if !self.seq_shape_ok(s) {
             return Err(RuntimeError::Input("swap_seq: the sequence was not made by this engine".into()));
         }
         // work already enqueued on the active buffers must finish before another sequence uses the shared scratch
@@ -2190,12 +2960,22 @@ impl Engine {
         }
         std::mem::swap(&mut self.seq_len, &mut s.seq_len);
         std::mem::swap(&mut self.kvc8_closed, &mut s.kvc8_closed);
+        std::mem::swap(&mut self.kv_cap, &mut s.cap);
         std::mem::swap(&mut self.decode_graph, &mut s.decode_graph);
         std::mem::swap(&mut self.verify_graphs, &mut s.verify_graphs);
         std::mem::swap(&mut self.snaps, &mut s.snaps);
         std::mem::swap(&mut self.snap_free, &mut s.snap_free);
         std::mem::swap(&mut self.snap_tick, &mut s.snap_tick);
         std::mem::swap(&mut self.spec_snap, &mut s.spec_snap);
+        if let (Some(m), Some((k, v))) = (self.mtp.as_mut(), s.mtp_kv.as_mut()) {
+            // A7: the sequence's own MTP cache; the kept hidden rows belong to the other sequence
+            std::mem::swap(&mut m.layer.kc, k);
+            std::mem::swap(&mut m.layer.vc, v);
+            std::mem::swap(&mut m.cap, &mut s.mtp_cap);
+            std::mem::swap(&mut m.len, &mut s.mtp_len);
+            m.lo = 0;
+            m.hi = 0;
+        }
         Ok(())
     }
 
@@ -2270,9 +3050,62 @@ impl Engine {
     }
 
     /// y[m, n] = x[m, k] · Wᵀ over all (fused) rows.
+    /// Whether `m` rows take the multi-token q8 GEMVs: verify steps, and (M1) batched decode steps of up to
+    /// ATSE_BATCH_MT rows.
+    fn mt_rows(&self, m: usize) -> bool {
+        m > 1 && self.verify.get()
+    }
+
+    /// M1: a batched decode step (rows of several users) is being enqueued.
+    fn batch_mode(&self) -> bool {
+        self.batch_segs.try_borrow().is_ok_and(|b| b.is_some())
+    }
+
+    /// M1: whether a batched decode step's `m` rows of `lin` take the multi-token q8 GEMVs (weights read once per 8
+    /// rows): NRA b4 / planar b5 up to ATSE_BATCH_MT rows (default 8; beyond, the MMQ GEMM reads them once for all
+    /// rows), the int8 head / int8 linears up to MAX_BATCH (the other path dequantizes the whole matrix every step).
+    fn batch_mt(&self, lin: &Linear, m: usize) -> bool {
+        if m < 2 || !self.ctx.has_q8_mt() || !self.batch_mode() {
+            return false;
+        }
+        match &lin.w {
+            Weights::Nra { q, .. } if (q.bits == 4 && q.kind < 8) || (q.bits == 5 && q.kind >= 8) => {
+                m <= batch_mt_max() || (q.bits == 4 && q.kind < 8 && m <= nra_tc_max() && self.ctx.has_nra_tc_small())
+            }
+            Weights::Quant { bits: 8, sym: true, .. } => m <= MAX_BATCH && batch_mt_max() > 0,
+            // S3.4: an int4 head through q8_i4_gemv_mt (32 rows per launch)
+            Weights::Quant { bits: 4, group, .. } => {
+                group % 32 == 0 && decode_q8() && lin.q8_ok
+                    && ((m <= batch_mt_max() && self.ctx.has_q8_i4_mt())
+                        || (m <= MAX_BATCH && q8_tc_min() > 8 && m >= q8_tc_min() && lin.n >= Q4_TC_MIN_ROWS
+                            && self.ctx.has_q4_tc() && lin.k % 64 == 0))
+            }
+            _ => false,
+        }
+    }
+
     fn linear(&self, lin: &Linear, x: DView, y: DView, m: usize) -> Result<()> {
-        if self.verify.get() && m > 1 {
+        if self.mt_rows(m) || self.batch_mt(lin, m) {
             return self.linear_mt(lin, x, y, m);
+        }
+        let fm = self.opts.fused_max_m.max(1);
+        if m > fm && m <= 2 * fm && matches!(lin.w, Weights::Quant { .. } | Weights::Vq { .. }) && self.small_m(lin, fm)
+            && chunk_small_m()
+        {
+            // A3 (2026-12-12): 5..8 rows (multi-user decode batches, short prompt chunks; at 16 rows the dequant + GEMM path
+            // was as fast, measured on Qwen3.5-0.8B int8) as fused multi-row GEMVs of
+            // fused_max_m rows: the weights are read m / fused_max_m times instead of dequantized to bf16 and read
+            // again by a GEMM every step (ATSE_CHUNK_SMALL_M=0: the dequant path)
+            let (n, k) = (lin.n, lin.k);
+            let mut r0 = 0;
+            while r0 < m {
+                let mm = fm.min(m - r0);
+                let xs = x.slice((r0 * k * 4) as u64, (mm * k * 4) as u64)?;
+                let ys = y.slice((r0 * n * 4) as u64, (mm * n * 4) as u64)?;
+                self.linear(lin, xs, ys, mm)?;
+                r0 += mm;
+            }
+            return Ok(());
         }
         let ctx = &self.ctx;
         let (n, k) = (lin.n, lin.k);
@@ -2512,6 +3345,25 @@ impl Engine {
                 return Ok(());
             }
         }
+        let fm = self.opts.fused_max_m.max(1);
+        if m > 1 && m <= 2 * fm && matches!(lin.w, Weights::Quant { .. } | Weights::Vq { .. }) && self.small_m(lin, fm)
+            && chunk_small_m()
+        {
+            // A3 (2026-12-12): multi-user batches / short chunks: the fused GEMV over all parts into a scratch [m, n]
+            // (the batch logits buffer, written by the head only later in the step), then each part's columns out,
+            // instead of dequantizing the weights to bf16 every step
+            if let Some(sp) = self.spec.as_ref().filter(|sp| sp.logits.bytes() as usize >= m * lin.n * 4) {
+                let full = v(&sp.logits, m * lin.n * 4)?;
+                self.linear(lin, x, full, m)?;
+                let mut row = 0;
+                for (&n, y) in lin.parts.iter().zip(outs) {
+                    let src = full.slice((row * 4) as u64, full.bytes() - (row * 4) as u64)?;
+                    self.ctx.copy_2d(*y, (n * 4) as u64, src, (lin.n * 4) as u64, (n * 4) as u64, m as u64)?;
+                    row += n;
+                }
+                return Ok(());
+            }
+        }
         let xb = v(&self.work.xb, m * k * 2)?;
         self.ctx.f32_to_bf16(x, xb, m * k)?;
         let mut row = 0;
@@ -2526,6 +3378,9 @@ impl Engine {
     /// Track 2: RMSNorm of `t` rows; in a verify step one row at a time (the single-token kernel of the decode step).
     #[allow(clippy::too_many_arguments)]
     fn norm_rows(&self, x: DView, w: DView, xn: DView, t: usize, h: usize, eps: f32) -> Result<()> {
+        if debug_skip("norm") {
+            return Ok(());
+        }
         if self.verify.get() && t > 1 {
             for r in 0..t {
                 let xr = x.slice((r * h * 4) as u64, (h * 4) as u64)?;
@@ -2541,10 +3396,51 @@ impl Engine {
     /// Track 2 (verify step, UNTESTED): y [m, n] for m (2..8) tokens with the decode step's per-token arithmetic: NRA
     /// b4 / planar b5 through nra_mmq_quant(m) + nra_q8_gemv_mt, the int8 head through q8_i8_gemv_mt.
     fn linear_mt(&self, lin: &Linear, x: DView, y: DView, m: usize) -> Result<()> {
+        if let Weights::Quant { p, group, bits: 8, sym: true, .. } = &lin.w {
+            let tmin = q8_tc_min();
+            if tmin > 0 && m >= tmin && !self.mt_rows(m) && self.ctx.has_q8_tc() && lin.k % 64 == 0 {
+                let spec = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("batched step without its buffers".into()))?;
+                return Ok(self.ctx.q8_i8_gemm_tc(x, spec.q.view(), p.view(), y, lin.n, lin.k, *group, m)?);
+            }
+        }
+        if let Weights::Quant { p, group, bits: 4, sym, .. } = &lin.w {
+            // S3.4: an int4 head in batched decode (never the verify step: m >= ATSE_Q8_TC_MIN > 8)
+            let tmin = q8_tc_min();
+            // (large matrices only: a few rows, e.g. linear_attn.in_proj_a / b, would run as one thread block)
+            if tmin > 8 && m >= tmin && lin.n >= Q4_TC_MIN_ROWS && self.ctx.has_q4_tc() && lin.k % 64 == 0 && group % 32 == 0
+                && self.batch_mode() {
+                let spec = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("batched step without its buffers".into()))?;
+                return Ok(self.ctx.q8_i4_gemm_tc(x, spec.q.view(), p.view(), y, lin.n, lin.k, *group, *sym, m)?);
+            }
+        }
+        let mr = self.ctx.q8_mt_rows();
+        if m > mr {
+            // multi-user batches of more rows than the multi-token kernels take per launch (8; 32 since M1)
+            let (n, k) = (lin.n, lin.k);
+            let mut r0 = 0;
+            while r0 < m {
+                let mm = mr.min(m - r0);
+                let xs = x.slice((r0 * k * 4) as u64, (mm * k * 4) as u64)?;
+                let ys = y.slice((r0 * n * 4) as u64, (mm * n * 4) as u64)?;
+                self.linear_mt(lin, xs, ys, mm)?;
+                r0 += mm;
+            }
+            return Ok(());
+        }
         let ctx = &self.ctx;
         let (n, k) = (lin.n, lin.k);
         let spec = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("verify step without its buffers".into()))?;
         match &lin.w {
+            // P2: batched decode (several users, not the verify step) through the tensor cores
+            Weights::Nra { words, aux, q } if q.bits == 4 && q.kind < 8 && !self.verify.get() && self.batch_mode()
+                && m >= 2 && m <= nra_tc_max() && ctx.has_nra_tc_small() => {
+                let qb = spec.q.view();
+                ctx.mmq_actres_override(0)?;
+                let r = ctx.nra_mmq_quant(x, aux.view(), qb, m, n, k, *q)
+                    .and_then(|_| ctx.nra_tc_small(qb, words.view(), aux.view(), y, n, k, *q, 0, n, m));
+                ctx.mmq_actres_override(-1)?;
+                Ok(r?)
+            }
             Weights::Nra { words, aux, q } if (q.bits == 4 && q.kind < 8) || (q.bits == 5 && q.kind >= 8) => {
                 let qb = spec.q.view();
                 // the verify step quantizes like the decode step: plain int8 activations (no ATSE_MMQ_ACTRES layout)
@@ -2555,10 +3451,19 @@ impl Engine {
                 Ok(r?)
             }
             Weights::Quant { p, group, bits: 8, sym: true, .. } => Ok(ctx.q8_i8_gemv_mt(x, spec.q.view(), p.view(), y, n, k, *group, m)?),
-            // Hybrid (2026-12-05): any other linear (bf16 b / a, int4 RTN ...) runs once per row with the decode
-            // step's single-token path, so the verify rows stay the decode step's arithmetic
-            _ if self.hyb.is_some() => self.linear_rows(lin, x, y, m),
-            _ => Err(RuntimeError::Unsupported("verify step: every linear must be NRA b4 / planar b5 or the int8 head".into())),
+            // S3.4: int4 RTN (e.g. a 4-bit head) when the single-token path is q8_i4_gemv: weights read once
+            Weights::Quant { p, group, bits: 4, sym, .. }
+                if decode_q8() && lin.q8_ok && group % 32 == 0 && ctx.has_q8_i4_mt()
+                    && ctx.q8_i4_scratch_bytes(k).is_some_and(|need| spec.q.bytes() >= m as u64 * need)
+                    && self.work.nra_xc.as_ref().is_some_and(|b| ctx.q8_i4_scratch_bytes(k).is_some_and(|need| b.bytes() >= need))
+                    && self.small_m(lin, 1) =>
+            {
+                Ok(ctx.q8_i4_gemv_mt(x, spec.q.view(), p.view(), y, n, k, *group, *sym, m)?)
+            }
+            // any other linear (bf16, int4 RTN, VQ ...; hybrid since 2026-12-05, every architecture since 12-12 for
+            // multi-user batches) runs once per row with the decode step's single-token path, so each row keeps the
+            // decode step's arithmetic
+            _ => self.linear_rows(lin, x, y, m),
         }
     }
 
@@ -2574,8 +3479,26 @@ impl Engine {
     }
 
     fn project(&self, lins: &[Linear], x: DView, m: usize, single: &DeviceBuffer, multi: &[&DeviceBuffer]) -> Result<Vec<DView>> {
-        if self.verify.get() && m > 1 {
+        if self.mt_rows(m) {
             // Track 2 verify step: one multi-token GEMV per part (each part quantized with its own column scales)
+            if lins.len() == 1 && lins[0].parts.len() > 1 {
+                // A7 (2026-12-12): a fused group (e.g. the int8 MTP layer's q / k / v) over m rows: the multi-token GEMV
+                // into the batch logits scratch (the head writes it only later), then each part's columns out
+                let lin = &lins[0];
+                let sp = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("verify step without its buffers".into()))?;
+                let full = v(&sp.logits, m * lin.n * 4)?;
+                self.linear_mt(lin, x, full, m)?;
+                let mut row = 0;
+                let mut outs = Vec::with_capacity(lin.parts.len());
+                for (&n, b) in lin.parts.iter().zip(multi) {
+                    let y = v(b, m * n * 4)?;
+                    let src = full.slice((row * 4) as u64, full.bytes() - (row * 4) as u64)?;
+                    self.ctx.copy_2d(y, (n * 4) as u64, src, (lin.n * 4) as u64, (n * 4) as u64, m as u64)?;
+                    outs.push(y);
+                    row += n;
+                }
+                return Ok(outs);
+            }
             if lins.len() == 1 {
                 let y = v(single, m * lins[0].n * 4)?;
                 self.linear_mt(&lins[0], x, y, m)?;
@@ -2797,9 +3720,15 @@ impl Engine {
         if t == 0 || t > self.opts.prefill_chunk {
             return Err(RuntimeError::Input(format!("step of {t} tokens (chunk {})", self.opts.prefill_chunk)));
         }
-        if self.seq_len + t > self.opts.max_tokens {
+        if self.seq_len + t > self.kv_cap {
+            if self.seq_len + t <= self.opts.max_tokens {
+                return Err(RuntimeError::Input(format!(
+                    "sequence would exceed its cache of {} positions (grow_seq it first)", self.kv_cap)));
+            }
             return Err(RuntimeError::Input(format!("sequence would exceed max_tokens = {}", self.opts.max_tokens)));
         }
+        // A7: the MTP head catches up first (it uses the work buffers)
+        self.mtp_pre(tokens)?;
         let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         let pos: Vec<i32> = (self.seq_len..self.seq_len + t).map(|p| p as i32).collect();
         let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -2836,7 +3765,7 @@ impl Engine {
                     }
                     if self.hyb_kv8 {
                         if l.lin.is_none() {
-                            self.ctx.hyb_kv8_reopen(l.kc.view(), self.config.kv_heads, self.opts.max_tokens, g)?;
+                            self.ctx.hyb_kv8_reopen(l.kc.view(), self.config.kv_heads, self.kv_cap, g)?;
                         }
                         continue;
                     }
@@ -2851,7 +3780,7 @@ impl Engine {
         if graphable && self.decode_graph.is_none() {
             let ctx = self.ctx.clone();
             let captured = ctx.capture(|| {
-                self.enqueue(&ids, &pos, None, Some(self.opts.max_tokens))
+                self.enqueue(&ids, &pos, None, Some(self.kv_cap))
                     .map_err(|e| atse_cuda::CudaError { status: -2, message: e.to_string() })
             });
             match captured {
@@ -2867,6 +3796,7 @@ impl Engine {
             (Some(g), true) => g.launch()?,
             _ => self.enqueue(&ids, &pos, scoring, None)?,
         }
+        self.mtp_post(t)?;
         self.seq_len += t;
         if self.kvc8 {
             self.kvc8_closed = self.seq_len / 128 * 128;
@@ -2887,7 +3817,7 @@ impl Engine {
     /// sequence's cache / state. The norms and projections run once over all rows (one weight read for every user);
     /// the conv, delta rule, KV store and attention run per segment. One segment = the single-sequence path.
     #[allow(clippy::too_many_arguments)]
-    fn hyb_mixer(&self, l: &Layer, segs: &[SegState], x: DView, xn: DView, attn: DView, o: DView, posv: DView,
+    fn hyb_mixer(&self, li: usize, l: &Layer, segs: &[SegState], x: DView, xn: DView, attn: DView, o: DView, posv: DView,
                  pos: &[i32], t: usize, n_ctx_bound: Option<usize>) -> Result<()> {
         let c = &self.config;
         let ctx = &self.ctx;
@@ -2916,6 +3846,79 @@ impl Engine {
                     // a verify step runs the recurrent kernel (the decode step's arithmetic per token); else the
                     // backend's choice (ATSE_HYB_DELTA)
                     let mode = if self.verify.get() { 1 } else { 0 };
+                    let tab_rows = self.hyb_tab_rows.get();
+                    if !segs.is_empty() && tab_rows == segs.len() && segs.iter().all(|sg| sg.rows == 1) {
+                        // multi-user batch with the pointer table (A3, 2026-12-12): one launch each for every user
+                        let tab = self.hyb_tab.as_ref().expect("hyb_tab_rows > 0").view();
+                        let base = (li * 2 * MAX_BATCH * 8) as u64;
+                        let (tc, ts) = (tab.slice(base, (t * 8) as u64)?, tab.slice(base + (MAX_BATCH * 8) as u64, (t * 8) as u64)?);
+                        ctx.hyb_gbeta(lb, la, lin.a_log.view(), lin.dt_bias.view(), lgb, t, nv)?;
+                        ctx.hyb_conv_silu_batch(lqkv, lin.conv.view(), tc, lconv, t, cc)?;
+                        ctx.hyb_l2norm_qk(lconv, t, hy.k_heads, cc)?;
+                        ctx.hyb_delta_rule_batch(lconv, lgb, ts, rows(attn, 0, t, vd)?, t, nv, hy.k_heads, cc, hy.v_dim, vd)?;
+                        ctx.hyb_gated_norm(rows(attn, 0, t, vd)?, lz, lin.norm.view(), t, nv, hy.v_dim, vd, c.rms_eps)?;
+                        return Ok(());
+                    }
+                    if tab_rows > 0 && tab_rows < segs.len() && segs[..tab_rows].iter().all(|sg| sg.rows == 1) {
+                        // M1.4 mixed step (2026-12-12): the leading one-row segments (generating users) through the
+                        // pointer table, the remaining segments (a prompt chunk) on their own state
+                        let tb = tab_rows;
+                        let tab = self.hyb_tab.as_ref().expect("hyb_tab_rows > 0").view();
+                        let base = (li * 2 * MAX_BATCH * 8) as u64;
+                        let (tc, ts) = (tab.slice(base, (tb * 8) as u64)?, tab.slice(base + (MAX_BATCH * 8) as u64, (tb * 8) as u64)?);
+                        ctx.hyb_gbeta(lb, la, lin.a_log.view(), lin.dt_bias.view(), lgb, t, nv)?;
+                        ctx.hyb_conv_silu_batch(rows(lqkv, 0, tb, cc)?, lin.conv.view(), tc, rows(lconv, 0, tb, cc)?, tb, cc)?;
+                        let mut r0 = tb;
+                        for sg in &segs[tb..] {
+                            let n = sg.rows;
+                            let (conv_state, _) = sg.lin.ok_or_else(|| {
+                                RuntimeError::Input("hyb_mixer: linear-attention layer without a recurrent state".into())
+                            })?;
+                            ctx.hyb_conv_silu(rows(lqkv, r0, n, cc)?, lin.conv.view(), conv_state, rows(lconv, r0, n, cc)?, n, cc)?;
+                            r0 += n;
+                        }
+                        ctx.hyb_l2norm_qk(lconv, t, hy.k_heads, cc)?;
+                        ctx.hyb_delta_rule_batch(rows(lconv, 0, tb, cc)?, rows(lgb, 0, tb, 2 * nv)?, ts, rows(attn, 0, tb, vd)?,
+                                                 tb, nv, hy.k_heads, cc, hy.v_dim, vd)?;
+                        let mut r0 = tb;
+                        for sg in &segs[tb..] {
+                            let n = sg.rows;
+                            let (_, state) = sg.lin.expect("checked above");
+                            ctx.hyb_delta_rule_mode(rows(lconv, r0, n, cc)?, rows(lgb, r0, n, 2 * nv)?, state,
+                                                    rows(attn, r0, n, vd)?, n, nv, hy.k_heads, cc, hy.v_dim, vd, mode)?;
+                            r0 += n;
+                        }
+                        ctx.hyb_gated_norm(rows(attn, 0, t, vd)?, lz, lin.norm.view(), t, nv, hy.v_dim, vd, c.rms_eps)?;
+                        return Ok(());
+                    }
+                    if segs.len() > 1 {
+                        // multi-user batch (A3, 2026-12-12): only the conv and the delta rule read a user's own state;
+                        // the row-wise kernels (gate / beta, q / k L2 norm, gated norm) run once over every row
+                        ctx.hyb_gbeta(lb, la, lin.a_log.view(), lin.dt_bias.view(), lgb, t, nv)?;
+                        let mut r0 = 0;
+                        for sg in segs {
+                            let n = sg.rows;
+                            let (conv_state, _) = sg.lin.ok_or_else(|| {
+                                RuntimeError::Input("hyb_mixer: linear-attention layer without a recurrent state".into())
+                            })?;
+                            ctx.hyb_conv_silu(rows(lqkv, r0, n, cc)?, lin.conv.view(), conv_state, rows(lconv, r0, n, cc)?, n, cc)?;
+                            r0 += n;
+                        }
+                        ctx.hyb_l2norm_qk(lconv, t, hy.k_heads, cc)?;
+                        let mut r0 = 0;
+                        for sg in segs {
+                            let n = sg.rows;
+                            let (_, state) = sg.lin.expect("checked above");
+                            ctx.hyb_delta_rule_mode(rows(lconv, r0, n, cc)?, rows(lgb, r0, n, 2 * nv)?, state,
+                                                    rows(attn, r0, n, vd)?, n, nv, hy.k_heads, cc, hy.v_dim, vd, mode)?;
+                            r0 += n;
+                        }
+                        ctx.hyb_gated_norm(rows(attn, 0, t, vd)?, lz, lin.norm.view(), t, nv, hy.v_dim, vd, c.rms_eps)?;
+                        return Ok(());
+                    }
+                    if debug_skip("lin") {
+                        return Ok(());
+                    }
                     let mut r0 = 0;
                     for sg in segs {
                         let n = sg.rows;
@@ -2925,10 +3928,26 @@ impl Engine {
                         let (sqkv, sconv, sz) = (rows(lqkv, r0, n, cc)?, rows(lconv, r0, n, cc)?, rows(lz, r0, n, vd)?);
                         let (sb, sa, sgb) = (rows(lb, r0, n, nv)?, rows(la, r0, n, nv)?, rows(lgb, r0, n, 2 * nv)?);
                         let sattn = rows(attn, r0, n, vd)?;
-                        ctx.hyb_conv_silu(sqkv, lin.conv.view(), conv_state, sconv, n, cc)?;
+                        // S2: a verify step of the active sequence keeps the state after each token for rollback
+                        let snap = match &self.tok_snap {
+                            Some((cs, ss)) if self.tok_snap_on.get() && mode == 1 && segs.len() == 1 && n >= 2
+                                && n - 1 <= TOK_SNAP && li < self.layers.len() => {
+                                let (cb, sb) = ((3 * cc * 4) as u64, Context::hyb_state_bytes(nv, hy.v_dim));
+                                Some((cs.view().slice(li as u64 * TOK_SNAP as u64 * cb, (n - 1) as u64 * cb)?,
+                                      ss.view().slice(li as u64 * TOK_SNAP as u64 * sb, (n - 1) as u64 * sb)?))
+                            }
+                            _ => None,
+                        };
+                        match snap {
+                            Some((cs, _)) => ctx.hyb_conv_silu_snap(sqkv, lin.conv.view(), conv_state, sconv, n, cc, cs)?,
+                            None => ctx.hyb_conv_silu(sqkv, lin.conv.view(), conv_state, sconv, n, cc)?,
+                        }
                         ctx.hyb_l2norm_qk(sconv, n, hy.k_heads, cc)?;
                         ctx.hyb_gbeta(sb, sa, lin.a_log.view(), lin.dt_bias.view(), sgb, n, nv)?;
-                        ctx.hyb_delta_rule_mode(sconv, sgb, state, sattn, n, nv, hy.k_heads, cc, hy.v_dim, vd, mode)?;
+                        match snap {
+                            Some((_, ss)) => ctx.hyb_delta_rule_snap(sconv, sgb, state, sattn, n, nv, hy.k_heads, cc, hy.v_dim, vd, ss)?,
+                            None => ctx.hyb_delta_rule_mode(sconv, sgb, state, sattn, n, nv, hy.k_heads, cc, hy.v_dim, vd, mode)?,
+                        }
                         ctx.hyb_gated_norm(sattn, sz, lin.norm.view(), n, nv, hy.v_dim, vd, c.rms_eps)?;
                         r0 += n;
                     }
@@ -2943,8 +3962,91 @@ impl Engine {
                 })?;
                 let (qg, k, vv) = (qkv[0], qkv[1], qkv[2]);
                 let qc = v(&qw.qc, t * qd * 4)?;
-                if segs.len() == 1 {
-                    self.hyb_full_seg(l, &segs[0], qg, k, vv, qc, attn, posv, pos, t, n_ctx_bound)?;
+                if !segs.is_empty() && self.hyb_att_rows.get() == segs.len() && segs.iter().all(|sg| sg.rows == 1) {
+                    // multi-user batch through the pointer table (A3, 2026-12-12): one launch each for every user
+                    let (qn, kn) = match (&l.q_norm, &l.k_norm) {
+                        (Some(a), Some(b)) => (a.view(), b.view()),
+                        _ => return Err(RuntimeError::Unsupported("Hybrid full attention without q / k norms".into())),
+                    };
+                    let tab = self.hyb_tab.as_ref().expect("hyb_att_rows > 0").view();
+                    let base = (li * 2 * MAX_BATCH * 8) as u64;
+                    let (tk, tv) = (tab.slice(base, (t * 8) as u64)?, tab.slice(base + (MAX_BATCH * 8) as u64, (t * 8) as u64)?);
+                    let mt = self.opts.max_tokens;
+                    let kv8 = self.hyb_kv8;
+                    // each user's cache capacity (A4 paged KV)
+                    let caps = Some(self.hyb_caps.as_ref().expect("hyb_att_rows > 0").view());
+                    self.op("rope+kv_store", || {
+                        if kv8 {
+                            // 8-bit cache: rope (row-wise, k back into its f32 rows), then each user's store
+                            ctx.hyb_qk_rope_kout(qg, k, qn, kn, qc, posv, t, c.heads, c.kv_heads, c.head_dim, c.rot_dim,
+                                                 c.rms_eps, c.rope_theta)?;
+                            return Ok(ctx.hyb_kv8_store_batch(k, vv, tk, tv, posv, caps, t, c.kv_heads, mt)?);
+                        }
+                        Ok(ctx.hyb_qk_rope_kv_batch(qg, k, vv, qn, kn, qc, tk, tv, posv, caps, t, c.heads, c.kv_heads,
+                                                    c.head_dim, c.rot_dim, mt, c.rms_eps, c.rope_theta)?)
+                    })?;
+                    // graph capture fixes the launch at max_tokens (splits past a user's position return at once)
+                    let n_ctx = n_ctx_bound.unwrap_or(*pos.iter().max().expect("t >= 1") as usize + 1);
+                    let sc = self.hyb_att_scratch.as_ref().expect("hyb_att_rows > 0").view();
+                    self.op("attention", || {
+                        if kv8 {
+                            ctx.hyb_kv8_attn_decode_batch(qc, tk, tv, posv, caps, attn, sc, t, c.heads, c.kv_heads, mt, n_ctx)?;
+                        } else {
+                            ctx.hyb_attn_decode_batch(qc, tk, tv, posv, caps, attn, sc, t, c.heads, c.kv_heads, c.head_dim, mt,
+                                                      n_ctx)?;
+                        }
+                        Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, c.head_dim)?)
+                    })?;
+                } else if self.hyb_att_rows.get() > 0 && self.hyb_att_rows.get() < segs.len()
+                    && segs[..self.hyb_att_rows.get()].iter().all(|sg| sg.rows == 1) {
+                    // M1.4 mixed step (2026-12-12): generating users' rows through the pointer table, then each
+                    // remaining segment (a prompt chunk) with its own cache; the output gate once over every row
+                    let tb = self.hyb_att_rows.get();
+                    let (qn, kn) = match (&l.q_norm, &l.k_norm) {
+                        (Some(a), Some(b)) => (a.view(), b.view()),
+                        _ => return Err(RuntimeError::Unsupported("Hybrid full attention without q / k norms".into())),
+                    };
+                    let kvd = c.kv_heads * c.head_dim;
+                    let tab = self.hyb_tab.as_ref().expect("hyb_att_rows > 0").view();
+                    let base = (li * 2 * MAX_BATCH * 8) as u64;
+                    let (tk, tv) = (tab.slice(base, (tb * 8) as u64)?, tab.slice(base + (MAX_BATCH * 8) as u64, (tb * 8) as u64)?);
+                    let mt = self.opts.max_tokens;
+                    let kv8 = self.hyb_kv8;
+                    let caps = Some(self.hyb_caps.as_ref().expect("hyb_att_rows > 0").view());
+                    let (qgb, kb, vb, qcb) = (rows(qg, 0, tb, 2 * qd)?, rows(k, 0, tb, kvd)?, rows(vv, 0, tb, kvd)?, rows(qc, 0, tb, qd)?);
+                    let posb = posv.slice(0, (tb * 4) as u64)?;
+                    self.op("rope+kv_store", || {
+                        if kv8 {
+                            ctx.hyb_qk_rope_kout(qgb, kb, qn, kn, qcb, posb, tb, c.heads, c.kv_heads, c.head_dim, c.rot_dim,
+                                                 c.rms_eps, c.rope_theta)?;
+                            return Ok(ctx.hyb_kv8_store_batch(kb, vb, tk, tv, posb, caps, tb, c.kv_heads, mt)?);
+                        }
+                        Ok(ctx.hyb_qk_rope_kv_batch(qgb, kb, vb, qn, kn, qcb, tk, tv, posb, caps, tb, c.heads, c.kv_heads,
+                                                    c.head_dim, c.rot_dim, mt, c.rms_eps, c.rope_theta)?)
+                    })?;
+                    let n_ctx = *pos[..tb].iter().max().expect("tb >= 1") as usize + 1;
+                    let sc = self.hyb_att_scratch.as_ref().expect("hyb_att_rows > 0").view();
+                    let attb = rows(attn, 0, tb, qd)?;
+                    self.op("attention", || {
+                        if kv8 {
+                            ctx.hyb_kv8_attn_decode_batch(qcb, tk, tv, posb, caps, attb, sc, tb, c.heads, c.kv_heads, mt, n_ctx)?;
+                        } else {
+                            ctx.hyb_attn_decode_batch(qcb, tk, tv, posb, caps, attb, sc, tb, c.heads, c.kv_heads, c.head_dim, mt,
+                                                      n_ctx)?;
+                        }
+                        Ok(())
+                    })?;
+                    let mut r0 = tb;
+                    for sg in &segs[tb..] {
+                        let n = sg.rows;
+                        self.hyb_full_seg(l, sg, rows(qg, r0, n, 2 * qd)?, rows(k, r0, n, kvd)?, rows(vv, r0, n, kvd)?,
+                                          rows(qc, r0, n, qd)?, rows(attn, r0, n, qd)?, posv.slice((r0 * 4) as u64, (n * 4) as u64)?,
+                                          &pos[r0..r0 + n], n, None, false)?;
+                        r0 += n;
+                    }
+                    self.op("attention", || Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, c.head_dim)?))?;
+                } else if segs.len() == 1 {
+                    self.hyb_full_seg(l, &segs[0], qg, k, vv, qc, attn, posv, pos, t, n_ctx_bound, true)?;
                 } else {
                     let kvd = c.kv_heads * c.head_dim;
                     let mut r0 = 0;
@@ -2952,9 +4054,11 @@ impl Engine {
                         let n = sg.rows;
                         self.hyb_full_seg(l, sg, rows(qg, r0, n, 2 * qd)?, rows(k, r0, n, kvd)?, rows(vv, r0, n, kvd)?,
                                           rows(qc, r0, n, qd)?, rows(attn, r0, n, qd)?, posv.slice((r0 * 4) as u64, (n * 4) as u64)?,
-                                          &pos[r0..r0 + n], n, None)?;
+                                          &pos[r0..r0 + n], n, None, false)?;
                         r0 += n;
                     }
+                    // A3 (2026-12-12): the output gate is row-wise: once over every user's rows
+                    self.op("attention", || Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, c.head_dim)?))?;
                 }
             }
         }
@@ -2966,7 +4070,7 @@ impl Engine {
     /// segment's rows. A single segment over all rows is the 2026-12-10 code path unchanged.
     #[allow(clippy::too_many_arguments)]
     fn hyb_full_seg(&self, l: &Layer, sg: &SegState, qg: DView, k: DView, vv: DView, qc: DView, attn: DView, posv: DView,
-                    pos: &[i32], t: usize, n_ctx_bound: Option<usize>) -> Result<()> {
+                    pos: &[i32], t: usize, n_ctx_bound: Option<usize>, gate: bool) -> Result<()> {
         let c = &self.config;
         let ctx = &self.ctx;
         let w = &self.work;
@@ -3013,7 +4117,7 @@ impl Engine {
                     ctx.hyb_kvq_attn_prefill(qc, sg.kc, sg.vc, posv, attn, t, c.heads, c.kv_heads, mt,
                                              pos, kb, vb)?;
                 }
-                Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?)
+                if gate { ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?; } Ok(())
             })?;
             return Ok(());
         }
@@ -3021,11 +4125,11 @@ impl Engine {
         self.op("rope+kv_store", || {
             if kv8 {
                 return Ok(ctx.hyb_qk_rope_kv8(qg, k, vv, qn, kn, qc, sg.kc, sg.vc, posv, t, c.heads,
-                                              c.kv_heads, d, c.rot_dim, self.opts.max_tokens, pos, c.rms_eps,
+                                              c.kv_heads, d, c.rot_dim, sg.cap, pos, c.rms_eps,
                                               c.rope_theta)?);
             }
             Ok(ctx.hyb_qk_rope_kv(qg, k, vv, qn, kn, qc, sg.kc, sg.vc, posv, t, c.heads, c.kv_heads, d,
-                                  c.rot_dim, self.opts.max_tokens, pos, c.rms_eps, c.rope_theta)?)
+                                  c.rot_dim, sg.cap, pos, c.rms_eps, c.rope_theta)?)
         })?;
         let n_ctx = n_ctx_bound.unwrap_or(pos[t - 1] as usize + 1);
         let verify = self.verify.get();
@@ -3043,13 +4147,13 @@ impl Engine {
                     let nc = n_ctx_bound.unwrap_or(pos[s0] as usize + 1);
                     if kv8 {
                         ctx.hyb_kv8_attn_decode(qs, sg.kc, sg.vc, ps, os, w.scores.view(), c.heads,
-                                                c.kv_heads, self.opts.max_tokens, nc)?;
+                                                c.kv_heads, sg.cap, nc)?;
                     } else {
                         ctx.hyb_attn_decode(qs, sg.kc, sg.vc, ps, os, w.scores.view(), c.heads,
-                                            c.kv_heads, d, self.opts.max_tokens, nc)?;
+                                            c.kv_heads, d, sg.cap, nc)?;
                     }
                 }
-                Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?)
+                if gate { ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?; } Ok(())
             })?;
             return Ok(());
         }
@@ -3062,7 +4166,7 @@ impl Engine {
                 Some((kd, vd)) if kv8 => {
                     let nc = *pos.iter().max().expect("t >= 1") as usize + 1;
                     ctx.hyb_kv8_dequant(sg.kc, sg.vc, kd.view(), vd.view(), c.kv_heads,
-                                        self.opts.max_tokens, self.opts.max_tokens, nc)?;
+                                        sg.cap, self.opts.max_tokens, nc)?;
                     (kd.view(), vd.view())
                 }
                 _ if kv8 => return Err(RuntimeError::Unsupported("Hybrid 8-bit cache without its f16 scratch".into())),
@@ -3075,12 +4179,118 @@ impl Engine {
                 let qs = qc.slice((s0 * qd * 4) as u64, (n * qd * 4) as u64)?;
                 let os = attn.slice((s0 * qd * 4) as u64, (n * qd * 4) as u64)?;
                 let ps = posv.slice((s0 * 4) as u64, (n * 4) as u64)?;
+                // the f16 copy of the 8-bit cache has max_tokens rows per head; the f16 cache its capacity
+                let stride = if kv8 { self.opts.max_tokens } else { sg.cap };
                 ctx.attention(qs, kcv, vcv, ps, os, w.scores.view(), n, c.heads, c.kv_heads, d,
-                              self.opts.max_tokens, &pos[s0..s0 + n], n_ctx_bound, true)?;
+                              stride, &pos[s0..s0 + n], n_ctx_bound, true)?;
                 s0 += n;
             }
-            Ok(ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?)
+            if gate { ctx.hyb_attn_gate(attn, qg, t, c.heads, d)?; } Ok(())
         })?;
+        Ok(())
+    }
+
+    /// Routed MoE MLP of one layer on `xn` [t][hidden] (normalized), result in `o` [t][hidden]: the shared expert, then
+    /// router logits on the GPU, top-k on the host (one synchronous copy each way per layer), then each chosen expert
+    /// on the rows routed to it (gather, gate / up, SiLU-mul, down, weighted scatter-add into `o`).
+    fn moe_mlp(&self, l: &Layer, m: &MoeLayer, xn: DView, o: DView, t: usize) -> Result<()> {
+        let c = &self.config;
+        let mc = c.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without a MoE config".into()))?;
+        let ctx = &self.ctx;
+        let w = &self.work;
+        let mw = w.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without its scratch".into()))?;
+        let h = c.hidden;
+        if let (Some((tab, spec)), Some(scr)) = (m.dev.as_ref().filter(|_| t <= MOE_DEV_MAX && mc.softmax), mw.dev_scratch.as_ref()) {
+            // X2: shared expert -> mo; router (+ shared gate) logits; top-k and the experts on the device -> o
+            let so = v(&mw.mo, t * h * 4)?;
+            self.op("moe.shared", || {
+                let gu = self.project(&l.gate_up, xn, t, &w.gu1, &[&w.g, &w.u])?;
+                ctx.silu_mul(gu[0], gu[1], gu[0], t * mc.shared_inter, false)?;
+                self.linear(&l.down, gu[0], so, t)
+            })?;
+            let logits = v(&mw.logits, t * mc.experts * 4)?;
+            let (gl, sg) = (v(&mw.glog, t * 4)?, v(&mw.sg, t * 4)?);
+            let (iv, wv) = (v(&mw.idx, t * mc.top_k * 4)?, v(&mw.w, t * mc.top_k * 4)?);
+            self.op("moe.router", || {
+                self.linear(&m.router, xn, logits, t)?;
+                if let Some(g) = &m.sgate {
+                    self.linear(g, xn, gl, t)?;
+                }
+                Ok(ctx.moe_route(logits, m.sgate.as_ref().map(|_| gl), t, mc.experts, mc.top_k, mc.norm_topk, iv, wv,
+                                 m.sgate.as_ref().map(|_| sg))?)
+            })?;
+            return self.op("moe.experts", || {
+                Ok(ctx.moe_b4_decode(xn, tab.view(), iv, wv, t, mc.top_k, h, mc.inter, spec.clone(), scr.view(), Some(so),
+                                     m.sgate.as_ref().map(|_| sg), o)?)
+            });
+        }
+        // shared expert -> o (gated: -> mo, scaled into o after routing)
+        let so = if m.sgate.is_some() { v(&mw.mo, t * h * 4)? } else { o };
+        self.op("moe.shared", || {
+            let gu = self.project(&l.gate_up, xn, t, &w.gu1, &[&w.g, &w.u])?;
+            ctx.silu_mul(gu[0], gu[1], gu[0], t * mc.shared_inter, false)?;
+            self.linear(&l.down, gu[0], so, t)
+        })?;
+        // router logits -> host top-k
+        let logits = v(&mw.logits, t * mc.experts * 4)?;
+        self.op("moe.router", || self.linear(&m.router, xn, logits, t))?;
+        if let Some(sg) = &m.sgate {
+            // o = sigmoid(x . w_gate) * shared, as a weighted scatter of the t shared rows (indices 0..t)
+            let gl = v(&mw.glog, t * 4)?;
+            self.op("moe.router", || self.linear(sg, xn, gl, t))?;
+            let g = ctx.download_f32(gl, t)?;
+            let base = (t * mc.top_k * 4) as u64;
+            let ib: Vec<u8> = (0..t as i32).flat_map(|x| x.to_le_bytes()).collect();
+            let wb: Vec<u8> = g.iter().flat_map(|&z| (1.0 / (1.0 + (-z).exp())).to_le_bytes()).collect();
+            let iv = mw.idx.view().slice(base, (t * 4) as u64)?;
+            let wv = mw.w.view().slice(base, (t * 4) as u64)?;
+            ctx.upload_into(iv, &ib)?;
+            ctx.upload_into(wv, &wb)?;
+            self.op("moe.shared", || {
+                ctx.memset(o, 0)?;
+                Ok(ctx.scatter_add_scaled(so, iv, wv, o, t, h)?)
+            })?;
+        }
+        let lg = ctx.download_f32(logits, t * mc.experts)?;
+        let per = if mc.softmax {
+            route_softmax(&lg, mc.experts, t, mc.top_k, mc.norm_topk)
+        } else {
+            route_sigmoid(&lg, &m.corr, t, mc.top_k, mc.norm_topk, mc.scaling)
+        };
+        let (mut idx, mut wt, mut runs) = (Vec::with_capacity(t * mc.top_k), Vec::with_capacity(t * mc.top_k), Vec::new());
+        for (e, pairs) in per.iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
+            runs.push((e, idx.len(), pairs.len()));
+            for &(tok, wv) in pairs {
+                idx.push(tok);
+                wt.push(wv);
+            }
+        }
+        let ib: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let wb: Vec<u8> = wt.iter().flat_map(|x| x.to_le_bytes()).collect();
+        ctx.upload_into(v(&mw.idx, ib.len())?, &ib)?;
+        ctx.upload_into(v(&mw.w, wb.len())?, &wb)?;
+        for (e, off, n) in runs {
+            let ex = &m.experts[e];
+            let iv = mw.idx.view().slice((off * 4) as u64, (n * 4) as u64)?;
+            let wv = mw.w.view().slice((off * 4) as u64, (n * 4) as u64)?;
+            let xin = if t == 1 {
+                xn
+            } else {
+                let mx = v(&mw.mx, n * h * 4)?;
+                self.op("moe.gather", || Ok(ctx.gather_rows(xn, iv, mx, n, h)?))?;
+                mx
+            };
+            let mo = v(&mw.mo, n * h * 4)?;
+            self.op("moe.experts", || {
+                let gu = self.project(&ex.gate_up, xin, n, &w.gu1, &[&w.g, &w.u])?;
+                ctx.silu_mul(gu[0], gu[1], gu[0], n * mc.inter, false)?;
+                self.linear(&ex.down, gu[0], mo, n)
+            })?;
+            self.op("moe.scatter", || Ok(ctx.scatter_add_scaled(mo, iv, wv, o, n, h)?))?;
+        }
         Ok(())
     }
 
@@ -3114,18 +4324,18 @@ impl Engine {
         // Track 1.1 (opt-in ATSE_DECODE_ANQ=1): fused single-token prologues; the residual add after down is deferred
         // into the next layer's fused add + norm + quantization (`pending`)
         let anq = t == 1 && decode_q8() && decode_anq() && ctx.has_anq() && !Context::q8_res() && q8_res_roles().is_none()
-            && self.hyb.is_none();
+            && self.hyb.is_none() && c.moe.is_none() && !c.attn_bias;
         let mut pending: Option<DView> = None;
         let batch = self.batch_segs.borrow();
         for (li, l) in self.layers.iter().enumerate().take(debug_layers()) {
             if self.hyb.is_some() {
                 // Hybrid: linear-attention or gated full-attention mixer, then the shared MLP below
-                let one = [SegState::active(l, t)];
+                let one = [SegState::active(l, t, self.kv_cap)];
                 let segs: &[SegState] = match batch.as_ref() {
                     Some(b) => &b[li],
                     None => &one,
                 };
-                self.hyb_mixer(l, segs, x, xn, attn, o, posv, pos, t, n_ctx_bound)?;
+                self.hyb_mixer(li, l, segs, x, xn, attn, o, posv, pos, t, n_ctx_bound)?;
             } else {
                 let mut qkv = Vec::new();
                 match self.anq_parts(&l.qkv).filter(|_| anq) {
@@ -3144,10 +4354,18 @@ impl Engine {
                         })?;
                     }
                 }
+                if let Some(b) = &l.bias {
+                    let kvd = c.kv_heads * d;
+                    self.op("bias", || {
+                        ctx.add_bias(qkv[0], b[0].view(), t, qd)?;
+                        ctx.add_bias(qkv[1], b[1].view(), t, kvd)?;
+                        Ok(ctx.add_bias(qkv[2], b[2].view(), t, kvd)?)
+                    })?;
+                }
                 let (q, k, vv) = (qkv[0], qkv[1], qkv[2]);
                 let qkr = match (&l.q_norm, &l.k_norm) {
                     // ATSE_KVC8=1: single-token steps only (kvc8_qkr); multi-token steps take the separate kernels
-                    (Some(qn), Some(kn)) if decode_qkr() && ctx.has_qk_norm_rope_kv() && d % 32 == 0 && d <= 1024
+                    (Some(qn), Some(kn)) if batch.is_none() && decode_qkr() && ctx.has_qk_norm_rope_kv() && d % 32 == 0 && d <= 1024
                         && (!self.kvc8 || (t == 1 && ctx.has_kvc8_qkr())) => Some((qn, kn)),
                     _ => None,
                 };
@@ -3170,15 +4388,24 @@ impl Engine {
                         })?;
                     }
                     self.op("rope+kv_store", || {
-                        ctx.rope(q, posv, t, c.heads, d, c.rope_theta)?;
-                        ctx.rope(k, posv, t, c.kv_heads, d, c.rope_theta)?;
+                        if c.rot_dim != d {
+                            ctx.rope_partial(q, posv, t, c.heads, d, c.rot_dim, c.rope_theta)?;
+                            ctx.rope_partial(k, posv, t, c.kv_heads, d, c.rot_dim, c.rope_theta)?;
+                        } else {
+                            ctx.rope(q, posv, t, c.heads, d, c.rope_theta)?;
+                            ctx.rope(k, posv, t, c.kv_heads, d, c.rope_theta)?;
+                        }
+                        if batch.is_some() {
+                            // multi-user batch: each row is stored into its own user's cache below
+                            return Ok(());
+                        }
                         if self.kvc8 {
                             return Ok(ctx.kvc8_store(k, vv, l.kc.view(), l.vc.view(), posv, t, c.kv_heads, d, self.opts.max_tokens, pos)?);
                         }
                         Ok(ctx.kv_store(k, vv, l.kc.view(), l.vc.view(), posv, t, c.kv_heads, d, self.opts.max_tokens, pos, self.opts.kv_half)?)
                     })?;
                 }
-                if let Some(q) = kv_fq()? {
+                if let Some(q) = kv_fq()?.filter(|_| batch.is_none()) {
                     // KV compression emulation (ATSE_KV_FQ): the just-stored rows become what a compressed cache returns
                     self.op("kv_fakequant", || {
                         Ok(ctx.kv_fakequant(l.kc.view(), l.vc.view(), posv, t, c.kv_heads, d, self.opts.max_tokens, pos, &q,
@@ -3196,6 +4423,31 @@ impl Engine {
                     _ => None,
                 };
                 self.op("attention", || {
+                    if let Some(bs) = batch.as_ref() {
+                        // multi-user batched decode: one row per user, stored into and attending over that user's
+                        // cache (projections, MLP and head run once for all rows)
+                        let kvd = c.kv_heads * d;
+                        for (r, sg) in bs[li].iter().enumerate() {
+                            if sg.rows != 1 {
+                                return Err(RuntimeError::Unsupported("batched decode: one row per user".into()));
+                            }
+                            let sl = |b: DView, wd: usize| b.slice((r * wd * 4) as u64, (wd * 4) as u64);
+                            let (qs, ks, vs, os, ps) = (sl(q, qd)?, sl(k, kvd)?, sl(vv, kvd)?, sl(attn, qd)?, sl(posv, 1)?);
+                            let pr = &pos[r..r + 1];
+                            let n_ctx = pos[r] as usize + 1;
+                            if self.kvc8 {
+                                ctx.kvc8_store(ks, vs, sg.kc, sg.vc, ps, 1, c.kv_heads, d, self.opts.max_tokens, pr)?;
+                                ctx.kvc8_attention(qs, sg.kc, sg.vc, ps, os, w.scores.view(), c.heads, c.kv_heads, d,
+                                                   self.opts.max_tokens, pr, n_ctx)?;
+                            } else {
+                                ctx.kv_store(ks, vs, sg.kc, sg.vc, ps, 1, c.kv_heads, d, self.opts.max_tokens, pr,
+                                             self.opts.kv_half)?;
+                                ctx.attention(qs, sg.kc, sg.vc, ps, os, w.scores.view(), 1, c.heads, c.kv_heads, d,
+                                              self.opts.max_tokens, pr, None, self.opts.kv_half)?;
+                            }
+                        }
+                        return Ok(());
+                    }
                     // Query sub-blocks: attention is independent per query given the KV cache. The flash path (same
                     // conditions as the backend's: >= 2 queries, half KV, head_dim 128) takes all queries in one launch.
                     let verify = self.verify.get();
@@ -3258,6 +4510,14 @@ impl Engine {
                     None => self.op("linear.o", || self.linear(&l.o, attn, o, t))?,
                 }
             }
+            if let Some(m) = &l.moe {
+                // routed MoE: shared expert + top-k experts, written to o, then the residual add
+                self.op("add", || Ok(ctx.add(x, o, t * h)?))?;
+                self.op("norm", || self.norm_rows(x, l.ln2.view(), xn, t, h, c.rms_eps))?;
+                self.moe_mlp(l, m, xn, o, t)?;
+                self.op("add", || Ok(ctx.add(x, o, t * h)?))?;
+                continue;
+            }
             let gu_parts = self.anq_parts(&l.gate_up).filter(|_| anq);
             let down_parts = self.anq_parts(std::slice::from_ref(&l.down)).filter(|_| anq);
             match (gu_parts, down_parts) {
@@ -3294,6 +4554,9 @@ impl Engine {
                         self.op("add", || Ok(ctx.add(xs, os, n * h)?))?;
                         self.op("norm", || self.norm_rows(xs, l.ln2.view(), xns, n, h, c.rms_eps))?;
                         let mut act = g;
+                        if debug_skip("mlp") {
+                            continue;
+                        }
                         self.op("linear.mlp", || {
                             let gu = self.project(&l.gate_up, xns, n, &w.gu1, &[&w.g, &w.u])?;
                             act = gu[0];
@@ -3317,11 +4580,30 @@ impl Engine {
                 // Track 2 verify step / multi-user batched decode: logits and greedy argmax of every row
                 let spec = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("verify step without its buffers".into()))?;
                 self.op("norm", || self.norm_rows(x, self.final_norm.view(), xn, t, h, c.rms_eps))?;
+                // M1.4 mixed step: only the generating rows and the prompt chunk's last row need logits
+                let mh = self.mixed_head.get();
+                // P1: a prompts-only packed step has mh == 0 and its chunks' last rows in mixed_last
+                let mixed = mh > 0 || !self.mixed_last.borrow().is_empty();
+                let t = if mixed && mh < t {
+                    // each chunk's last row to row mh + j (a destination never holds a later chunk's last row)
+                    let lasts = self.mixed_last.borrow();
+                    for (j, &src) in lasts.iter().enumerate() {
+                        if src != mh + j {
+                            ctx.copy(xn.slice(((mh + j) * h * 4) as u64, (h * 4) as u64)?, xn.slice((src * h * 4) as u64, (h * 4) as u64)?)?;
+                        }
+                    }
+                    mh + lasts.len()
+                } else {
+                    t
+                };
                 let lg = spec.logits.view().slice(0, (t * c.vocab * 4) as u64)?;
                 self.op("lm_head", || match &self.head {
+                    // multi-user batch (A3, 2026-12-12): all rows in one multi-row launch (the weights are read once,
+                    // not once per user); the verify step keeps the decode step's per-row arithmetic below
+                    _ if batch.is_some() => self.head_linear(xn, lg, t),
                     Some(l) => self.linear_mt(l, xn, lg, t),
-                    None if self.hyb.is_some() => {
-                        // Hybrid tied head: the decode step's head once per row
+                    None => {
+                        // tied head: the decode step's head once per row
                         let (hh, vv) = (c.hidden, c.vocab);
                         for r in 0..t {
                             self.head_linear(xn.slice((r * hh * 4) as u64, (hh * 4) as u64)?,
@@ -3329,7 +4611,6 @@ impl Engine {
                         }
                         Ok(())
                     }
-                    None => Err(RuntimeError::Unsupported("verify step: tied heads are not supported".into())),
                 })?;
                 self.op("lm_head", || Ok(ctx.argmax(lg, spec.argmax.view(), t, c.vocab)?))?;
             }
@@ -3337,7 +4618,7 @@ impl Engine {
                 let last = x.slice(((t - 1) * h * 4) as u64, (h * 4) as u64)?;
                 let xl = xn.slice(0, (h * 4) as u64)?;
                 self.op("norm", || Ok(ctx.rmsnorm(last, self.final_norm.view(), xl, 1, h, c.rms_eps, false)?))?;
-                self.op("lm_head", || self.head_linear(xl, w.logits.view(), 1))?;
+                if !debug_skip("head") { self.op("lm_head", || self.head_linear(xl, w.logits.view(), 1))?; }
             }
         }
         Ok(())
@@ -3622,6 +4903,300 @@ impl Engine {
         Ok(())
     }
 
+    /// A7: whether the KV cache closes 8-bit groups of 128 positions (no drafts may reach a group's last position).
+    pub fn kv8_groups(&self) -> bool {
+        self.kvc8
+    }
+
+    /// A7: whether the model carries a loaded MTP head (drafts for speculative decoding).
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// A7: the MTP head over `n` rows at positions j0 .. j0 + n of the active sequence: token ids `ids` (the token
+    /// after each position) and the main model's normed hidden rows `hid` ([n][hidden]); writes its own cache at those
+    /// positions. Returns the greedy draft after the last row when `want` (the token two after its position).
+    fn mtp_rows(&self, j0: usize, ids: &[i32], hid: DView, want: bool) -> Result<Option<u32>> {
+        let m = self.mtp.as_ref().ok_or_else(|| RuntimeError::Input("no MTP head".into()))?;
+        let n = ids.len();
+        let pos: Vec<i32> = (j0..j0 + n).map(|p| p as i32).collect();
+        let l = &m.layer;
+        let seg = [SegState { rows: n, kc: l.kc.view(), vc: l.vc.view(), lin: None, cap: m.cap }];
+        if std::env::var("ATSE_MTP_DEBUG").is_ok() {
+            eprintln!("mtp_rows j0 {j0} n {n} cap {} kv_cap {} kc {} bytes {}", m.cap, self.kv_cap, l.kc.view().ptr(), l.kc.bytes());
+        }
+        let want_rows: Vec<usize> = if want { vec![n - 1] } else { Vec::new() };
+        Ok(self.mtp_pass(m, ids, &pos, hid, &seg, &want_rows)?.first().copied())
+    }
+
+    /// A7: one MTP pass over row segments (one per sequence, each with its own MTP cache): ids / pos / hid per row.
+    /// Returns the greedy draft after each row in `want`; `oh` gets the last row's output (for a chained draft).
+    fn mtp_pass(&self, m: &Mtp, ids: &[i32], pos: &[i32], hid: DView, segs: &[SegState], want: &[usize]) -> Result<Vec<u32>> {
+        // up to MAX_BATCH rows (draft rounds, batched catch-up) take the verify step's multi-token q8 GEMVs, not the
+        // prompt path
+        let n = ids.len();
+        let prev = self.verify.replace(n > 1 && n <= MAX_BATCH && self.ctx.has_q8_mt());
+        if std::env::var("ATSE_MTP_DEBUG").is_ok() {
+            eprintln!("mtp_pass n {n} pos {:?} segs {:?}", pos, segs.iter().map(|g| (g.rows, g.cap, g.kc.ptr() % 16, g.vc.ptr() % 16, g.kc.bytes())).collect::<Vec<_>>());
+        }
+        let (tr, ar) = (self.hyb_tab_rows.replace(0), self.hyb_att_rows.replace(0));
+        let r = self.mtp_pass_in(m, ids, pos, hid, segs, want);
+        if let Err(e) = &r {
+            if std::env::var("ATSE_MTP_DEBUG").is_ok() { eprintln!("mtp_pass error {e}"); }
+        }
+        self.hyb_tab_rows.set(tr);
+        self.hyb_att_rows.set(ar);
+        self.verify.set(prev);
+        r
+    }
+
+    fn mtp_pass_in(&self, m: &Mtp, ids: &[i32], pos: &[i32], hid: DView, segs: &[SegState], want: &[usize])
+        -> Result<Vec<u32>> {
+        let c = &self.config;
+        let ctx = &self.ctx;
+        let w = &self.work;
+        let n = ids.len();
+        let (h, i) = (c.hidden, c.intermediate);
+        let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        w.ids.upload(&as_bytes(ids))?;
+        w.pos.upload(&as_bytes(pos))?;
+        let x = v(&w.x, n * h * 4)?;
+        let xn = v(&w.xn, n * h * 4)?;
+        let aw = (c.heads * c.head_dim).max(c.hybrid.as_ref().map_or(0, |hy| hy.v_heads * hy.v_dim));
+        let attn = v(&w.attn, n * aw * 4)?;
+        let o = v(&w.o, n * h * 4)?;
+        let posv = v(&w.pos, n * 4)?;
+        let idv = v(&w.ids, n * 4)?;
+        if let Some(eq) = &self.embed_q {
+            let Weights::Quant { p, group, bits, sym, .. } = &eq.w else {
+                return Err(RuntimeError::Unsupported("quantized embedding: not an RTN table".into()));
+            };
+            ctx.embed_quant(p.view(), idv, x, n, c.vocab, h, *bits, *group, *sym, ids)?;
+        } else if let Some(e) = &self.embed {
+            ctx.embedding(e.view(), idv, x, n, h, c.vocab, ids)?;
+        } else {
+            return Err(RuntimeError::Unsupported("MTP head without the device embedding".into()));
+        }
+        let cat = v(&m.cat, n * 2 * h * 4)?;
+        let (rp, cp) = ((h * 4) as u64, (2 * h * 4) as u64);
+        ctx.rmsnorm(x, m.pre_e.view(), xn, n, h, c.rms_eps, false)?;
+        ctx.copy_2d(cat, cp, xn, rp, rp, n as u64)?;
+        ctx.rmsnorm(hid, m.pre_h.view(), xn, n, h, c.rms_eps, false)?;
+        ctx.copy_2d(cat.slice(rp, cat.bytes() - rp)?, cp, xn, rp, rp, n as u64)?;
+        self.linear(&m.fc, cat, x, n)?;
+        let l = &m.layer;
+        self.hyb_mixer(usize::MAX, l, segs, x, xn, attn, o, posv, pos, n, None)?;
+        ctx.add(x, o, n * h)?;
+        self.norm_rows(x, l.ln2.view(), xn, n, h, c.rms_eps)?;
+        let gu = self.project(&l.gate_up, xn, n, &w.gu1, &[&w.g, &w.u])?;
+        ctx.silu_mul(gu[0], gu[1], gu[0], n * i, false)?;
+        self.linear(&l.down, gu[0], o, n)?;
+        ctx.add(x, o, n * h)?;
+        let last = x.slice(((n - 1) * h * 4) as u64, rp)?;
+        ctx.rmsnorm(last, m.norm.view(), m.oh.view(), 1, h, c.rms_eps, false)?;
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        // the wanted rows' outputs (after the MTP norm) side by side, then the model's head over them
+        let nw = want.len();
+        for (k, &r) in want.iter().enumerate() {
+            let xr = x.slice((r * h * 4) as u64, rp)?;
+            ctx.rmsnorm(xr, m.norm.view(), xn.slice((k * h * 4) as u64, rp)?, 1, h, c.rms_eps, false)?;
+        }
+        let xw = xn.slice(0, (nw * h * 4) as u64)?;
+        if let Some(dh) = &self.draft_head {
+            // S2: draft head over the frequency-ranked subset; the argmax index maps back to a token id
+            let nd = dh.n;
+            let lg = m.logits.view().slice(0, (nw * nd * 4) as u64)?;
+            self.linear(dh, xw, lg, nw)?;
+            let am = m.am.view().slice(0, (nw * 4) as u64)?;
+            ctx.argmax(lg, am, nw, nd)?;
+            return Ok(ctx.download_i32(am, nw)?.into_iter().map(|x| self.draft_ids[x as usize]).collect());
+        }
+        let lg = m.logits.view().slice(0, (nw * c.vocab * 4) as u64)?;
+        self.head_linear(xw, lg, nw)?;
+        let am = m.am.view().slice(0, (nw * 4) as u64)?;
+        ctx.argmax(lg, am, nw, c.vocab)?;
+        Ok(ctx.download_i32(am, nw)?.into_iter().map(|x| x as u32).collect())
+    }
+
+    /// S2 (2026-12-12): the MTP drafter scores only `ids` (e.g. the most frequent tokens, FR-Spec): their rows of the
+    /// int8 head are copied into a smaller draft head. Drafts outside the set are never proposed (fewer accepted
+    /// drafts, never a different output: verification uses the full head). Empty `ids`: the full head again.
+    /// Returns the draft vocabulary size. Models with an untied int8 (symmetric) head only.
+    pub fn set_draft_vocab(&mut self, ids: &[u32]) -> Result<usize> {
+        if ids.is_empty() {
+            self.draft_head = None;
+            self.draft_ids.clear();
+            return Ok(0);
+        }
+        let (vocab, k) = (self.config.vocab, self.config.hidden);
+        // S3.4: int8 (symmetric) or int4 (asymmetric too) head rows; layout codes, scales f16 [, mins f16]
+        let Some(Linear { w: Weights::Quant { p, group, bits, sym, fused_ok }, n, .. }) = &self.head else {
+            return Err(RuntimeError::Unsupported("set_draft_vocab: needs an untied int8 / int4 head".into()));
+        };
+        let (bits, sym) = (*bits, *sym);
+        if !(bits == 8 && sym) && bits != 4 {
+            return Err(RuntimeError::Unsupported("set_draft_vocab: needs an untied int8 / int4 head".into()));
+        }
+        if *n != vocab {
+            return Err(RuntimeError::Unsupported("set_draft_vocab: head rows differ from the vocabulary".into()));
+        }
+        let mut sel: Vec<u32> = ids.iter().copied().filter(|&t| (t as usize) < vocab).collect();
+        sel.sort_unstable();
+        sel.dedup();
+        let nd = sel.len();
+        let g = if *group == 0 { k } else { *group };
+        let groups = k / g;
+        let rq = (k * bits as usize / 8) as u64; // code bytes per row
+        let rs = (groups * 2) as u64;
+        let (qb, sb) = (nd as u64 * rq, nd as u64 * rs);
+        let nmin = if sym { 0 } else { sb };
+        let buf = self.ctx.alloc(qb + sb + nmin)?;
+        let (src_q, src_s) = (0u64, vocab as u64 * rq);
+        let src_m = src_s + vocab as u64 * rs;
+        // copy runs of consecutive ids at once
+        let mut j = 0;
+        while j < nd {
+            let mut e = j + 1;
+            while e < nd && sel[e] == sel[e - 1] + 1 {
+                e += 1;
+            }
+            let (r0, len) = (sel[j] as u64, (e - j) as u64);
+            let pv = p.view();
+            self.ctx.copy(buf.view().slice(j as u64 * rq, len * rq)?, pv.slice(src_q + r0 * rq, len * rq)?)?;
+            self.ctx.copy(buf.view().slice(qb + j as u64 * rs, len * rs)?, pv.slice(src_s + r0 * rs, len * rs)?)?;
+            if !sym {
+                self.ctx.copy(buf.view().slice(qb + sb + j as u64 * rs, len * rs)?, pv.slice(src_m + r0 * rs, len * rs)?)?;
+            }
+            j = e;
+        }
+        let fused_ok = *fused_ok;
+        let group = *group;
+        self.draft_head = Some(Linear { w: Weights::Quant { p: buf, group, bits, sym, fused_ok }, n: nd, k, parts: vec![nd],
+                                        q8_ok: true, res_on: false, mmq_res_on: false, mmq_actres_on: false, table_exact: false });
+        self.draft_ids = sel;
+        Ok(nd)
+    }
+
+    /// A7: rows the MTP can run in one pass (the work buffers' rows; the MLP tile when set).
+    fn mtp_piece(&self) -> usize {
+        self.mlp_tile.unwrap_or(self.opts.prefill_chunk).min(self.opts.prefill_chunk)
+    }
+
+    /// A7: run the MTP head over positions [len, upto) (their hidden rows and next tokens must be known: positions up to
+    /// `upto` in the token ring, hidden rows in [lo, hi)); returns the draft after the last row when `want`.
+    fn mtp_catch_up(&mut self, upto: usize, want: bool) -> Result<Option<u32>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        self.ensure_spec()?;
+        let Some(m) = self.mtp.as_ref() else { return Ok(None) };
+        let (ring, h) = (m.ring, self.config.hidden);
+        let j0 = m.len.max(m.lo).min(upto);
+        if upto > m.hi {
+            return Err(RuntimeError::Input(format!("MTP catch-up to {upto} past the kept hidden rows (< {})", m.hi)));
+        }
+        let piece = self.mtp_piece();
+        let mut j = j0;
+        let mut out = None;
+        while j < upto {
+            // contiguous in the ring, at most one pass
+            let r = j % ring;
+            let n = (upto - j).min(ring - r).min(piece);
+            let m = self.mtp.as_ref().expect("checked");
+            let ids: Vec<i32> = (j..j + n).map(|p| m.tok[(p + 1) % ring] as i32).collect();
+            let hid = m.hid.view().slice((r * h * 4) as u64, (n * h * 4) as u64)?;
+            out = self.mtp_rows(j, &ids, hid, want && j + n == upto)?;
+            j += n;
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            m.len = upto.max(m.len.min(upto));
+        }
+        Ok(out)
+    }
+
+    /// A7: before a step / verify step of `tokens` at seq_len: note the tokens, run the head over the positions it has
+    /// not seen whose hidden rows are kept (it then never falls behind the ring).
+    fn mtp_pre(&mut self, tokens: &[u32]) -> Result<()> {
+        let a = self.seq_len;
+        let Some(m) = self.mtp.as_mut().filter(|m| m.track) else { return Ok(()) };
+        let ring = m.ring;
+        // a cut-back: cache rows past `a` are stale
+        m.len = m.len.min(a);
+        m.tok[a % ring] = tokens[0];
+        if m.hi < a || m.lo > a {
+            m.lo = a;
+            m.hi = a;
+            m.len = m.len.max(a);
+        } else {
+            m.hi = m.hi.min(a);
+            self.mtp_catch_up(a, false)?;
+        }
+        // the other tokens only after the catch-up (they may take ring slots of the rows it read)
+        let m = self.mtp.as_mut().expect("checked");
+        for (k, &t) in tokens.iter().enumerate().skip(1) {
+            m.tok[(a + k) % ring] = t;
+        }
+        Ok(())
+    }
+
+    /// A7: after a step / verify step of `t` tokens at seq_len (not yet advanced): keep their final-normed hidden rows.
+    fn mtp_post(&mut self, t: usize) -> Result<()> {
+        let a = self.seq_len;
+        let Some(m) = self.mtp.as_ref().filter(|m| m.track) else { return Ok(()) };
+        let (ring, h) = (m.ring, self.config.hidden);
+        let x = self.work.x.view();
+        let mut k = 0;
+        while k < t {
+            let r = (a + k) % ring;
+            let n = (t - k).min(ring - r);
+            let src = x.slice((k * h * 4) as u64, (n * h * 4) as u64)?;
+            let dst = m.hid.view().slice((r * h * 4) as u64, (n * h * 4) as u64)?;
+            self.ctx.rmsnorm(src, self.final_norm.view(), dst, n, h, self.config.rms_eps, false)?;
+            k += n;
+        }
+        let m = self.mtp.as_mut().expect("checked");
+        m.hi = a + t;
+        m.lo = m.lo.max((a + t).saturating_sub(ring - 1));
+        Ok(())
+    }
+
+    /// A7: up to `k` MTP drafts after `next` (the token after the cache, not in it yet): the head catches up to the
+    /// cache end, then chains on its own output.
+    pub fn mtp_draft(&mut self, next: u32, k: usize) -> Result<Vec<u32>> {
+        let a = self.seq_len;
+        let Some(m) = self.mtp.as_mut() else { return Ok(Vec::new()) };
+        if a == 0 || m.hi != a || m.lo >= a {
+            return Ok(Vec::new());
+        }
+        let ring = m.ring;
+        m.tok[a % ring] = next;
+        let mut d = match self.mtp_catch_up(a, true)? {
+            Some(d) => d,
+            None => return Ok(Vec::new()),
+        };
+        let mut out = vec![d];
+        while out.len() < k && a + out.len() < self.opts.max_tokens {
+            let m = self.mtp.as_ref().expect("checked");
+            let oh = m.oh.view();
+            // the chained row reads oh and writes oh (after its last use): copy it into the cat-free scratch first
+            let tmp = v(&self.work.o, self.config.hidden * 4)?;
+            self.ctx.copy(tmp, oh)?;
+            match self.mtp_rows(a + out.len() - 1, &[d as i32], tmp, true)? {
+                Some(n) => {
+                    d = n;
+                    out.push(d);
+                }
+                None => break,
+            }
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            m.drafted += out.len();
+        }
+        Ok(out)
+    }
+
     /// Speculative decoding on hybrid models is allowed (ATSE_HYB_SPEC=1); always true for other architectures.
     fn spec_arch_ok(&self) -> bool {
         self.hyb.is_none() || hyb_spec_env()
@@ -3658,6 +5233,48 @@ impl Engine {
         }
         self.spec_restore()?;
         self.refeed(&inp[..n])
+    }
+
+    /// S2: the per-token snapshot buffers (hybrid models with the snapshot kernels; ATSE_SPEC_SNAP=0 off).
+    fn ensure_tok_snap(&mut self) -> Result<bool> {
+        if self.tok_snap.is_some() {
+            return Ok(true);
+        }
+        let Some(hy) = self.config.hybrid.as_ref() else { return Ok(false) };
+        if !spec_snap_env() || !self.ctx.has_hyb_snap() || self.hyb.is_none() {
+            return Ok(false);
+        }
+        let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
+        let nl = self.layers.len() as u64;
+        let cs = self.ctx.alloc(nl * TOK_SNAP as u64 * (3 * cc * 4) as u64)?;
+        let ss = self.ctx.alloc(nl * TOK_SNAP as u64 * Context::hyb_state_bytes(hy.v_heads, hy.v_dim))?;
+        self.tok_snap = Some((cs, ss));
+        Ok(true)
+    }
+
+    /// S2: after a verify step of `t` tokens at `p0` written with snapshots, keep its first `n`: all kept, or the
+    /// states after token n - 1 copied back from the snapshots (what re-feeding the kept tokens would compute).
+    fn snap_settle(&mut self, p0: usize, t: usize, n: usize) -> Result<()> {
+        if n < t {
+            let hy = self.config.hybrid.as_ref().expect("snapshots need a hybrid model");
+            let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
+            let (cb, sb) = ((3 * cc * 4) as u64, Context::hyb_state_bytes(hy.v_heads, hy.v_dim));
+            let (cs, ss) = self.tok_snap.as_ref().expect("snapshots written");
+            for (li, l) in self.layers.iter().enumerate() {
+                if let Some(x) = &l.lin {
+                    let j = (li * TOK_SNAP + n - 1) as u64;
+                    self.ctx.copy(x.conv_state.view(), cs.view().slice(j * cb, cb)?)?;
+                    self.ctx.copy(x.state.view(), ss.view().slice(j * sb, sb)?)?;
+                }
+            }
+        }
+        self.accept(n)?;
+        // MTP: hidden rows up to the kept tokens stay valid (the verify step wrote them); nothing past them
+        if let Some(m) = self.mtp.as_mut() {
+            m.hi = m.hi.min(p0 + n);
+            m.len = m.len.min(p0 + n);
+        }
+        Ok(())
     }
 
     /// Feed `toks` (1..8) with the decode step's per-token arithmetic.
@@ -3700,13 +5317,14 @@ impl Engine {
             return Err(RuntimeError::Input(format!("verify step of {t} tokens (2..8)")));
         }
         self.validate(tokens)?;
-        if self.seq_len + t > self.opts.max_tokens || t > self.opts.prefill_chunk {
+        if self.seq_len + t > self.kv_cap || t > self.opts.prefill_chunk {
             return Err(RuntimeError::Input("verify step would exceed max_tokens".into()));
         }
         if !self.ctx.has_q8_mt() {
             return Err(RuntimeError::Unsupported("verify step: the CUDA backend has no multi-token q8 GEMV".into()));
         }
         self.ensure_spec()?;
+        self.mtp_pre(tokens)?;
         let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         let pos: Vec<i32> = (self.seq_len..self.seq_len + t).map(|p| p as i32).collect();
         let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -3718,6 +5336,7 @@ impl Engine {
         let r = self.verify_run(&ids, &pos, t);
         self.verify.set(false);
         r?;
+        self.mtp_post(t)?;
         let spec = self.spec.as_ref().expect("allocated above");
         Ok(self.ctx.download_i32(spec.argmax.view(), t)?.into_iter().map(|x| x as u32).collect())
     }
@@ -3726,42 +5345,269 @@ impl Engine {
     fn ensure_spec(&mut self) -> Result<()> {
         if self.spec.is_none() {
             let widest = self.layers.iter().flat_map(|l| [l.down.k, l.o.k]).max().unwrap_or(0).max(self.config.hidden);
-            let qbytes = 2 * 8 * (widest + widest / 8 + 64);
+            let qbytes = 2 * MAX_BATCH * (widest + widest / 8 + 64);
             self.spec = Some(SpecBufs {
                 q: self.ctx.alloc(qbytes as u64)?,
-                logits: self.ctx.alloc((8 * self.config.vocab * 4) as u64)?,
-                argmax: self.ctx.alloc(8 * 4)?,
+                logits: self.ctx.alloc((MAX_BATCH * self.config.vocab * 4) as u64)?,
+                argmax: self.ctx.alloc((MAX_BATCH * 4) as u64)?,
             });
         }
         Ok(())
     }
 
-    /// Multi-user step 3 (docs/SERVING_PLAN.md, 2026-12-11; first version): one greedy decode step for up to 8
+    /// Multi-user step 3 (2026-12-11; first version): one greedy decode step for up to 8
     /// sequences at once. `tokens[i]` is the next input token of `seqs[i]`; returns each sequence's next token. The
     /// norms, projections, MLP and head run once over all rows (the weights are read once for every user); the conv,
     /// delta rule, KV store and attention run per sequence on its own state. Hybrid models only; eager launches
     /// (no CUDA graph yet); every sequence must hold a prompt already (prefill it while it is the active sequence).
     /// The engine's active sequence is not touched.
     pub fn decode_batch(&mut self, seqs: &mut [&mut SeqState], tokens: &[u32]) -> Result<Vec<u32>> {
+        self.decode_batch_run(seqs, tokens)?;
         let b = seqs.len();
-        if b == 0 || b != tokens.len() || b > 8 || b > self.opts.prefill_chunk {
-            return Err(RuntimeError::Input(format!("decode_batch: {b} sequences for {} tokens (1..8)", tokens.len())));
+        let spec = self.spec.as_ref().expect("allocated by decode_batch_run");
+        if b == 1 {
+            // one row takes the decode step's head (logits of the last row into work.logits)
+            self.ctx.argmax(self.work.logits.view(), spec.argmax.view(), 1, self.config.vocab)?;
         }
-        if self.hyb.is_none() {
-            return Err(RuntimeError::Unsupported("decode_batch: hybrid models only (first version)".into()));
+        Ok(self.ctx.download_i32(spec.argmax.view(), b)?.into_iter().map(|x| x as u32).collect())
+    }
+
+    /// [`Engine::decode_batch`] with each sequence's own sampling (`samplers[i]` for `seqs[i]`: temperature, top-k /
+    /// top-p / min-p, presence penalty, DRY). Greedy rows take the GPU argmax; the others download their logits row.
+    pub fn decode_batch_sample(&mut self, seqs: &mut [&mut SeqState], tokens: &[u32], samplers: &mut [&mut BatchSampler])
+        -> Result<Vec<u32>> {
+        if samplers.len() != seqs.len() {
+            return Err(RuntimeError::Input("decode_batch_sample: one sampler per sequence".into()));
+        }
+        self.decode_batch_run(seqs, tokens)?;
+        let b = seqs.len();
+        let vocab = self.config.vocab;
+        let spec = self.spec.as_ref().expect("allocated by decode_batch_run");
+        let rows = if b == 1 { self.work.logits.view() } else { spec.logits.view() };
+        self.ctx.argmax(rows, spec.argmax.view(), b, vocab)?;
+        let am = self.ctx.download_i32(spec.argmax.view(), b)?;
+        let mut out = Vec::with_capacity(b);
+        for (r, sp) in samplers.iter_mut().enumerate() {
+            let tok = if sp.0.gpu() {
+                am[r] as u32
+            } else {
+                let row = rows.slice((r * vocab * 4) as u64, (vocab * 4) as u64)?;
+                let mut lg = self.ctx.download_f32(row, vocab)?;
+                sp.0.sample_host(&mut lg)
+            };
+            sp.0.note_if_gpu(tok);
+            out.push(tok);
+        }
+        Ok(out)
+    }
+
+    /// M1.4 (2026-12-12): one step that both decodes one token for each of `seqs` (as
+    /// [`Engine::decode_batch_sample`]) and reads `chunk`, the next piece of a prompt, into `pseq`: the projections, MLP
+    /// and head run once over every row, so the prompt rides along the generating users' weight reads instead of
+    /// stopping them. Returns the sampled tokens of `seqs` and, with `want_last`, the logits after the chunk's last
+    /// token. Hybrid models with the batched kernels only; eager launches (no CUDA graph).
+    pub fn decode_batch_mixed(&mut self, seqs: &mut [&mut SeqState], tokens: &[u32], samplers: &mut [&mut BatchSampler],
+                              prompts: &mut [(&mut SeqState, &[u32], bool)]) -> Result<(Vec<u32>, Vec<Option<Vec<f32>>>)> {
+        let b = seqs.len();
+        let n: usize = prompts.iter().map(|p| p.1.len()).sum();
+        let np = prompts.len();
+        if b != tokens.len() || samplers.len() != b || np == 0 || prompts.iter().any(|p| p.1.is_empty())
+            || b + np > MAX_BATCH || b + n > self.opts.prefill_chunk {
+            return Err(RuntimeError::Input(format!(
+                "decode_batch_mixed: {b} sequences, {n} prompt tokens (1..{} rows in all, under {MAX_BATCH} sequences)",
+                self.opts.prefill_chunk)));
+        }
+        if !(self.hyb.is_some() && self.ctx.has_hyb_batch() && hyb_batch_kernels() && !self.verify.get()) {
+            return Err(RuntimeError::Unsupported("decode_batch_mixed: hybrid models with the batched kernels".into()));
+        }
+        self.validate(tokens)?;
+        for p in prompts.iter() {
+            self.validate(p.1)?;
+        }
+        for (i, s) in seqs.iter().enumerate() {
+            if !self.seq_shape_ok(s) || s.seq_len == 0 || s.seq_len + 1 > s.cap || (self.kvc8 && s.seq_len < s.kvc8_closed) {
+                return Err(RuntimeError::Input(format!("decode_batch_mixed: sequence {i} cannot take a step")));
+            }
+        }
+        for (pseq, chunk, _) in prompts.iter() {
+            if !self.seq_shape_ok(pseq) || pseq.seq_len + chunk.len() > pseq.cap || (self.kvc8 && pseq.seq_len < pseq.kvc8_closed) {
+                return Err(RuntimeError::Input("decode_batch_mixed: a prompt's sequence cannot take its chunk".into()));
+            }
+        }
+        self.ensure_spec()?;
+        for (pseq, _, _) in prompts.iter() {
+            if pseq.seq_len == 0 {
+                // a new prompt starts from zero conv and delta-rule states (as Engine::step)
+                for (c, st) in pseq.lin.iter().flatten() {
+                    self.ctx.memset(c.view(), 0)?;
+                    self.ctx.memset(st.view(), 0)?;
+                }
+            }
+        }
+        let mut ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+        let mut pos: Vec<i32> = seqs.iter().map(|s| s.seq_len as i32).collect();
+        let mut lasts = Vec::with_capacity(np);
+        for (pseq, chunk, _) in prompts.iter() {
+            ids.extend(chunk.iter().map(|&x| x as i32));
+            pos.extend((0..chunk.len()).map(|j| (pseq.seq_len + j) as i32));
+            lasts.push(ids.len() - 1);
+        }
+        let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        self.gather_host_embed(&ids)?;
+        self.work.ids.upload(&as_bytes(&ids))?;
+        self.work.pos.upload(&as_bytes(&pos))?;
+        self.upload_host_embed(&ids)?;
+        let per_layer: Vec<Vec<SegState>> = (0..self.layers.len())
+            .map(|li| {
+                let mut v: Vec<SegState> = seqs.iter()
+                    .map(|s| SegState { rows: 1, cap: s.cap, kc: s.kv[li].0.view(), vc: s.kv[li].1.view(),
+                                        lin: s.lin[li].as_ref().map(|(c, r)| (c.view(), r.view())) })
+                    .collect();
+                for (pseq, chunk, _) in prompts.iter() {
+                    v.push(SegState { rows: chunk.len(), cap: pseq.cap, kc: pseq.kv[li].0.view(), vc: pseq.kv[li].1.view(),
+                                      lin: pseq.lin[li].as_ref().map(|(c, r)| (c.view(), r.view())) });
+                }
+                v
+            })
+            .collect();
+        if self.hyb_tab.is_none() {
+            self.hyb_tab = Some(self.ctx.alloc((self.layers.len() * 2 * MAX_BATCH * 8) as u64)?);
+        }
+        let mut tab = vec![0u64; self.layers.len() * 2 * MAX_BATCH];
+        for (li, layer) in per_layer.iter().enumerate() {
+            for (r, sg) in layer.iter().take(b).enumerate() {
+                let (a, bb) = match sg.lin {
+                    Some((c, st)) => (c.ptr(), st.ptr()),
+                    None => (sg.kc.ptr(), sg.vc.ptr()),
+                };
+                tab[li * 2 * MAX_BATCH + r] = a;
+                tab[li * 2 * MAX_BATCH + MAX_BATCH + r] = bb;
+            }
+        }
+        let bytes: Vec<u8> = tab.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.hyb_tab.as_ref().expect("allocated above").upload(&bytes)?;
+        if self.hyb_caps.is_none() {
+            self.hyb_caps = Some(self.ctx.alloc((MAX_BATCH * 4) as u64)?);
+        }
+        let mut caps = vec![0i32; MAX_BATCH];
+        for (r, sq) in seqs.iter().enumerate() {
+            caps[r] = sq.cap as i32;
+        }
+        self.hyb_caps.as_ref().expect("allocated above").upload(&as_bytes(&caps))?;
+        let att = self.hyb_kvq.is_none() && self.config.head_dim == 256
+            && if self.hyb_kv8 { self.ctx.has_hyb_kv8_batch() } else { self.ctx.has_hyb_attn_batch() };
+        // P1 (2026-12-13): no generating rows (prompt chunks only, Engine::prefill_batch): every segment runs the
+        // prompt path, so the decode rows' batched attention is not needed
+        let mut att_ok = b == 0;
+        if att && b > 0 {
+            let n_ctx = *pos[..b].iter().max().expect("b >= 1") as usize + 1;
+            if let (Some(per), Some(per_full)) = (self.ctx.hyb_attn_decode_scratch_bytes(self.config.heads, n_ctx),
+                                                  self.ctx.hyb_attn_decode_scratch_bytes(self.config.heads, self.opts.max_tokens)) {
+                let need = per * b as u64;
+                if self.hyb_att_scratch.as_ref().is_none_or(|s| s.bytes() < need) {
+                    self.hyb_att_scratch = None;
+                    self.hyb_att_scratch = Some(self.ctx.alloc((per_full * b as u64).max(need))?);
+                    self.batch_graphs.clear();
+                }
+                att_ok = true;
+            }
+        }
+        if !att_ok {
+            return Err(RuntimeError::Unsupported("decode_batch_mixed: no batched attention kernels for this model".into()));
+        }
+        self.hyb_tab_rows.set(b);
+        self.hyb_att_rows.set(b);
+        self.mixed_head.set(b);
+        *self.mixed_last.borrow_mut() = lasts;
+        *self.batch_segs.borrow_mut() = Some(per_layer);
+        let r = self.enqueue(&ids, &pos, None, None);
+        *self.batch_segs.borrow_mut() = None;
+        self.hyb_tab_rows.set(0);
+        self.hyb_att_rows.set(0);
+        self.mixed_head.set(0);
+        self.mixed_last.borrow_mut().clear();
+        r?;
+        for s in seqs.iter_mut() {
+            s.seq_len += 1;
+            if self.kvc8 {
+                s.kvc8_closed = s.seq_len / 128 * 128;
+            }
+        }
+        for (pseq, chunk, _) in prompts.iter_mut() {
+            pseq.seq_len += chunk.len();
+            if self.kvc8 {
+                pseq.kvc8_closed = pseq.seq_len / 128 * 128;
+            }
+        }
+        let vocab = self.config.vocab;
+        let spec = self.spec.as_ref().expect("ensure_spec above");
+        let rows = spec.logits.view();
+        let am = if b > 0 {
+            self.ctx.argmax(rows, spec.argmax.view(), b, vocab)?;
+            self.ctx.download_i32(spec.argmax.view(), b)?
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(b);
+        for (r, sp) in samplers.iter_mut().enumerate() {
+            let tok = if sp.0.gpu() {
+                am[r] as u32
+            } else {
+                let mut lg = self.ctx.download_f32(rows.slice((r * vocab * 4) as u64, (vocab * 4) as u64)?, vocab)?;
+                sp.0.sample_host(&mut lg)
+            };
+            sp.0.note_if_gpu(tok);
+            out.push(tok);
+        }
+        let mut last = Vec::with_capacity(np);
+        for (j, (_, _, want)) in prompts.iter().enumerate() {
+            last.push(if *want {
+                Some(self.ctx.download_f32(rows.slice(((b + j) * vocab * 4) as u64, (vocab * 4) as u64)?, vocab)?)
+            } else {
+                None
+            });
+        }
+        Ok((out, last))
+    }
+
+    /// P1 (2026-12-13): whether [`Engine::prefill_batch`] (and the mixed step) can run on this model and backend.
+    pub fn can_prefill_batch(&self) -> bool {
+        self.hyb.is_some() && self.ctx.has_hyb_batch() && hyb_batch_kernels() && !self.verify.get()
+    }
+
+    /// P1 (2026-12-13): read the next chunk of several prompts in one pass, as vLLM / SGLang chunked prefill packs the
+    /// waiting prompts of a step together: `prompts[i] = (sequence, chunk, want logits after its last token)`. The
+    /// projections, MLP and head run once over all rows (one weight read for every user instead of one pass per
+    /// user); the linear-attention and attention parts run per sequence on its own state. Hybrid models with the
+    /// batched kernels ([`Engine::can_prefill_batch`]); at most MAX_BATCH prompts and prefill_chunk tokens in all.
+    pub fn prefill_batch(&mut self, prompts: &mut [(&mut SeqState, &[u32], bool)]) -> Result<Vec<Option<Vec<f32>>>> {
+        // (one row in all would take the single-token head, which writes work.logits)
+        if prompts.iter().map(|p| p.1.len()).sum::<usize>() < 2 {
+            return Err(RuntimeError::Input("prefill_batch: at least 2 prompt tokens in all".into()));
+        }
+        let (_, last) = self.decode_batch_mixed(&mut [], &[], &mut [], prompts)?;
+        Ok(last)
+    }
+
+    /// The batched step itself: logits of row i (sequence i) in `spec.logits` (b > 1) or `work.logits` (b = 1).
+    fn decode_batch_run(&mut self, seqs: &mut [&mut SeqState], tokens: &[u32]) -> Result<()> {
+        let b = seqs.len();
+        if b == 0 || b != tokens.len() || b > MAX_BATCH || b > self.opts.prefill_chunk {
+            return Err(RuntimeError::Input(format!(
+                "decode_batch: {b} sequences for {} tokens (1..{MAX_BATCH}, at most prefill_chunk)", tokens.len())));
         }
         self.validate(tokens)?;
         for (i, s) in seqs.iter().enumerate() {
-            if s.kv.len() != self.layers.len()
-                || s.kv.iter().zip(&self.layers).any(|((k, v), l)| k.bytes() != l.kc.bytes() || v.bytes() != l.vc.bytes())
-            {
+            if !self.seq_shape_ok(s) {
                 return Err(RuntimeError::Input(format!("decode_batch: sequence {i} was not made by this engine")));
             }
             if s.seq_len == 0 {
                 return Err(RuntimeError::Input(format!("decode_batch: sequence {i} is empty (prefill it first)")));
             }
-            if s.seq_len + 1 > self.opts.max_tokens {
-                return Err(RuntimeError::Input(format!("decode_batch: sequence {i} would exceed max_tokens")));
+            if s.seq_len + 1 > s.cap {
+                return Err(RuntimeError::Input(format!(
+                    "decode_batch: sequence {i} would exceed its cache ({} positions; grow_seq it first, max_tokens {})",
+                    s.cap, self.opts.max_tokens)));
             }
             if self.kvc8 && s.seq_len < s.kvc8_closed {
                 return Err(RuntimeError::Input(format!("decode_batch: sequence {i} was truncated into its 8-bit cache")));
@@ -3780,6 +5626,195 @@ impl Engine {
                 seqs.iter()
                     .map(|s| SegState {
                         rows: 1,
+                        cap: s.cap,
+                        kc: s.kv[li].0.view(),
+                        vc: s.kv[li].1.view(),
+                        lin: s.lin[li].as_ref().map(|(c, r)| (c.view(), r.view())),
+                    })
+                    .collect()
+            })
+            .collect();
+        // A3: the users' recurrent-state pointers for the batched hybrid kernels (one upload per step)
+        let use_tab = self.hyb.is_some() && self.ctx.has_hyb_batch() && hyb_batch_kernels() && !self.verify.get();
+        if use_tab {
+            if self.hyb_tab.is_none() {
+                self.hyb_tab = Some(self.ctx.alloc((self.layers.len() * 2 * MAX_BATCH * 8) as u64)?);
+            }
+            let mut tab = vec![0u64; self.layers.len() * 2 * MAX_BATCH];
+            for (li, layer) in per_layer.iter().enumerate() {
+                for (r, sg) in layer.iter().enumerate() {
+                    // linear-attention layers: conv / recurrent state; full-attention layers: K / V cache
+                    let (a, bb) = match sg.lin {
+                        Some((c, st)) => (c.ptr(), st.ptr()),
+                        None => (sg.kc.ptr(), sg.vc.ptr()),
+                    };
+                    tab[li * 2 * MAX_BATCH + r] = a;
+                    tab[li * 2 * MAX_BATCH + MAX_BATCH + r] = bb;
+                }
+            }
+            let bytes: Vec<u8> = tab.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.hyb_tab.as_ref().expect("allocated above").upload(&bytes)?;
+            if self.hyb_caps.is_none() {
+                self.hyb_caps = Some(self.ctx.alloc((MAX_BATCH * 4) as u64)?);
+            }
+            let mut caps = vec![0i32; MAX_BATCH];
+            for (r, sq) in seqs.iter().enumerate() {
+                caps[r] = sq.cap as i32;
+            }
+            self.hyb_caps.as_ref().expect("allocated above").upload(&as_bytes(&caps))?;
+        }
+        self.hyb_tab_rows.set(if use_tab { b } else { 0 });
+        // full attention through the table: f16 cache, head_dim 256 (split-K kernel), scratch for every user
+        let att = use_tab && self.hyb_kvq.is_none() && self.config.head_dim == 256
+            && if self.hyb_kv8 { self.ctx.has_hyb_kv8_batch() } else { self.ctx.has_hyb_attn_batch() };
+        let mut att_ok = false;
+        // graphs: every launch shape fixed (attention sized for max_tokens, as the single-user decode graph)
+        let graphable = att && (self.config.moe.is_none() || self.moe_dev_all) && self.opts.cuda_graphs && self.prof.is_none()
+            && !self.batch_graphs_off && batch_graphs_env();
+        if att {
+            let n_ctx = *pos.iter().max().expect("b >= 1") as usize + 1;
+            let heads = self.config.heads;
+            if let (Some(per), Some(per_full)) = (self.ctx.hyb_attn_decode_scratch_bytes(heads, n_ctx),
+                                                  self.ctx.hyb_attn_decode_scratch_bytes(heads, self.opts.max_tokens)) {
+                let need = if graphable { per_full } else { per } * b as u64;
+                if self.hyb_att_scratch.as_ref().is_none_or(|s| s.bytes() < need) {
+                    // grow to the whole context for this many users at once, so it is allocated rarely
+                    self.hyb_att_scratch = None;
+                    self.hyb_att_scratch = Some(self.ctx.alloc((per_full * b as u64).max(need))?);
+                    self.batch_graphs.clear();   // they read the old scratch
+                }
+                att_ok = true;
+            }
+        }
+        self.hyb_att_rows.set(if att_ok { b } else { 0 });
+        *self.batch_segs.borrow_mut() = Some(per_layer);
+        let r = if graphable && att_ok {
+            if !self.batch_graphs.contains_key(&b) {
+                let ctx = self.ctx.clone();
+                let captured = ctx.capture(|| {
+                    self.enqueue(&ids, &pos, None, Some(self.opts.max_tokens))
+                        .map_err(|e| atse_cuda::CudaError { status: -2, message: e.to_string() })
+                });
+                match captured {
+                    Ok(g) => {
+                        self.batch_graphs.insert(b, g);
+                    }
+                    Err(e) => {
+                        // graphs are an optimization: eager launches from now on
+                        self.graph_error = Some(format!("batched decode graph: {e}"));
+                        self.batch_graphs_off = true;
+                    }
+                }
+            }
+            match self.batch_graphs.get(&b) {
+                Some(g) => g.launch().map_err(RuntimeError::from),
+                None => self.enqueue(&ids, &pos, None, None),
+            }
+        } else {
+            self.enqueue(&ids, &pos, None, None)
+        };
+        *self.batch_segs.borrow_mut() = None;
+        self.hyb_tab_rows.set(0);
+        self.hyb_att_rows.set(0);
+        r?;
+        for s in seqs.iter_mut() {
+            s.seq_len += 1;
+            if self.kvc8 {
+                s.kvc8_closed = s.seq_len / 128 * 128;
+            }
+        }
+        Ok(())
+    }
+
+    /// A7 (2026-12-12): save (or restore) sequence `s`'s recurrent state in its own spec buffer.
+    fn seq_state_copy(&self, s: &mut SeqState, save: bool) -> Result<()> {
+        if s.spec_snap.is_none() {
+            if !save {
+                return Err(RuntimeError::Input("spec_batch: no state saved".into()));
+            }
+            s.spec_snap = Some(self.ctx.alloc(self.snapshot_bytes())?);
+        }
+        let buf = s.spec_snap.as_ref().expect("allocated above").view();
+        let mut off = 0u64;
+        for (c, st) in s.lin.iter().flatten() {
+            for b in [c, st] {
+                let part = buf.slice(off, b.bytes())?;
+                if save {
+                    self.ctx.copy(part, b.view())?;
+                } else {
+                    self.ctx.copy(b.view(), part)?;
+                }
+                off += b.bytes();
+            }
+        }
+        Ok(())
+    }
+
+    /// A7 (2026-12-12): multi-user verify step of speculative decoding. `inputs[i]` (1..=8 tokens) runs at positions
+    /// seq_len .. seq_len + len of `seqs[i]` (typically: tokens to read again after a rejection, the last sampled
+    /// token, its drafts). Every row keeps the decode step's per-token arithmetic (as [`Engine::verify`]); the weights
+    /// are read once for all users. Saves each sequence's recurrent state first and does not advance them: settle with
+    /// [`Engine::spec_batch_settle`]. Returns the greedy next token after every row (users' rows in order). At most
+    /// MAX_BATCH rows in all. Hybrid models only.
+    pub fn spec_batch(&mut self, seqs: &mut [&mut SeqState], inputs: &[Vec<u32>]) -> Result<Vec<u32>> {
+        let b = seqs.len();
+        let total: usize = inputs.iter().map(Vec::len).sum();
+        if b == 0 || b != inputs.len() || total > MAX_BATCH || total > self.opts.prefill_chunk || self.hyb.is_none() {
+            return Err(RuntimeError::Input(format!(
+                "spec_batch: {b} sequences, {} inputs, {total} rows (1..{MAX_BATCH} rows; hybrid models)", inputs.len())));
+        }
+        if !self.ctx.has_q8_mt() {
+            return Err(RuntimeError::Unsupported("spec_batch: the CUDA backend has no multi-token q8 GEMV".into()));
+        }
+        for (i, (s, inp)) in seqs.iter().zip(inputs).enumerate() {
+            self.validate(inp)?;
+            if !(1..=8).contains(&inp.len()) || !self.seq_shape_ok(s) || s.seq_len == 0 || s.seq_len + inp.len() > s.cap {
+                return Err(RuntimeError::Input(format!(
+                    "spec_batch: sequence {i}: {} tokens at {} (1..8, cache {}; prefilled, grown first)", inp.len(), s.seq_len, s.cap)));
+            }
+            if self.kvc8 && s.seq_len < s.kvc8_closed {
+                return Err(RuntimeError::Input(format!("spec_batch: sequence {i} was truncated into its 8-bit cache")));
+            }
+        }
+        self.ensure_spec()?;
+        for s in seqs.iter_mut() {
+            self.seq_state_copy(s, true)?;
+        }
+        if b == 1 && self.prof.is_none() {
+            // one user: the single-sequence paths with their CUDA graphs (verify step for 2..8 rows, decode step for
+            // one), on the swapped-in sequence; the length is set back (settle advances it)
+            let s = &mut *seqs[0];
+            let inp = &inputs[0];
+            self.swap_seq(s)?;
+            let r = if inp.len() >= 2 {
+                self.verify(inp)
+            } else {
+                let r = self.step(inp, None);
+                if r.is_ok() {
+                    self.seq_len -= 1;
+                }
+                r.and_then(|_| {
+                    let spec = self.spec.as_ref().expect("allocated above");
+                    self.ctx.argmax(self.work.logits.view(), spec.argmax.view(), 1, self.config.vocab)?;
+                    Ok(vec![self.ctx.download_i32(spec.argmax.view(), 1)?[0] as u32])
+                })
+            };
+            self.swap_seq(s)?;
+            return r;
+        }
+        let ids: Vec<i32> = inputs.iter().flatten().map(|&x| x as i32).collect();
+        let pos: Vec<i32> = seqs.iter().zip(inputs).flat_map(|(s, inp)| (0..inp.len()).map(move |r| (s.seq_len + r) as i32)).collect();
+        let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        self.gather_host_embed(&ids)?;
+        self.work.ids.upload(&as_bytes(&ids))?;
+        self.work.pos.upload(&as_bytes(&pos))?;
+        self.upload_host_embed(&ids)?;
+        let per_layer: Vec<Vec<SegState>> = (0..self.layers.len())
+            .map(|li| {
+                seqs.iter().zip(inputs)
+                    .map(|(s, inp)| SegState {
+                        rows: inp.len(),
+                        cap: s.cap,
                         kc: s.kv[li].0.view(),
                         vc: s.kv[li].1.view(),
                         lin: s.lin[li].as_ref().map(|(c, r)| (c.view(), r.view())),
@@ -3788,40 +5823,190 @@ impl Engine {
             })
             .collect();
         *self.batch_segs.borrow_mut() = Some(per_layer);
+        self.hyb_tab_rows.set(0);
+        self.hyb_att_rows.set(0);
+        self.verify.set(true);
         let r = self.enqueue(&ids, &pos, None, None);
+        self.verify.set(false);
         *self.batch_segs.borrow_mut() = None;
         r?;
         let spec = self.spec.as_ref().expect("allocated above");
-        if b == 1 {
-            // one row takes the decode step's head (logits of the last row into work.logits)
+        if total == 1 {
             self.ctx.argmax(self.work.logits.view(), spec.argmax.view(), 1, self.config.vocab)?;
         }
-        let out: Vec<u32> = self.ctx.download_i32(spec.argmax.view(), b)?.into_iter().map(|x| x as u32).collect();
-        for s in seqs.iter_mut() {
-            s.seq_len += 1;
-            if self.kvc8 {
-                s.kvc8_closed = s.seq_len / 128 * 128;
+        Ok(self.ctx.download_i32(spec.argmax.view(), total)?.into_iter().map(|x| x as u32).collect())
+    }
+
+    /// A7: the acceptance rule for one user of the last [`Engine::spec_batch`]: its rows start at `row0` of `total`;
+    /// `input` = its tokens, of which the first `r` are re-read ones (decided already), then the last sampled token
+    /// and drafts. Greedy samplers compare with the row argmax `am`; the others apply the speculative-sampling rule of
+    /// continue_generate_spec on the downloaded rows. Returns (input rows to keep in the cache, new tokens: the kept
+    /// drafts and the next token). Call before spec_batch_settle (whose MTP pass reuses the logits scratch).
+    pub fn spec_accept(&self, am: &[u32], row0: usize, total: usize, input: &[u32], r: usize, sp: &mut BatchSampler)
+        -> Result<(usize, Vec<u32>)> {
+        let t = input.len();
+        let vocab = self.config.vocab;
+        let spec = self.spec.as_ref().ok_or_else(|| RuntimeError::Input("spec_accept: no spec_batch yet".into()))?;
+        let rows = if total == 1 { self.work.logits.view() } else { spec.logits.view() };
+        let mut new = Vec::with_capacity(t);
+        for j in r..t {
+            let next = if sp.0.gpu() {
+                if j + 1 < t && am[row0 + j] == input[j + 1] {
+                    sp.0.note(input[j + 1]);
+                    new.push(input[j + 1]);
+                    continue;
+                }
+                am[row0 + j]
+            } else {
+                let row = rows.slice(((row0 + j) * vocab * 4) as u64, (vocab * 4) as u64)?;
+                let l = self.ctx.download_f32(row, vocab)?;
+                let dist = sp.0.dist(&l);
+                if j + 1 < t {
+                    let d = input[j + 1];
+                    let p = dist.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+                    if p > 0.0 && next_rand(&mut sp.0.rng) < p {
+                        sp.0.note(d);
+                        new.push(d);
+                        continue;
+                    }
+                    draw_from(&dist, Some(d), &mut sp.0.rng)
+                } else {
+                    draw_from(&dist, None, &mut sp.0.rng)
+                }
+            };
+            sp.0.note(next);
+            new.push(next);
+            return Ok((j + 1, new));
+        }
+        Err(RuntimeError::Input("spec_accept: no row to decide (r >= input length)".into()))
+    }
+
+    /// A7: settle the last [`Engine::spec_batch`]. Sequence i keeps `keep[i]` of its input rows: all of them advance
+    /// it; fewer restore its state from before the step (it does not advance; the caller feeds `inputs[i][..keep[i]]`
+    /// again in its next step). With `draft`, one MTP pass over every user's kept rows from `mtp_from[i]` on (their
+    /// hidden rows from the step; the token after the last one is `next[i]`) writes each user's MTP cache and returns
+    /// each user's draft after `next[i]`.
+    pub fn spec_batch_settle(&mut self, seqs: &mut [&mut SeqState], inputs: &[Vec<u32>], keep: &[usize], next: &[u32],
+                             mtp_from: &[usize], draft: bool) -> Result<Vec<Option<u32>>> {
+        let b = seqs.len();
+        if keep.len() != b || next.len() != b || mtp_from.len() != b || inputs.len() != b {
+            return Err(RuntimeError::Input("spec_batch_settle: one keep / next / mtp_from per sequence".into()));
+        }
+        let mut drafts = vec![None; b];
+        if draft && self.mtp.is_some() {
+            let h = self.config.hidden;
+            let m = self.mtp.as_ref().expect("checked");
+            let x = self.work.x.view();
+            let (mut ids, mut pos, mut segs, mut want, mut users) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut row0 = 0;
+            for (i, s) in seqs.iter().enumerate() {
+                let (a, j0) = (keep[i], mtp_from[i].min(keep[i]));
+                if a > j0 {
+                    // rows j0 .. a of user i: hidden rows of the step, the token after each, its MTP cache
+                    let src = x.slice(((row0 + j0) * h * 4) as u64, ((a - j0) * h * 4) as u64)?;
+                    let dst = m.hid.view().slice((ids.len() * h * 4) as u64, ((a - j0) * h * 4) as u64)?;
+                    self.ctx.rmsnorm(src, self.final_norm.view(), dst, a - j0, h, self.config.rms_eps, false)?;
+                    for j in j0..a {
+                        ids.push(if j + 1 < a { inputs[i][j + 1] } else { next[i] } as i32);
+                        pos.push((s.seq_len + j) as i32);
+                    }
+                    let (kc, vc, cap) = match &s.mtp_kv {
+                        Some((k, v)) => (k.view(), v.view(), s.mtp_cap),
+                        None => (m.layer.kc.view(), m.layer.vc.view(), m.cap),
+                    };
+                    segs.push(SegState { rows: a - j0, kc, vc, lin: None, cap });
+                    want.push(ids.len() - 1);
+                    users.push(i);
+                }
+                row0 += inputs[i].len();
             }
+            if !ids.is_empty() {
+                let hid = m.hid.view().slice(0, (ids.len() * h * 4) as u64)?;
+                let d = self.mtp_pass(m, &ids, &pos, hid, &segs, &want)?;
+                for (&u, dd) in users.iter().zip(d) {
+                    drafts[u] = Some(dd).filter(|&x| (x as usize) < self.config.vocab);
+                }
+            }
+            for (i, s) in seqs.iter_mut().enumerate() {
+                s.mtp_len = s.seq_len + keep[i];
+            }
+            // the pass used the hidden-row ring as scratch
+            if let Some(m) = self.mtp.as_mut() {
+                m.lo = 0;
+                m.hi = 0;
+            }
+        }
+        for (i, s) in seqs.iter_mut().enumerate() {
+            if keep[i] >= inputs[i].len() {
+                s.seq_len += inputs[i].len();
+                if self.kvc8 {
+                    s.kvc8_closed = s.seq_len / 128 * 128;
+                }
+            } else {
+                self.seq_state_copy(s, false)?;
+            }
+        }
+        Ok(drafts)
+    }
+
+    /// Multi-user speed work (A3, 2026-12-12): GPU milliseconds per op name over `steps` batched decode steps of
+    /// `seqs` (each op synchronized, so the sum exceeds the normal step time), plus "wall_ms_unprofiled" = the same
+    /// number of steps run normally first. The sequences advance by 2 x `steps` tokens.
+    pub fn profile_batch(&mut self, seqs: &mut [&mut SeqState], tokens: &[u32], steps: usize)
+        -> Result<BTreeMap<String, f64>> {
+        let mut out = BTreeMap::new();
+        self.decode_batch_run(seqs, tokens)?;            // warm (allocations, first launches)
+        self.ctx.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            self.decode_batch_run(seqs, tokens)?;
+        }
+        self.ctx.synchronize()?;
+        out.insert("wall_ms_unprofiled".to_string(), t0.elapsed().as_secs_f64() * 1000.0 / steps as f64);
+        self.prof = Some(RefCell::new(BTreeMap::new()));
+        let mut r = Ok(());
+        for _ in 0..steps {
+            r = self.decode_batch_run(seqs, tokens);
+            if r.is_err() {
+                break;
+            }
+        }
+        let p = self.prof.take().expect("set above").into_inner();
+        r?;
+        for (k, v) in p {
+            out.insert(k.to_string(), v / steps as f64);
         }
         Ok(out)
     }
 
+    /// Tokens per prompt step ([`EngineOptions::prefill_chunk`]).
+    pub fn prefill_chunk(&self) -> usize {
+        self.opts.prefill_chunk
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.config.vocab
+    }
+
     /// Track 2: enqueue (or replay the captured graph of) a verify step; `self.verify` is set by the caller.
+    // A7: attention launches are bounded by the active sequence's cache (paged KV), not max_tokens
     fn verify_run(&mut self, ids: &[i32], pos: &[i32], t: usize) -> Result<()> {
         let graphable = self.opts.cuda_graphs && self.prof.is_none();
-        if graphable && !self.verify_graphs.contains_key(&t) {
+        // S2: steps writing the per-token state snapshots are captured apart (their launches differ)
+        let key = t | (usize::from(self.tok_snap_on.get()) << 8);
+        if graphable && !self.verify_graphs.contains_key(&key) {
             let ctx = self.ctx.clone();
             let captured = ctx.capture(|| {
-                self.enqueue(ids, pos, None, Some(self.opts.max_tokens))
+                self.enqueue(ids, pos, None, Some(self.kv_cap))
                     .map_err(|e| atse_cuda::CudaError { status: -2, message: e.to_string() })
             });
             if let Ok(g) = captured {
-                self.verify_graphs.insert(t, g);
+                self.verify_graphs.insert(key, g);
             }
         }
-        match self.verify_graphs.get(&t) {
+        match self.verify_graphs.get(&key) {
             Some(g) if graphable => g.launch()?,
-            _ => self.enqueue(ids, pos, None, Some(self.opts.max_tokens))?,
+            _ => self.enqueue(ids, pos, None, Some(self.kv_cap))?,
         }
         Ok(())
     }
@@ -4098,7 +6283,25 @@ impl Engine {
             )));
         }
         let k = k.clamp(1, 7);
-        let mut spec_ok = self.ctx.has_q8_mt() && self.spec_arch_ok();
+        let use_mtp = drafter.mtp() && self.mtp.is_some();
+        let mut spec_ok = self.ctx.has_q8_mt() && (self.spec_arch_ok() || use_mtp);
+        if let Some(m) = self.mtp.as_mut() {
+            m.track = use_mtp;
+        }
+        let r = self.continue_generate_spec_in(keep, tokens, max_new, sampling, stop, think, on_token, history, k, drafter,
+                                               use_mtp, &mut spec_ok);
+        if let Some(m) = self.mtp.as_mut() {
+            m.track = false;
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn continue_generate_spec_in(&mut self, keep: usize, tokens: &[u32], max_new: usize, sampling: Sampling,
+                                 stop: &[u32], think: Option<&ThinkBudget>, on_token: &mut dyn FnMut(u32, bool) -> bool,
+                                 history: &[u32], k: usize, drafter: &mut dyn Drafter, use_mtp: bool,
+                                 spec_ok: &mut bool) -> Result<(Vec<u32>, ContinueStats)> {
+        let force_len = think.map_or(0, |t| t.force.len());
         // back-off: after a round whose drafts were all rejected, `skip` plain steps without drafting (1, 2, 4 .. 16;
         // reset after a round that kept a draft). A verify step costs more than a decode step, so long runs of rejected
         // drafts would be slower than plain decoding. Draft choice depends only on past tokens: exactness unchanged.
@@ -4235,7 +6438,41 @@ impl Engine {
                 skip -= 1;
                 kk = 0;
             }
-            let drafts: Vec<u32> = if spec_ok && kk > 0 {
+            let tm = mtp_time();
+            let tq = if tm { self.ctx.synchronize()?; Some(Instant::now()) } else { None };
+            let drafts: Vec<u32> = if *spec_ok && kk > 0 && use_mtp {
+                // S2.3: repeated text first (hist ends with `tok`), else the MTP head
+                let mut look = Vec::new();
+                let mut gate = false;
+                if let Some((n, lk, g)) = spec_lookup_env() {
+                    gate = g;
+                    let room = lk.min(max_new - out.len())
+                        .min(self.opts.max_tokens.saturating_sub(self.seq_len + 1));
+                    let room = if self.kvc8 {
+                        room.min((self.seq_len / 128 * 128 + 127).saturating_sub(self.seq_len + 1))
+                    } else {
+                        room
+                    };
+                    if room >= 2 {
+                        look = NgramDrafter { max_n: n, min_n: n }.propose(&hist, room)?;
+                    }
+                }
+                look.retain(|&d| (d as usize) < self.config.vocab);
+                if look.len() >= 2 && !gate {
+                    st.lookup_rounds += 1;
+                    look
+                } else {
+                    let md: Vec<u32> = self.mtp_draft(tok, kk)?.into_iter().take(kk)
+                        .filter(|&d| (d as usize) < self.config.vocab).collect();
+                    let agree = spec_lookup_agree().min(md.len()).max(1);
+                    if look.len() >= 2 && md.len() >= agree && md[..agree] == look[..agree] && look.len() > md.len() {
+                        st.lookup_rounds += 1;
+                        look
+                    } else {
+                        md
+                    }
+                }
+            } else if *spec_ok && kk > 0 {
                 drafter.propose(&hist, kk)?.into_iter().take(kk).filter(|&d| (d as usize) < self.config.vocab).collect()
             } else {
                 Vec::new()
@@ -4250,16 +6487,34 @@ impl Engine {
             let mut inp = Vec::with_capacity(drafts.len() + 1);
             inp.push(tok);
             inp.extend_from_slice(&drafts);
-            self.spec_save()?;
+            let tmark = |i: usize, me: &Self| -> Result<()> {
+                if let Some(t0) = tq {
+                    me.ctx.synchronize()?;
+                    let mut g = MTP_T.lock().expect("timer");
+                    g[i] += t0.elapsed().as_secs_f64();
+                }
+                Ok(())
+            };
+            tmark(0, self)?;
+            // S2: with per-token snapshots the verify step itself keeps what a rollback needs (no save, no re-run)
+            let use_snap = st.verify_calls > 0 && inp.len() - 1 <= TOK_SNAP && self.ensure_tok_snap()?;
+            if use_snap {
+                self.tok_snap_on.set(true);
+            } else {
+                self.spec_save()?;
+            }
+            tmark(1, self)?;
             let p0 = self.seq_len;
-            let am = match self.verify(&inp) {
-                Ok(a) => a,
+            let vr = self.verify(&inp);
+            self.tok_snap_on.set(false);
+            let am = match vr {
+                Ok(a) => { tmark(2, self)?; a }
                 Err(_) if st.verify_calls == 0 => {
                     // this model / backend cannot run a verify step (e.g. no q8 decode path): plain decoding from
                     // here on; the verify step did not advance the sequence, so the plain step overwrites its KV rows
                     // (hybrid: its recurrent state may have advanced: restored first)
                     self.spec_restore()?;
-                    spec_ok = false;
+                    *spec_ok = false;
                     self.step(&[tok], None)?;
                     tok = self.draw(&mut sp)?;
                     st.plain_steps += 1;
@@ -4313,7 +6568,15 @@ impl Engine {
                 backoff = 1;
             }
             // tok and the kept drafts are now in the cache; the last of `new` is not
-            self.spec_settle(&inp, new.len())?;
+            if use_snap {
+                self.snap_settle(p0, inp.len(), new.len())?;
+            } else {
+                self.spec_settle(&inp, new.len())?;
+            }
+            tmark(3, self)?;
+            if tq.is_some() {
+                MTP_T.lock().expect("timer")[4] += 1.0;
+            }
             last_round = (p0, inp[..new.len()].to_vec());
             queue = new;
         }
@@ -4378,6 +6641,21 @@ fn next_rand(state: &mut u64) -> f64 {
 }
 
 /// Sampling state of one generate call: the RNG and the tokens generated so far (presence penalty, DRY).
+/// One sequence's sampler for [`Engine::decode_batch_sample`] (sampling kind, its random state, the tokens seen for
+/// the presence penalty and DRY).
+pub struct BatchSampler(Sampler);
+
+impl BatchSampler {
+    pub fn new(s: Sampling, vocab: usize, anti_loop: &AntiLoop) -> BatchSampler {
+        BatchSampler(Sampler::new(s, vocab, anti_loop))
+    }
+
+    /// Samples the first token from host logits (the prompt's last position) and notes it.
+    pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+        self.0.sample_host(logits)
+    }
+}
+
 struct Sampler {
     s: Sampling,
     rng: u64,
@@ -4402,6 +6680,27 @@ impl Sampler {
                 *m = true;
                 self.seen.push(tok);
             }
+        }
+    }
+
+    /// Host sampling of one logits row (penalties, then the sampling kind); notes the token.
+    fn sample_host(&mut self, logits: &mut [f32]) -> u32 {
+        self.penalize(logits);
+        let tok = match self.s {
+            Sampling::Nucleus { temperature, top_k, top_p, min_p, .. } => {
+                sample_nucleus(logits, temperature, top_k, top_p, min_p, &mut self.rng)
+            }
+            Sampling::TopK { temperature, k, .. } => sample_top_k(logits, temperature, k, &mut self.rng),
+            Sampling::Greedy => sample_top_k(logits, 0.0, 0, &mut self.rng),
+        };
+        self.note(tok);
+        tok
+    }
+
+    /// Notes a token chosen by the GPU argmax ([`Sampler::sample_host`] notes its own).
+    fn note_if_gpu(&mut self, tok: u32) {
+        if self.gpu() {
+            self.note(tok);
         }
     }
 
@@ -4647,6 +6946,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moe_sigmoid_routing() {
+        // 2 tokens, 4 experts, top-2. The correction bias makes expert 3 win the choice for token 0 although its score
+        // is lower than expert 1's; the weights are still the raw sigmoid scores, renormalized.
+        let lg = [2.0f32, 1.0, -1.0, 0.0, /* token 1 */ -2.0, 0.5, 3.0, 0.0];
+        let corr = [0.0f32, 0.0, 0.0, 0.5];
+        let sg = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let per = route_sigmoid(&lg, &corr, 2, 2, true, 1.0);
+        // token 0: s = [.881, .731, .269, .5]; choice = [.881, .731, .269, 1.0] -> experts 3, 0
+        let s0 = sg(2.0) + sg(0.0);
+        assert_eq!(per[3][0].0, 0);
+        assert!((per[3][0].1 - sg(0.0) / s0).abs() < 1e-6);
+        assert!((per[0][0].1 - sg(2.0) / s0).abs() < 1e-6);
+        assert!(per[1].iter().all(|p| p.0 != 0));
+        // token 1: choice = [.119, .622, .953, 1.0] -> experts 3, 2
+        let s1 = sg(3.0) + sg(0.0);
+        assert!(per[2].iter().any(|p| p.0 == 1 && (p.1 - sg(3.0) / s1).abs() < 1e-6));
+        assert!(per[3].iter().any(|p| p.0 == 1));
+        assert_eq!(per.iter().map(Vec::len).sum::<usize>(), 4);
+        // without renormalization, with a scaling factor
+        let raw = route_sigmoid(&lg, &corr, 1, 2, false, 2.5);
+        assert!((raw[0][0].1 - 2.5 * sg(2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moe_softmax_routing() {
+        // 2 tokens, 4 experts, top-2: renormalized softmax = softmax over the two chosen logits
+        let lg = [2.0f32, 1.0, -1.0, 0.0, /* token 1 */ 0.5, 0.5, 3.0, -4.0];
+        let per = route_softmax(&lg, 4, 2, 2, true);
+        let w0 = 1.0 / (1.0 + (-1.0f32).exp()); // e^2 / (e^2 + e^1)
+        assert!(per[0].iter().any(|p| p.0 == 0 && (p.1 - w0).abs() < 1e-6));
+        assert!(per[1].iter().any(|p| p.0 == 0 && (p.1 - (1.0 - w0)).abs() < 1e-6));
+        // token 1: expert 2, then the tie 0 / 1 goes to the lower index
+        let w1 = 1.0 / (1.0 + (-2.5f32).exp());
+        assert!(per[2].iter().any(|p| p.0 == 1 && (p.1 - w1).abs() < 1e-6));
+        assert!(per[0].iter().any(|p| p.0 == 1) && per[1].iter().all(|p| p.0 != 1));
+        assert_eq!(per.iter().map(Vec::len).sum::<usize>(), 4);
+        // without renormalization: the plain softmax probabilities
+        let raw = route_softmax(&lg, 4, 1, 2, false);
+        let z: f32 = [2.0f32, 1.0, -1.0, 0.0].iter().map(|x| x.exp()).sum();
+        assert!((raw[0][0].1 - 2.0f32.exp() / z).abs() < 1e-6);
+    }
+
+    #[test]
     fn dry_and_loop_guard() {
         assert_eq!(z_array(&[1, 2, 1, 2, 1]), vec![5, 0, 3, 0, 1]);
         let a = AntiLoop { dry_multiplier: 1.0, dry_base: 2.0, dry_allowed_length: 2, ..Default::default() };
@@ -4768,3 +7110,4 @@ mod tests {
         assert_eq!(nucleus_dist(&logits, 0.0, 0, 1.0, 0.0).len(), 1);
     }
 }
+    

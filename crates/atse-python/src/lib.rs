@@ -546,6 +546,12 @@ fn convert_safetensors<'py>(
     Ok(d)
 }
 
+/// A7 (2026-12-12): per-round timing of MTP speculative decoding (ATSE_MTP_TIME=1), then reset.
+#[pyfunction]
+fn mtp_time_report() -> String {
+    atse_runtime::mtp_time_report()
+}
+
 /// Export an ATSE model back to SafeTensors (+ embedded aux files) in `out_dir`.
 #[pyfunction]
 fn export_safetensors(py: Python<'_>, src: std::path::PathBuf, out_dir: std::path::PathBuf) -> PyResult<Vec<String>> {
@@ -656,7 +662,7 @@ fn runtime_err(e: atse_runtime::RuntimeError) -> PyErr {
     }
 }
 
-/// Multi-user step 2 (docs/SERVING_PLAN.md, 2026-12-11): one user's sequence state, outside the engine
+/// Multi-user step 2 (2026-12-11): one user's sequence state, outside the engine
 /// (Engine.new_seq / Engine.swap_seq). Only usable with the engine that made it.
 #[pyclass(module = "atse._atse", frozen)]
 struct Seq {
@@ -682,6 +688,8 @@ impl Seq {
 #[pyclass(module = "atse._atse", frozen)]
 struct Engine {
     inner: Mutex<atse_runtime::Engine>,
+    /// Continuous-batching scheduler (batch_submit / batch_step); locked before `inner`, never the other way round.
+    sched: Mutex<atse_runtime::Scheduler>,
 }
 
 #[pymethods]
@@ -737,7 +745,8 @@ impl Engine {
             rope_yarn,
         };
         let e = py.detach(|| atse_runtime::Engine::load(&path, opts)).map_err(runtime_err)?;
-        Ok(Engine { inner: Mutex::new(e) })
+        let chunk = e.prefill_chunk();
+        Ok(Engine { inner: Mutex::new(e), sched: Mutex::new(atse_runtime::Scheduler::new(chunk, atse_runtime::MAX_BATCH)) })
     }
 
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -753,6 +762,13 @@ impl Engine {
         d.set_item("ecsq_exec", e.opts_ecsq_exec().name())?;
         d.set_item("weight_bytes", e.weight_bytes)?;
         d.set_item("kv_bytes", e.kv_bytes)?;
+        d.set_item("seq_bytes", e.seq_bytes())?;
+        // A4 paged KV: a multi-user sequence's caches grow in pages from its prompt's length
+        d.set_item("kv_growable", e.kv_growable())?;
+        d.set_item("mtp", e.has_mtp())?;
+        d.set_item("kv_page", atse_runtime::KV_PAGE)?;
+        d.set_item("seq_bytes_page", e.seq_bytes_cap(atse_runtime::KV_PAGE))?;
+        d.set_item("seq_bytes_1k", e.seq_bytes_cap(1024))?;
         d.set_item("kvc8", e.kvc8_enabled())?;
         d.set_item("snapshot_capacity", e.snapshot_capacity())?;
         d.set_item("snapshot_bytes", e.snapshot_bytes())?;
@@ -822,7 +838,7 @@ impl Engine {
         Ok(e.seq_len())
     }
 
-    /// Multi-user step 2 (docs/SERVING_PLAN.md): device bytes one more sequence (user) needs.
+    /// Multi-user step 2: device bytes one more sequence (user) needs.
     fn seq_bytes(&self) -> PyResult<u64> {
         let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
         Ok(e.seq_bytes())
@@ -850,6 +866,167 @@ impl Engine {
             let mut states: Vec<&mut atse_runtime::SeqState> = guards.iter_mut().map(|g| &mut **g).collect();
             e.decode_batch(&mut states, &tokens).map_err(runtime_err)
         })
+    }
+
+    /// A3 speed work: GPU ms per op name per batched decode step of `seqs` (see Engine::profile_batch).
+    fn profile_batch(&self, py: Python<'_>, seqs: Vec<Bound<'_, Seq>>, tokens: Vec<u32>, steps: usize)
+        -> PyResult<std::collections::BTreeMap<String, f64>> {
+        let refs: Vec<&Seq> = seqs.iter().map(|s| s.get()).collect();
+        py.detach(|| {
+            let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+            let mut guards = Vec::with_capacity(refs.len());
+            for s in &refs {
+                guards.push(s.inner.try_lock().map_err(|_| PyValueError::new_err("profile_batch: a sequence is listed twice or busy"))?);
+            }
+            let mut states: Vec<&mut atse_runtime::SeqState> = guards.iter_mut().map(|g| &mut **g).collect();
+            e.profile_batch(&mut states, &tokens, steps.max(1)).map_err(runtime_err)
+        })
+    }
+
+    /// P3 (2026-12-13): where the time of one prompt read and `steps` decode steps goes (Engine::profile): a dict with
+    /// prefill_wall_ms, decode_wall_ms, decode_gpu_ms and the GPU ms per op name ("prefill.<op>", "decode.<op>", the
+    /// decode ones per step). Resets the engine's own sequence.
+    #[pyo3(signature = (prompt, steps = 8))]
+    fn profile_prompt(&self, py: Python<'_>, prompt: Vec<u32>, steps: usize)
+        -> PyResult<std::collections::BTreeMap<String, f64>> {
+        py.detach(|| {
+            let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+            let r = e.profile(&prompt, steps).map_err(runtime_err)?;
+            let mut out = std::collections::BTreeMap::new();
+            out.insert("prompt_tokens".to_string(), r.prompt_tokens as f64);
+            out.insert("prefill_wall_ms".to_string(), r.prefill_wall_ms);
+            out.insert("decode_wall_ms".to_string(), r.decode_wall_ms);
+            out.insert("decode_gpu_ms".to_string(), r.decode_gpu_ms);
+            for (k, v) in r.prefill_ops_ms {
+                out.insert(format!("prefill.{k}"), v);
+            }
+            for (k, v) in r.decode_ops_ms {
+                out.insert(format!("decode.{k}"), v);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Multi-user step 4 (2026-12-12): queue a request for continuous batching; returns its id. Generation runs in
+    /// `batch_step`. `stop`: token ids that end the reply (default: the model's EOS ids). temperature <= 0 is greedy.
+    #[pyo3(signature = (prompt, max_new = 256, temperature = 0.0, top_k = 0, top_p = 1.0, min_p = 0.0,
+                        presence_penalty = 0.0, seed = 0, stop = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn batch_submit(&self, py: Python<'_>, prompt: Vec<u32>, max_new: usize, temperature: f32, top_k: usize, top_p: f32,
+                    min_p: f32, presence_penalty: f32, seed: u64, stop: Option<Vec<u32>>) -> PyResult<u64> {
+        py.detach(|| {
+            let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+            let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+            let params = atse_runtime::GenParams {
+                sampling: atse_runtime::Sampling::Nucleus { temperature, top_k, top_p, min_p, presence_penalty, seed },
+                max_new: max_new.max(1),
+                stop: stop.unwrap_or_else(|| e.config.eos_token_ids.clone()),
+                anti_loop: e.anti_loop().clone(),
+            };
+            sc.submit(&e, prompt, params).map_err(runtime_err)
+        })
+    }
+
+    /// One continuous-batching step: waiting prompts are read (up to the prefill budget), then every generating
+    /// request gets one token. Returns [(id, token or None, finish or None)], finish in "stop" / "length".
+    fn batch_step(&self, py: Python<'_>) -> PyResult<Vec<(u64, Option<u32>, Option<&'static str>)>> {
+        py.detach(|| {
+            let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+            let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+            let ev = sc.step(&mut e).map_err(runtime_err)?;
+            Ok(ev.into_iter().map(|x| (x.id, x.token, x.finish.map(|f| match f {
+                atse_runtime::Finish::Stop => "stop",
+                atse_runtime::Finish::Length => "length",
+                atse_runtime::Finish::Cancelled => "cancelled",
+            }))).collect())
+        })
+    }
+
+    /// End a queued / running request now; False when the id is unknown or finished.
+    fn batch_cancel(&self, id: u64) -> PyResult<bool> {
+        let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        Ok(sc.cancel(id))
+    }
+
+    /// Make request `id` emit `tokens` next, one per step, in place of sampled tokens (a thinking budget's closing
+    /// text). False when the id is unknown or already finished.
+    fn batch_force(&self, id: u64, tokens: Vec<u32>) -> PyResult<bool> {
+        let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        Ok(sc.force(id, &tokens))
+    }
+
+    /// Requests reading their prompt or generating.
+    fn batch_active(&self) -> PyResult<usize> {
+        Ok(self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?.active())
+    }
+
+    /// Scheduler limits: prompt tokens read per step (all waiting users together) and rows per batched launch.
+    #[pyo3(signature = (prefill_budget = None, max_batch = None))]
+    fn batch_config(&self, prefill_budget: Option<usize>, max_batch: Option<usize>) -> PyResult<(usize, usize)> {
+        let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        if let Some(b) = prefill_budget {
+            sc.prefill_budget = b.max(1);
+        }
+        if let Some(m) = max_batch {
+            sc.max_batch = m.clamp(1, atse_runtime::MAX_BATCH);
+        }
+        Ok((sc.prefill_budget, sc.max_batch))
+    }
+
+    /// A7 (2026-12-12): speculative decoding with the model's MTP head in the scheduler: k drafts per user and step
+    /// (0 = off; 1 supported), drafting only while at most `max_users` users generate. Set before requests arrive.
+    /// Returns (k in effect, max_users, drafts made, drafts accepted).
+    #[pyo3(signature = (k = None, max_users = None))]
+    fn batch_spec(&self, k: Option<usize>, max_users: Option<usize>) -> PyResult<(usize, usize, u64, u64)> {
+        let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        if k.is_some() || max_users.is_some() {
+            let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+            let (kk, mu) = (k.unwrap_or(sc.spec_k), max_users.unwrap_or(sc.spec_max_users));
+            sc.set_spec(&mut e, kk, mu);
+        }
+        Ok((sc.spec_k, sc.spec_max_users, sc.spec_drafted, sc.spec_accepted))
+    }
+
+    /// S2 (2026-12-12): the MTP drafter scores only these token ids (frequency-ranked draft vocabulary; empty = the
+    /// full head). The output is unchanged; returns the draft vocabulary size.
+    fn set_draft_vocab(&self, ids: Vec<u32>) -> PyResult<usize> {
+        let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+        e.set_draft_vocab(&ids).map_err(|x| AtseError::new_err(x.to_string()))
+    }
+
+    /// Prompt-prefix cache of the scheduler: states kept at most (0 = off) and the shortest shared prefix kept.
+    /// Returns (cap, min_len, states kept now, prompt tokens served from the cache so far).
+    #[pyo3(signature = (cap = None, min_len = None))]
+    fn batch_prefix_cache(&self, cap: Option<usize>, min_len: Option<usize>) -> PyResult<(usize, usize, usize, u64)> {
+        let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        if let Some(c) = cap {
+            sc.prefix_cap = c;
+            if c == 0 {
+                sc.clear_prefix_cache();
+            }
+        }
+        if let Some(m) = min_len {
+            sc.prefix_min = m.max(1);
+        }
+        Ok((sc.prefix_cap, sc.prefix_min, sc.kept(), sc.cached_total))
+    }
+
+    /// Hand the engine's cached free device memory (freed buffers kept for reuse) back to the driver, so free-VRAM
+    /// figures from outside the engine are right (e.g. after a warm-up).
+    fn trim_memory(&self) -> PyResult<()> {
+        let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+        e.context().pool_trim().map_err(|x| AtseError::new_err(x.to_string()))
+    }
+
+    /// Drop every state of the prompt-prefix cache.
+    fn batch_prefix_clear(&self) -> PyResult<()> {
+        self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?.clear_prefix_cache();
+        Ok(())
+    }
+
+    /// Prompt tokens of request `id` copied from the prefix cache (None when unknown or finished).
+    fn batch_cached(&self, id: u64) -> PyResult<Option<usize>> {
+        Ok(self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?.cached(id))
     }
 
     /// Multi-user step 2: make `seq` the active sequence; `seq` then holds the previously active one (no copies).
@@ -898,14 +1075,19 @@ impl Engine {
     #[pyo3(signature = (keep, tokens, max_new_tokens, temperature = 0.0, top_k = 0, top_p = 1.0, min_p = 0.0,
                         presence_penalty = 0.0, seed = 0, stop = None, think_end = None, think_budget = None,
                         think_force = None, think_start = None, think_open = false, on_token = None,
-                        speculative = None, history = None, ngram_max = 3, ngram_min = 1))]
+                        speculative = None, history = None, ngram_max = 3, ngram_min = 1, drafter = "ngram"))]
     #[allow(clippy::too_many_arguments)]
     fn continue_generate<'py>(&self, py: Python<'py>, keep: usize, tokens: Vec<u32>, max_new_tokens: usize,
                               temperature: f32, top_k: usize, top_p: f32, min_p: f32, presence_penalty: f32, seed: u64,
                               stop: Option<Vec<u32>>, think_end: Option<u32>, think_budget: Option<usize>,
                               think_force: Option<Vec<u32>>, think_start: Option<u32>, think_open: bool,
                               on_token: Option<Py<PyAny>>, speculative: Option<usize>, history: Option<Vec<u32>>,
-                              ngram_max: usize, ngram_min: usize) -> PyResult<(Vec<u32>, Bound<'py, PyDict>)> {
+                              ngram_max: usize, ngram_min: usize, drafter: &str) -> PyResult<(Vec<u32>, Bound<'py, PyDict>)> {
+        let use_mtp = match drafter {
+            "ngram" => false,
+            "mtp" => true,
+            other => return Err(PyValueError::new_err(format!("drafter {other:?}: ngram or mtp"))),
+        };
         let sampling = atse_runtime::Sampling::Nucleus { temperature, top_k, top_p, min_p, presence_penalty, seed };
         let stop = stop.unwrap_or_default();
         let think = think_end.map(|end| atse_runtime::ThinkBudget {
@@ -934,6 +1116,11 @@ impl Engine {
             // 2026-11-29: speculative = k (opt-in): n-gram drafts, exact speculative sampling (continue_generate_spec);
             // history = the kept prefix + tokens (required with speculative)
             match (speculative, &history) {
+                // A7: drafter = "mtp": the model's MTP head drafts
+                (Some(k), Some(h)) if use_mtp => {
+                    e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), &mut cb, h, k,
+                                             &mut atse_runtime::MtpDrafter)
+                }
                 (Some(k), Some(h)) => {
                     let mut dr = atse_runtime::NgramDrafter { max_n: ngram_max, min_n: ngram_min };
                     e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), &mut cb, h, k,
@@ -966,6 +1153,7 @@ impl Engine {
         d.set_item("drafted", s.drafted)?;
         d.set_item("accepted", s.accepted)?;
         d.set_item("plain_steps", s.plain_steps)?;
+        d.set_item("lookup_rounds", s.lookup_rounds)?;
         Ok((toks, d))
     }
 
@@ -1186,6 +1374,7 @@ fn _atse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(system_memory, m)?)?;
     m.add_function(wrap_pyfunction!(plan_placement, m)?)?;
     m.add_function(wrap_pyfunction!(nra_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(mtp_time_report, m)?)?;
     m.add("FILE_TENSOR_PREFIX", atse_convert::FILE_TENSOR_PREFIX)?;
     m.add("AtseError", m.py().get_type::<AtseError>())?;
     m.add("CorruptFileError", m.py().get_type::<CorruptFileError>())?;

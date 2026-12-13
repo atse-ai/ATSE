@@ -10,7 +10,8 @@ inputs are captured once from that layer's input ("parallel within layer").
 That makes 8B models feasible on a 16 GB GPU.
 
 What is stored:
-- every decoder linear (q,k,v,o,gate,up,down) as VQ (lossy);
+- every decoder linear (q,k,v,o,gate,up,down; in hybrid models such as
+  Qwen3.5 also the linear-attention in_proj_qkv / in_proj_z / out_proj) as VQ (lossy);
 - optionally the output head as VQ (`--quantize-head`); it is the largest
   matrix in models with untied embeddings;
 - everything else (embeddings, norms, config / tokenizer files) copied
@@ -32,9 +33,13 @@ import torch
 
 from atse import quant_methods as M
 
-LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+           "in_proj_qkv", "in_proj_z", "out_proj")
 SOURCE = {"q_proj": "q_proj", "k_proj": "q_proj", "v_proj": "q_proj", "o_proj": "o_proj",
-          "gate_proj": "gate_proj", "up_proj": "gate_proj", "down_proj": "down_proj"}
+          "gate_proj": "gate_proj", "up_proj": "gate_proj", "down_proj": "down_proj",
+          "in_proj_qkv": "in_proj_qkv", "in_proj_z": "in_proj_qkv", "out_proj": "out_proj"}
+# token mixers (self_attn; linear_attn in hybrid layers) and the MLP; each layer has the ones it has
+SUBS = ("self_attn", "linear_attn", "mlp")
 
 
 def _calibration(tok, n_seqs: int, seq_len: int, seed: int = 0) -> list[list[int]]:
@@ -53,35 +58,47 @@ class _Stop(Exception):
 
 
 @torch.no_grad()
+def _layer_type(model, li: int) -> str:
+    types = getattr(model.config, "layer_types", None) or getattr(getattr(model.config, "text_config", None),
+                                                                   "layer_types", None)
+    return types[li] if types else "full_attention"
+
+
 def _layer_inputs(model, calib, dev):
-    """Run embeddings on the GPU and capture what decoder layer 0 receives."""
+    """Run embeddings on the GPU and capture what decoder layer 0 receives, and the arguments (masks, positions)
+    each layer type receives (hybrid models pass a different mask to linear-attention layers). Every layer is
+    replaced by a stand-in that records and passes its input through; the last one stops the forward."""
     layers = model.model.layers
-    store = {"h": [], "kw": None}
-    real0 = layers[0]
+    store = {"h": [], "kw": {}}
+    real = list(layers)
 
     class Catcher(torch.nn.Module):
-        def __init__(self, inner):
+        def __init__(self, inner, li):
             super().__init__()
-            self.inner = inner
+            self.inner, self.li = inner, li
             self.attention_type = getattr(inner, "attention_type", "full_attention")
 
         def forward(self, hidden, *args, **kwargs):
-            store["h"].append(hidden.detach())
-            if store["kw"] is None:
-                store["kw"] = (args, kwargs)
-            raise _Stop
+            if self.li == 0:
+                store["h"].append(hidden.detach())
+            store["kw"].setdefault(_layer_type(model, self.li), (args, kwargs))
+            if self.li == len(real) - 1:
+                raise _Stop
+            return hidden
 
     model.model.embed_tokens.to(dev)
     model.model.rotary_emb.to(dev)
     if getattr(model.model, "norm", None) is not None:
         model.model.norm.to(dev)
-    layers[0] = Catcher(real0)
+    for li, layer in enumerate(real):
+        layers[li] = Catcher(layer, li)
     for seq in calib:
         try:
             model(torch.tensor([seq], device=dev))
         except _Stop:
             pass
-    layers[0] = real0
+    for li, layer in enumerate(real):
+        layers[li] = layer
     model.model.embed_tokens.cpu()
     return store["h"], store["kw"]
 
@@ -210,17 +227,19 @@ def quantize(src: str, dst: str, *, bits: int = 2, dim: int = 4, group: int = 12
         calib_seqs, calib_len = len(calib), max(len(c) for c in calib)
     else:
         calib = _calibration(AutoTokenizer.from_pretrained(src_dir), calib_seqs, calib_len)
-    hs, (args, kwargs) = _layer_inputs(model, calib, device)
+    hs, layer_kw = _layer_inputs(model, calib, device)
     hs = [h.float() for h in hs]
-    kwargs = {k: v for k, v in kwargs.items() if k not in ("past_key_values", "past_key_value", "use_cache")}
+    layer_kw = {t: (a, {k: v for k, v in kw.items() if k not in ("past_key_values", "past_key_value", "use_cache")})
+                for t, (a, kw) in layer_kw.items()}
     results: dict[str, tuple[M.Result, float, tuple[int, int]]] = {}
     layers = model.model.layers
     for li, layer in enumerate(layers):
         t0 = time.time()
+        args, kwargs = layer_kw[_layer_type(model, li)]
         layer.to(device).float()
         # Capture inputs of each distinct linear source.
         H, cnt, hooks = {}, {}, []
-        for sub in ("self_attn", "mlp"):
+        for sub in (x for x in SUBS if hasattr(layer, x)):
             for name, mod in getattr(layer, sub).named_children():
                 if name in set(SOURCE.values()):
                     def hook(_m, inp, _o, name=name):
@@ -234,7 +253,7 @@ def quantize(src: str, dst: str, *, bits: int = 2, dim: int = 4, group: int = 12
         for hk in hooks:
             hk.remove()
         with torch.no_grad():
-            for sub in ("self_attn", "mlp"):
+            for sub in (x for x in SUBS if hasattr(layer, x)):
                 for name, mod in getattr(layer, sub).named_children():
                     if name not in LINEARS:
                         continue
@@ -296,12 +315,21 @@ def quantize(src: str, dst: str, *, bits: int = 2, dim: int = 4, group: int = 12
                 if k == "atse.source.safetensors":
                     continue  # no longer reproducible byte-for-byte
                 w.add_metadata(k, v)
-            w.add_metadata("atse.quantization", json.dumps(meta))
             names = list(base._where)
+            # the text model's names in the file (a multimodal wrapper stores model.language_model.layers.*)
+            stored = {}
+            for k in results:
+                cands = [k] + ([k.replace("model.", "model.language_model.", 1)] if k.startswith("model.") else [])
+                hit = next((c for c in cands if c in base._where), None)
+                if hit is None:
+                    raise ValueError(f"quantized tensor {k} is not in the converted file")
+                stored[hit] = k
+            meta["tensors"] = {next(h for h, k2 in stored.items() if k2 == k): v for k, v in meta["tensors"].items()}
+            w.add_metadata("atse.quantization", json.dumps(meta))
             for name in names:
                 info = base.tensor_info(name)
-                if name in results:
-                    r, _, shape = results[name]
+                if name in stored:
+                    r, _, shape = results[stored[name]]
                     if method == "gptq-vq":
                         w.add_vq(name, info["dtype"], list(shape), dim=dim, index_bits=index_bits, group=group,
                                  payload=_payload(r, index_bits))

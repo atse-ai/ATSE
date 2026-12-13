@@ -307,6 +307,12 @@ __global__ void k_q8_plain_xq_sum(const float* __restrict__ x, int8_t* __restric
     }
 }
 
+// S3.4 (2026-12-12): one 32-block's contribution with explicit roundings (no contraction), shared by k_q8_i4_gemv and
+// k_q8_i4_gemv_mt so the multi-token kernel is bit-identical per token (the speculative verify step's requirement).
+__device__ __forceinline__ float q4_blk_acc(float acc, float s, float sxb, int isum, float m, float xsb) {
+    return __fadd_rn(acc, __fadd_rn(__fmul_rn(__fmul_rn(s, sxb), (float)isum), __fmul_rn(m, xsb)));
+}
+
 __global__ void __launch_bounds__(128) k_q8_i4_gemv(QView v, const int8_t* __restrict__ xq, const float* __restrict__ sx,
                                                    const float* __restrict__ xs, float* __restrict__ y, int gshift) {
     const int i = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -336,10 +342,84 @@ __global__ void __launch_bounds__(128) k_q8_i4_gemv(QView v, const int8_t* __res
         const int g = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
         const float s = __half2float(sc[g]);
         const float m = v.sym ? -8.f * s : __half2float(mn[g]);
-        acc += (s * __ldg(sx + b)) * (float)isum + m * __ldg(xs + b);
+        acc = q4_blk_acc(acc, s, __ldg(sx + b), isum, m, __ldg(xs + b));
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
     if (lane == 0) y[i] = acc;
+}
+
+// S3.4: k_q8_plain_xq_sum for M rows (blockIdx.y = row; per row the same arithmetic). xq [M, K], sx / xs [M, K/32].
+__global__ void k_q8_plain_xq_sum_mt(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ sx,
+                                     float* __restrict__ xs, int K) {
+    const int row = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const float v = j < K ? __ldg(x + (size_t)row * K + j) : 0.f;
+    float a = fabsf(v), sum = v;
+    for (int o = 16; o > 0; o >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        sum += __shfl_xor_sync(0xffffffff, sum, o);
+    }
+    const float s = a / 127.f;
+    if (j < K) {
+        xq[(size_t)row * K + j] = (int8_t)__float2int_rn(s > 0.f ? v / s : 0.f);
+        if ((threadIdx.x & 31) == 0) {
+            sx[(size_t)row * (K / 32) + (j >> 5)] = s;
+            xs[(size_t)row * (K / 32) + (j >> 5)] = sum;
+        }
+    }
+}
+
+// S3.4: k_q8_i4_gemv for M tokens (verify step / small batches): weights read once, per token the m = 1 arithmetic.
+template <int M>
+__global__ void __launch_bounds__(128) k_q8_i4_gemv_mt(QView v, const int8_t* __restrict__ xq, const float* __restrict__ sx,
+                                                      const float* __restrict__ xs, float* __restrict__ y, int gshift, int m) {
+    const int i = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (i >= v.rows) return;
+    const int KB = v.cols / 32;
+    const uint8_t* row = v.q + (size_t)i * (v.cols / 2);
+    const __half* sc = v.scales + (size_t)i * v.groups;
+    const __half* mn = v.sym ? nullptr : v.mins + (size_t)i * v.groups;
+    float acc[M];
+#pragma unroll
+    for (int e = 0; e < M; ++e) acc[e] = 0.f;
+#pragma unroll 4
+    for (int b = lane; b < KB; b += 32) {
+        const int4 w = __ldg(reinterpret_cast<const int4*>(row + (size_t)b * 16));
+        const int ws[4] = {w.x, w.y, w.z, w.w};
+        int lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo[k] = ws[k] & 0x0F0F0F0F;
+            hi[k] = (ws[k] >> 4) & 0x0F0F0F0F;
+        }
+        const int g = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+        const float s = __half2float(sc[g]);
+        const float mm = v.sym ? -8.f * s : __half2float(mn[g]);
+#pragma unroll
+        for (int e = 0; e < M; ++e) {
+            if (e >= m) break;
+            const int8_t* xt = xq + (size_t)e * v.cols;
+            const int4 a0 = __ldg(reinterpret_cast<const int4*>(xt + (size_t)b * 32));
+            const int4 a1 = __ldg(reinterpret_cast<const int4*>(xt + (size_t)b * 32 + 16));
+            const int as[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            int isum = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int ev = (int)__byte_perm((unsigned)as[2 * k], (unsigned)as[2 * k + 1], 0x6420);
+                const int od = (int)__byte_perm((unsigned)as[2 * k], (unsigned)as[2 * k + 1], 0x7531);
+                isum = __dp4a(lo[k], ev, isum);
+                isum = __dp4a(hi[k], od, isum);
+            }
+            acc[e] = q4_blk_acc(acc[e], s, __ldg(sx + (size_t)e * KB + b), isum, mm, __ldg(xs + (size_t)e * KB + b));
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < M; ++e) {
+        if (e >= m) break;
+        float a = acc[e];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (lane == 0) y[(size_t)e * v.rows + i] = a;
+    }
 }
 
 }  // namespace
@@ -369,6 +449,37 @@ atse_cuda_status atse_cuda_q8_i4_gemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t s
         for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
     k_q8_i4_gemv<<<(unsigned)((n + 3) / 4), 128, 0, ctx->stream>>>(v, xq, sx, xs, dptr<float>(y), gshift);
     return launch_status("q8_i4_gemv");
+}
+
+/* S3.4: q8_i4_gemv for m (1..32) rows of x [m, k]; scratch >= m * atse_cuda_q8_i4_scratch_bytes(k); y [m, n]. Per row
+ * bit-identical to atse_cuda_q8_i4_gemv. */
+atse_cuda_status atse_cuda_q8_i4_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                        int32_t n, int32_t k, int32_t group, int32_t symmetric, int32_t m) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_q(n, k, group, 4);
+    if (s != ATSE_CUDA_OK) return s;
+    if (m < 1 || m > 32 || k % 32 || group % 32 || ((payload | scratch) & 15) != 0) {
+        set_error("q8_i4_gemv_mt: 1 <= m <= 32, k % 32 == 0, group % 32 == 0, 16-byte aligned payload and scratch");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    QView v = make_view(payload, n, k, group, 4, symmetric);
+    int8_t* xq = dptr<int8_t>(scratch);
+    float* sx = reinterpret_cast<float*>(xq + (size_t)m * k);
+    float* xs = sx + (size_t)m * (k / 32);
+    k_q8_plain_xq_sum_mt<<<dim3((unsigned)((k + 255) / 256), (unsigned)m), 256, 0, ctx->stream>>>(dptr<float>(x), xq, sx,
+                                                                                                xs, k);
+    int gshift = -1;
+    const int gb = v.group / 32;
+    if ((gb & (gb - 1)) == 0)
+        for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
+    const unsigned grid = (unsigned)((n + 3) / 4);
+    float* yy = dptr<float>(y);
+    if (m <= 2) k_q8_i4_gemv_mt<2><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, xs, yy, gshift, m);
+    else if (m <= 4) k_q8_i4_gemv_mt<4><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, xs, yy, gshift, m);
+    else if (m <= 8) k_q8_i4_gemv_mt<8><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, xs, yy, gshift, m);
+    else if (m <= 16) k_q8_i4_gemv_mt<16><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, xs, yy, gshift, m);
+    else k_q8_i4_gemv_mt<32><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, xs, yy, gshift, m);
+    return launch_status("q8_i4_gemv_mt");
 }
 
 atse_cuda_status atse_cuda_gemv_bf16(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t y, int32_t m, int32_t n,
@@ -509,9 +620,9 @@ atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_
     ATSE_ENTER(ctx);
     atse_cuda_status s = check_q(n, k, group, 8);
     if (s != ATSE_CUDA_OK) return s;
-    if (m < 1 || m > 8 || atse_cuda_q8_i8_supported(k, group, 8, 1) != ATSE_CUDA_OK || ((payload | scratch) & 15) != 0 ||
+    if (m < 1 || m > 32 || atse_cuda_q8_i8_supported(k, group, 8, 1) != ATSE_CUDA_OK || ((payload | scratch) & 15) != 0 ||
         q8_res_on()) {
-        set_error("q8_i8_gemv_mt: 1 <= m <= 8, k % 32 == 0, group % 32 == 0, aligned, no residual activations");
+        set_error("q8_i8_gemv_mt: 1 <= m <= 32, k % 32 == 0, group % 32 == 0, aligned, no residual activations");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
     QView v = make_view(payload, n, k, group, 8, 1);
@@ -525,9 +636,319 @@ atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_
     const unsigned grid = (unsigned)((n + 3) / 4);
     if (m <= 2) k_q8_i8_gemv_mt<2><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     else if (m <= 4) k_q8_i8_gemv_mt<4><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
-    else k_q8_i8_gemv_mt<8><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
+    else if (m <= 8) k_q8_i8_gemv_mt<8><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
+    else if (m <= 16) k_q8_i8_gemv_mt<16><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
+    else k_q8_i8_gemv_mt<32><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     return launch_status("q8_i8_gemv_mt");
 }
+
+}  // extern "C"
+
+// M1 step (2026-12-12): tensor-core int8 GEMM for the int8 (symmetric, per-group fp16 scales) linears of batched
+// decode (the output head): y [m, n] = sum over 32-blocks b of sc[i][g(b)] * sx[t][b] * (w_i . xq_t)_b, with
+// xq / sx from k_q8_plain_xq_mt (the decode step's activation rounding). IMMA m16n8k32 per 32-block, float epilogue
+// per block. Block = 4 warps; tile 128 weight rows (32 per warp) x 64 tokens; 64-K stages, cp.async double buffer.
+// Not bit-identical to q8_i8_gemv_mt (other summation order): batched decode only, never the verify step.
+namespace {
+constexpr int QTC_BM = 128, QTC_BN = 64, QTC_KS = 64, QTC_LDS = QTC_KS / 4 + 4;   // words per shared row (+4 pad)
+__device__ __forceinline__ void qtc_cp16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void qtc_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N>
+__device__ __forceinline__ void qtc_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+__device__ __forceinline__ void qtc_mma(int* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                        uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+__global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __restrict__ xq,
+                                                      const float* __restrict__ sx, float* __restrict__ y, int M,
+                                                      int gshift) {
+    __shared__ __align__(16) uint32_t sW[2][QTC_BM * QTC_LDS];
+    __shared__ __align__(16) uint32_t sX[2][QTC_BN * QTC_LDS];
+    __shared__ __align__(16) float sS[2][QTC_BN][QTC_KS / 32];
+    const int K = v.cols, KB = K / 32, N = v.rows;
+    const int i0 = blockIdx.x * QTC_BM, t0 = blockIdx.y * QTC_BN;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    const int8_t* W = reinterpret_cast<const int8_t*>(v.q);
+    float acc[2][QTC_BN / 8][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int nt = 0; nt < QTC_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+    // weight rows of this thread's fragments (fixed over K)
+    int rows[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) { rows[a][0] = i0 + warp * 32 + a * 16 + g; rows[a][1] = rows[a][0] + 8; }
+    auto issue = [&](int k0, int ib) {
+        for (int idx = threadIdx.x; idx < QTC_BM * (QTC_KS / 16); idx += 128) {
+            const int rl = idx / (QTC_KS / 16), ch = idx % (QTC_KS / 16), i = i0 + rl;
+            qtc_cp16(&sW[ib][rl * QTC_LDS + ch * 4], W + (size_t)(i < N ? i : 0) * K + k0 + ch * 16, i < N);
+        }
+        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 16); idx += 128) {
+            const int tl = idx / (QTC_KS / 16), ch = idx % (QTC_KS / 16), tk = t0 + tl;
+            qtc_cp16(&sX[ib][tl * QTC_LDS + ch * 4], xq + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16, tk < M);
+        }
+        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 32); idx += 128) {
+            const int tl = idx / (QTC_KS / 32), j = idx % (QTC_KS / 32), tk = t0 + tl;
+            sS[ib][tl][j] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + j) : 0.f;
+        }
+        qtc_commit();
+    };
+    issue(0, 0);
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += QTC_KS, buf ^= 1) {
+        if (k0 + QTC_KS < K) { issue(k0 + QTC_KS, buf ^ 1); qtc_wait<1>(); } else { qtc_wait<0>(); }
+        __syncthreads();
+        const uint32_t* sw = sW[buf];
+        const uint32_t* sb = sX[buf];
+#pragma unroll
+        for (int kb = 0; kb < QTC_KS / 32; ++kb) {
+            const int b = (k0 >> 5) + kb;
+            const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+            float ws[2][2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    ws[a][h] = rows[a][h] < N ? __half2float(v.scales[(size_t)rows[a][h] * v.groups + gi]) : 0.f;
+            const int w = kb * 8 + tid;
+            uint32_t af[2][4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int rl = warp * 32 + a * 16 + g;
+                af[a][0] = sw[rl * QTC_LDS + w];
+                af[a][1] = sw[(rl + 8) * QTC_LDS + w];
+                af[a][2] = sw[rl * QTC_LDS + w + 4];
+                af[a][3] = sw[(rl + 8) * QTC_LDS + w + 4];
+            }
+#pragma unroll
+            for (int nt = 0; nt < QTC_BN / 8; ++nt) {
+                const int tl = nt * 8 + g;
+                const uint32_t b0 = sb[tl * QTC_LDS + w], b1 = sb[tl * QTC_LDS + w + 4];
+                const float s0 = sS[buf][nt * 8 + tid * 2][kb], s1 = sS[buf][nt * 8 + tid * 2 + 1][kb];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    int c[4] = {0, 0, 0, 0};
+                    qtc_mma(c, af[a][0], af[a][1], af[a][2], af[a][3], b0, b1);
+                    acc[a][nt][0] += ws[a][0] * s0 * (float)c[0];
+                    acc[a][nt][1] += ws[a][0] * s1 * (float)c[1];
+                    acc[a][nt][2] += ws[a][1] * s0 * (float)c[2];
+                    acc[a][nt][3] += ws[a][1] * s1 * (float)c[3];
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int nt = 0; nt < QTC_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = rows[a][e >> 1], tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < N && tk < M) y[(size_t)tk * N + i] = acc[a][nt][e];
+            }
+}
+}  // namespace
+extern "C" {
+
+// M1 (optional symbol, 2026-12-12): tensor-core int8 GEMM for batched decode: x [m, k] f32 (any m >= 1), scratch
+// >= m (k + k/8) bytes, int8 symmetric payload [n, k] (groups multiple of 32), y [m, n]. sm_80+, k % 128 == 0.
+// Approximate w.r.t. q8_i8_gemv_mt (summation order); not for the verify step.
+atse_cuda_status atse_cuda_q8_i8_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                        int32_t n, int32_t k, int32_t group, int32_t m) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_q(n, k, group, 8);
+    if (s != ATSE_CUDA_OK) return s;
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ctx->device);
+    if (m < 1 || m > 65535 * QTC_BN || k % QTC_KS || (group ? group : k) % 32 || ((payload | scratch) & 15) != 0 ||
+        major < 8) {
+        set_error("q8_i8_gemm_tc: m >= 1, k % 64 == 0, group % 32 == 0, 16-byte aligned, sm_80+");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    QView v = make_view(payload, n, k, group, 8, 1);
+    int8_t* xq = dptr<int8_t>(scratch);
+    float* sx = reinterpret_cast<float*>(xq + (size_t)m * k);
+    k_q8_plain_xq_mt<<<dim3((unsigned)((k + 255) / 256), (unsigned)m), 256, 0, ctx->stream>>>(dptr<float>(x), xq, sx, k);
+    int gshift = -1;
+    const int gb = v.group / 32;
+    if ((gb & (gb - 1)) == 0)
+        for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
+    k_q8_i8_gemm_tc<<<dim3((unsigned)((n + QTC_BM - 1) / QTC_BM), (unsigned)((m + QTC_BN - 1) / QTC_BN)), 128, 0,
+                      ctx->stream>>>(v, xq, sx, dptr<float>(y), m, gshift);
+    return launch_status("q8_i8_gemm_tc");
+}
+
+}  // extern "C"
+namespace {
+// S3.4 (2026-12-12): k_q8_i4_gemm_tc, the tensor-core GEMM of k_q8_i8_gemm_tc for int4 RTN payloads (codes [n, k/2],
+// low nibble = even column; scales f16; mins f16 when asymmetric): w = (c - 8) s + m_eff, m_eff = min + 8 s
+// (asymmetric) or 0 (symmetric); IMMA on (c - 8) as int8, epilogue per 32-block sc * sx * dot + m_eff * xs (xs = the
+// block's exact activation sum, k_q8_plain_xq_sum_mt). Packed weights staged by cp.async (32 bytes per row per stage),
+// unpacked into the A fragments. Batched decode only (not bit-identical to q8_i4_gemv_mt).
+constexpr int Q4TC_LDS = QTC_KS / 8 + 4;   // packed words per shared row (+4 pad)
+__device__ __forceinline__ uint32_t q4_unpack4(uint32_t w16) {
+    // 4 nibbles (elements e, e+1, e+2, e+3 in nibble order) -> 4 signed bytes c - 8
+    const uint32_t b = (w16 & 0xFu) | ((w16 & 0xF0u) << 4) | ((w16 & 0xF00u) << 8) | ((w16 & 0xF000u) << 12);
+    return __vsub4(b, 0x08080808u);
+}
+__global__ void __launch_bounds__(128) k_q8_i4_gemm_tc(QView v, const int8_t* __restrict__ xq,
+                                                      const float* __restrict__ sx, const float* __restrict__ xsum,
+                                                      float* __restrict__ y, int M, int gshift) {
+    __shared__ __align__(16) uint32_t sW[2][QTC_BM * Q4TC_LDS];
+    __shared__ __align__(16) uint32_t sX[2][QTC_BN * QTC_LDS];
+    __shared__ __align__(16) float sS[2][QTC_BN][QTC_KS / 32];
+    __shared__ __align__(16) float sZ[2][QTC_BN][QTC_KS / 32];
+    const int K = v.cols, KB = K / 32, N = v.rows;
+    const int i0 = blockIdx.x * QTC_BM, t0 = blockIdx.y * QTC_BN;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    const uint8_t* W = v.q;
+    float acc[2][QTC_BN / 8][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int nt = 0; nt < QTC_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[a][nt][e] = 0.f;
+    int rows[2][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) { rows[a][0] = i0 + warp * 32 + a * 16 + g; rows[a][1] = rows[a][0] + 8; }
+    auto issue = [&](int k0, int ib) {
+        for (int idx = threadIdx.x; idx < QTC_BM * (QTC_KS / 32); idx += 128) {   // 16-byte chunks = 32 columns
+            const int rl = idx / (QTC_KS / 32), ch = idx % (QTC_KS / 32), i = i0 + rl;
+            qtc_cp16(&sW[ib][rl * Q4TC_LDS + ch * 4], W + (size_t)(i < N ? i : 0) * (K / 2) + (k0 + ch * 32) / 2, i < N);
+        }
+        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 16); idx += 128) {
+            const int tl = idx / (QTC_KS / 16), ch = idx % (QTC_KS / 16), tk = t0 + tl;
+            qtc_cp16(&sX[ib][tl * QTC_LDS + ch * 4], xq + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16, tk < M);
+        }
+        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 32); idx += 128) {
+            const int tl = idx / (QTC_KS / 32), j = idx % (QTC_KS / 32), tk = t0 + tl;
+            sS[ib][tl][j] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + j) : 0.f;
+            sZ[ib][tl][j] = tk < M ? __ldg(xsum + (size_t)tk * KB + (k0 >> 5) + j) : 0.f;
+        }
+        qtc_commit();
+    };
+    issue(0, 0);
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += QTC_KS, buf ^= 1) {
+        if (k0 + QTC_KS < K) { issue(k0 + QTC_KS, buf ^ 1); qtc_wait<1>(); } else { qtc_wait<0>(); }
+        __syncthreads();
+        const uint32_t* sw = sW[buf];
+        const uint32_t* sb = sX[buf];
+#pragma unroll
+        for (int kb = 0; kb < QTC_KS / 32; ++kb) {
+            const int b = (k0 >> 5) + kb;
+            const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+            float ws[2][2], wm[2][2];
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int r = rows[a][h];
+                    const float sc = r < N ? __half2float(v.scales[(size_t)r * v.groups + gi]) : 0.f;
+                    ws[a][h] = sc;
+                    wm[a][h] = (r < N && !v.sym) ? __half2float(v.mins[(size_t)r * v.groups + gi]) + 8.f * sc : 0.f;
+                }
+            // int8 layout word w = columns 4w .. 4w+3 of the 32-block -> packed word kb*4 + w/2, half w & 1
+            const int w = kb * 8 + tid;
+            uint32_t af[2][4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int rl = warp * 32 + a * 16 + g;
+                const int pw0 = kb * 4 + (tid >> 1), pw1 = kb * 4 + ((tid + 4) >> 1), sh0 = (tid & 1) * 16,
+                          sh1 = ((tid + 4) & 1) * 16;
+                af[a][0] = q4_unpack4(sw[rl * Q4TC_LDS + pw0] >> sh0);
+                af[a][1] = q4_unpack4(sw[(rl + 8) * Q4TC_LDS + pw0] >> sh0);
+                af[a][2] = q4_unpack4(sw[rl * Q4TC_LDS + pw1] >> sh1);
+                af[a][3] = q4_unpack4(sw[(rl + 8) * Q4TC_LDS + pw1] >> sh1);
+            }
+#pragma unroll
+            for (int nt = 0; nt < QTC_BN / 8; ++nt) {
+                const int tl = nt * 8 + g;
+                const uint32_t b0 = sb[tl * QTC_LDS + w], b1 = sb[tl * QTC_LDS + w + 4];
+                const int t0l = nt * 8 + tid * 2;
+                const float s0 = sS[buf][t0l][kb], s1 = sS[buf][t0l + 1][kb];
+                const float z0 = sZ[buf][t0l][kb], z1 = sZ[buf][t0l + 1][kb];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    int c[4] = {0, 0, 0, 0};
+                    qtc_mma(c, af[a][0], af[a][1], af[a][2], af[a][3], b0, b1);
+                    acc[a][nt][0] += ws[a][0] * s0 * (float)c[0] + wm[a][0] * z0;
+                    acc[a][nt][1] += ws[a][0] * s1 * (float)c[1] + wm[a][0] * z1;
+                    acc[a][nt][2] += ws[a][1] * s0 * (float)c[2] + wm[a][1] * z0;
+                    acc[a][nt][3] += ws[a][1] * s1 * (float)c[3] + wm[a][1] * z1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int nt = 0; nt < QTC_BN / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = rows[a][e >> 1], tk = t0 + nt * 8 + tid * 2 + (e & 1);
+                if (i < N && tk < M) y[(size_t)tk * N + i] = acc[a][nt][e];
+            }
+}
+}  // namespace
+
+extern "C" {
+// S3.4 (optional symbol): tensor-core int4 GEMM for batched decode: x [m, k] f32, scratch >= m (k + k/4) bytes, int4
+// RTN payload [n, k] (groups multiple of 32), y [m, n]. sm_80+, k % 64 == 0. Not for the verify step.
+atse_cuda_status atse_cuda_q8_i4_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                        int32_t n, int32_t k, int32_t group, int32_t symmetric, int32_t m) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_q(n, k, group, 4);
+    if (s != ATSE_CUDA_OK) return s;
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ctx->device);
+    if (m < 1 || m > 65535 * QTC_BN || k % QTC_KS || (group ? group : k) % 32 || ((payload | scratch) & 15) != 0 ||
+        major < 8) {
+        set_error("q8_i4_gemm_tc: m >= 1, k % 64 == 0, group % 32 == 0, 16-byte aligned, sm_80+");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    QView v = make_view(payload, n, k, group, 4, symmetric);
+    int8_t* xq = dptr<int8_t>(scratch);
+    float* sx = reinterpret_cast<float*>(xq + (size_t)m * k);
+    float* xs = sx + (size_t)m * (k / 32);
+    k_q8_plain_xq_sum_mt<<<dim3((unsigned)((k + 255) / 256), (unsigned)m), 256, 0, ctx->stream>>>(dptr<float>(x), xq, sx,
+                                                                                                xs, k);
+    int gshift = -1;
+    const int gb = v.group / 32;
+    if ((gb & (gb - 1)) == 0)
+        for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
+    k_q8_i4_gemm_tc<<<dim3((unsigned)((n + QTC_BM - 1) / QTC_BM), (unsigned)((m + QTC_BN - 1) / QTC_BN)), 128, 0,
+                      ctx->stream>>>(v, xq, sx, xs, dptr<float>(y), m, gshift);
+    return launch_status("q8_i4_gemm_tc");
+}
+
+// M1 (optional symbol, 2026-12-12): rows the multi-token q8 GEMVs (nra_q8_gemv_mt, q8_i8_gemv_mt) take per launch.
+int32_t atse_cuda_q8_mt_max_rows(void) { return 32; }
 
 atse_cuda_status atse_cuda_q8_i8_gemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
                                      int32_t n, int32_t k, int32_t group) {

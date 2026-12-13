@@ -11,6 +11,7 @@
 // MATHEMATICAL_SPEC §3 (s = r_i*c_j [*m]; w = s*phi[q]  |  w = c_j * sum_t(+-alpha_t))
 // and multiplies it with x; no reconstructed matrix is written to memory.
 // The dequant kernel writes bf16 rows for the prefill tiles (an explicit conversion).
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <type_traits>
@@ -2020,13 +2021,13 @@ constexpr int MMQC_LQ = MMQ_KS / 8 + 4;   // raw code words per shared row (16 +
 // int32 and the float epilogue runs once per stage instead of once per 32-block (MMQ_OPT_PHASE2: the per-32 epilogue
 // is ~25% of the kernel time). The activation rounding differs (128-wide blocks): a quality-checked mode.
 template <int WM, bool P5, bool SA = false, bool TF = false, int DG = 0, bool TR = false, int TRL = 0, bool AR = false,
-          bool A1 = false>
+          bool A1 = false, int BNO = 0>
 __global__ void __launch_bounds__(MMQ_THREADS)
 k_nra_mmq_b4c(NraView v, const int8_t* __restrict__ xq, const float* __restrict__ sx, float* __restrict__ y,
               int M, int row0, int nrows) {
     constexpr int BM = 4 * 16 * WM;
     constexpr int NT = P5 ? 32 : 16;   // table entries
-    constexpr int BNK = (AR || A1) ? 32 : MMQ_BN;   // token tile (AR: 32, so both activation sets fit; A1: 32, so the int32
+    constexpr int BNK = BNO ? BNO : (AR || A1) ? 32 : MMQ_BN;   // BNO (M1.5): token tile sized to the batch   // token tile (AR: 32, so both activation sets fit; A1: 32, so the int32
                                                    // stage accumulators fit the registers without spills)
     __shared__ __align__(16) uint32_t sQ[2][BM * MMQC_LQ];
     __shared__ __align__(16) uint32_t sH[2][P5 ? BM * 4 : 4];
@@ -2143,10 +2144,15 @@ k_nra_mmq_b4c(NraView v, const int8_t* __restrict__ xq, const float* __restrict_
             return (uint32_t)lut16(raw, tr[0], tr[1], tr[2], tr[3]);
         }
     };
+    // M1 split-K (2026-12-12): gridDim.z > 1 splits the K stages over blocks; block z writes its partial sum to
+    // y + z * M * nrows (the caller reduces the partials in a fixed order). gridDim.z == 1: the whole K, as before.
+    const int nks = K / MMQ_KS, kspl = (nks + (int)gridDim.z - 1) / (int)gridDim.z;
+    const int kbeg = (int)blockIdx.z * kspl * MMQ_KS, kend = min(K, kbeg + kspl * MMQ_KS);
+    if (gridDim.z > 1) y += (size_t)blockIdx.z * (size_t)M * (size_t)nrows;
     __syncthreads();   // mt
-    issue(0, 0);
-    for (int k0 = 0; k0 < K; k0 += MMQ_KS, buf ^= 1) {
-        if (k0 + MMQ_KS < K && ((DG & 1) == 0 || k0 == 0)) {
+    if (kbeg < kend) issue(kbeg, 0);
+    for (int k0 = kbeg; k0 < kend; k0 += MMQ_KS, buf ^= 1) {
+        if (k0 + MMQ_KS < kend && ((DG & 1) == 0 || k0 == kbeg)) {
             issue(k0 + MMQ_KS, buf ^ 1);   // buffer buf ^ 1 was consumed in the previous iteration (synced below)
             cp_async_wait<1>();
         } else {
@@ -2718,6 +2724,47 @@ static bool mmq_tok_fast() {
 static int mmq_actres_mode();
 static bool mmq_actres_on();
 
+// M1 split-K (2026-12-12): number of K splits for a launch of `blocks` blocks with `nks` 128-K stages, and the
+// partial-sum scratch (per device, sized once, never grown during graph capture). ATSE_MMQ_SPLITK=0 turns it off;
+// =N forces N splits (tests). Default: splits until the launch has >= 2 blocks per SM, at least 8 stages per split.
+__global__ void k_splitk_sum(float* __restrict__ y, const float* __restrict__ part, size_t n, int sp) {
+    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n) return;
+    float a = part[e];
+    for (int z = 1; z < sp; ++z) a += part[(size_t)z * n + e];   // fixed order: deterministic
+    y[e] = a;
+}
+static int mmq_splits(atse_cuda_ctx* ctx, int blocks, int nks, size_t ny, float** part) {
+    static const int env = [] { const char* e = getenv("ATSE_MMQ_SPLITK"); return e ? atoi(e) : -1; }();
+    if (env == 0 || env == 1) return 1;
+    static int sms[64] = {};
+    const int dev = ctx->device;
+    if (dev < 0 || dev >= 64) return 1;
+    if (!sms[dev]) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    int sp = env > 1 ? env : 1;
+    if (env < 0) {
+        const int want = 2 * sms[dev];
+        while (blocks * sp < want && nks / (sp * 2) >= 8 && sp < 8) sp *= 2;
+    }
+    sp = std::min(sp, std::max(1, nks));
+    if (sp <= 1) return 1;
+    static float* buf[64] = {};
+    static size_t cap[64] = {};
+    const size_t need = (size_t)sp * ny;
+    if (cap[dev] < need) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(ctx->stream, &cs);
+        if (cs != cudaStreamCaptureStatusNone) return 1;   // no allocation inside a graph capture
+        const size_t want_n = std::max(need, (size_t)8 * 64 * 8192);   // 16 MiB covers 8 splits x 64 rows x 8192
+        if (buf[dev]) { cudaStreamSynchronize(ctx->stream); cudaFree(buf[dev]); }
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], want_n * sizeof(float)) != cudaSuccess) { cudaGetLastError(); return 1; }
+        cap[dev] = want_n;
+    }
+    *part = buf[dev];
+    return sp;
+}
+
 template <bool P5, bool SA>
 static void launch_mmq_b4c(atse_cuda_ctx* ctx, const NraView& v, const int8_t* xq, const float* sx, float* y, int m,
                            int row0, int nrows) {
@@ -2761,6 +2808,33 @@ static void launch_mmq_b4c(atse_cuda_ctx* ctx, const NraView& v, const int8_t* x
             k_nra_mmq_b4c<2, P5, false, false, 0, false, 0, false, true>
                 <<<dim3((unsigned)((nrows + 127) / 128), nt2), MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, y, m, row0, nrows);
         return;
+    }
+    if (!SA && !tf && mmq_diag() == 0 && m > 1) {
+        // M1 (2026-12-12): batched decode sizes. M1.5: the token tile follows the batch (16 / 32 / 64 / 96 tokens:
+        // a 64-token tile at 16 rows spends 3/4 of its MMA and epilogue work on padding); split-K when the launch has
+        // under 2 blocks per SM (M1 step 3b). ATSE_MMQ_BN=0: the 64-token tile of before.
+        static const int bn_on = [] { const char* e = getenv("ATSE_MMQ_BN"); return e ? atoi(e) : 1; }();
+        const int bn = !bn_on ? 64 : m <= 16 ? 16 : m <= 32 ? 32 : m <= 64 ? 64 : m <= 96 ? 96 : 64;
+        const bool sm = bn == 96 || mmq_small_rows(nrows, m);   // 96-token tiles: 64-row tiles (registers, shared memory)
+        const unsigned nr = (unsigned)((nrows + (sm ? 63 : 127)) / (sm ? 64 : 128));
+        const unsigned ntb = (unsigned)((m + bn - 1) / bn);
+        float* part = nullptr;
+        const int sp = mmq_splits(ctx, (int)(nr * ntb), v.cols / MMQ_KS, (size_t)m * nrows, &part);
+        if (sp > 1 || bn != 64) {
+            float* yo = sp > 1 ? part : y;
+            const dim3 gs(nr, ntb, (unsigned)sp);
+#define MMQ_BN_LAUNCH(WMV, BNV) k_nra_mmq_b4c<WMV, P5, false, false, 0, false, 0, false, false, BNV><<<gs, MMQ_THREADS, 0, ctx->stream>>>(v, xq, sx, yo, m, row0, nrows)
+            if (bn == 16) { if (sm) MMQ_BN_LAUNCH(1, 16); else MMQ_BN_LAUNCH(2, 16); }
+            else if (bn == 32) { if (sm) MMQ_BN_LAUNCH(1, 32); else MMQ_BN_LAUNCH(2, 32); }
+            else if (bn == 96) MMQ_BN_LAUNCH(1, 96);
+            else { if (sm) MMQ_BN_LAUNCH(1, 64); else MMQ_BN_LAUNCH(2, 64); }
+#undef MMQ_BN_LAUNCH
+            if (sp > 1) {
+                const size_t ny = (size_t)m * nrows;
+                k_splitk_sum<<<(unsigned)((ny + 255) / 256), 256, 0, ctx->stream>>>(y, part, ny, sp);
+            }
+            return;
+        }
     }
     if (mmq_small_rows(nrows, m)) {
         const unsigned nr = (unsigned)((nrows + 63) / 64);
@@ -3245,9 +3319,9 @@ atse_cuda_status atse_cuda_nra_q8_gemv_mt(atse_cuda_ctx* ctx, uint64_t q, uint64
     atse_cuda_status s = check_nra(n, k, kind, bits, group);
     if (s != ATSE_CUDA_OK) return s;
     const bool p5 = kind >= 8 && bits == 5, b4 = kind < 8 && bits == 4;
-    if (!(p5 || b4) || m < 1 || m > 8 || k % 128 || atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK ||
+    if (!(p5 || b4) || m < 1 || m > 32 || k % 128 || atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK ||
         row0 < 0 || nrows <= 0 || row0 + nrows > n || ((words | q) & 15)) {
-        set_error("nra_q8_gemv_mt: b4 or planar b5, 1 <= m <= 8, k % 128 == 0, valid row range, 16-byte aligned");
+        set_error("nra_q8_gemv_mt: b4 or planar b5, 1 <= m <= 32, k % 128 == 0, valid row range, 16-byte aligned");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
     if (q8_res_choice()) { set_error("nra_q8_gemv_mt: residual activations not supported"); return ATSE_CUDA_ERR_INVALID_ARG; }
@@ -3262,11 +3336,174 @@ atse_cuda_status atse_cuda_nra_q8_gemv_mt(atse_cuda_ctx* ctx, uint64_t q, uint64
 #define MT_LAUNCH(MM)                                                                                                  \
     if (p5) k_nra_q8_gemv_mt<MM, true><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, m);        \
     else k_nra_q8_gemv_mt<MM, false><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yp, row0, nrows, gshift, m);
+    // M1 (2026-12-12): 16 / 32 rows for multi-user batched decode (each weight block still read once)
     if (m <= 2) { MT_LAUNCH(2) }
     else if (m <= 4) { MT_LAUNCH(4) }
-    else { MT_LAUNCH(8) }
+    else if (m <= 8) { MT_LAUNCH(8) }
+    else if (m <= 16) { MT_LAUNCH(16) }
+    else { MT_LAUNCH(32) }
 #undef MT_LAUNCH
     return launch_status("nra_q8_gemv_mt");
+}
+
+// P2 (2026-12-13, UNTESTED: written without the GPU): tensor-core multi-token GEMM for batched decode of 2..16 users,
+// NRA b4 (SSF / SSFG, non-planar), after the idea of vLLM's Marlin kernel: at a few tokens the work must stay bound by
+// the weight reads, not by the arithmetic. k_nra_q8_gemv_mt spends ~150 instructions per lane for every 16 weight bytes
+// at 8 tokens (one row per warp, every token's activations reloaded per row, 8 dp4a per token), so an 8-user step cost
+// as much as a 16-user MMQ step (13.9 vs 14.1 ms on a 9B hybrid model). Here one warp owns 16 rows and one int8 MMA m16n8k32 does
+// 16 rows x 8 tokens x one 32-block:
+//   * thread (g = lane / 4, t = lane % 4) loads, per 128-column stage and row (g, g + 8), the 32-bit code word t of
+//     each 32-block j (word 4 j + t of the stage = columns 8 t .. 8 t + 7 of block j); the 4 threads of a group read a
+//     row's 16 contiguous bytes per block, so every 32-byte sector is used whole (through L1);
+//   * lut16 turns the low / high 4 codes into the int8 levels a0 / a2 (row g) and a1 / a3 (row g + 8): the k-slots
+//     4 t .. 4 t + 3 of the MMA hold columns 8 t .. 8 t + 3 of the block and slots 16 + 4 t .. hold 8 t + 4 .. 8 t + 7.
+//     The B fragment uses the same column order (b0 / b1 = token g's int8 activations at 8 t .. 8 t + 7: one 8-byte
+//     load), so the int32 dot product is exact whatever the slot order;
+//   * per block the int32 results are scaled by m_ig (SSFG modifier) * s_tb (the token's block scale) into f32
+//     accumulators; y = r_i * t_phi * acc, as the q8 GEMVs.
+// Split-K (mmq_splits) keeps >= 2 blocks per SM; the partial sums are added in a fixed order (deterministic).
+// Not bit-identical to the m = 1 GEMV (another f32 order): the verify step keeps k_nra_q8_gemv_mt.
+}  // extern "C" (the kernel template needs C++ linkage)
+namespace {
+template <int NTILE>
+__global__ void __launch_bounds__(128) k_nra_tc_small(NraView v, const int8_t* __restrict__ xq,
+                                                     const float* __restrict__ sx, float* __restrict__ y, int row0,
+                                                     int nrows, int gshift, int m, int kpb, size_t split_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const int lane = threadIdx.x & 31;
+    // int8 level table (as k_nra_q8_gemv_mt, 16 levels)
+    const float lv = lane < 16 ? __ldg(atbl + lane) : 0.f;
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = lane < 16 && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (lane & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    const uint32_t t0 = __shfl_sync(0xffffffff, pk, 0), t1 = __shfl_sync(0xffffffff, pk, 4);
+    const uint32_t t2 = __shfl_sync(0xffffffff, pk, 8), t3 = __shfl_sync(0xffffffff, pk, 12);
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[16 + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, g = lane >> 2, tg = lane & 3;
+    const int wrow = blockIdx.x * 64 + warp * 16;
+    if (wrow >= nrows) return;
+    const int ilA = wrow + g, ilB = wrow + g + 8;
+    const int iA = row0 + min(ilA, nrows - 1), iB = row0 + min(ilB, nrows - 1);   // rows past the range: not written
+    const int K = v.cols, KB = K / 32, NK = K / 128;
+    const uint32_t* rowA = v.words + (size_t)iA * v.wpr + tg;
+    const uint32_t* rowB = v.words + (size_t)iB * v.wpr + tg;
+    const uint32_t* modA = v.words + (size_t)v.rows * v.wpr + (size_t)iA * v.mpr;
+    const uint32_t* modB = v.words + (size_t)v.rows * v.wpr + (size_t)iB * v.mpr;
+    const int kk0 = blockIdx.y * kpb, kk1 = min(NK, kk0 + kpb);
+    float acc[NTILE][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+#pragma unroll 2
+    for (int kk = kk0; kk < kk1; ++kk) {
+        uint32_t wa[4], wb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wa[j] = __ldg(rowA + kk * 16 + 4 * j);
+            wb[j] = __ldg(rowB + kk * 16 + 4 * j);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int blk = kk * 4 + j;
+            const uint32_t a0 = (uint32_t)lut16(wa[j], t0, t1, t2, t3), a2 = (uint32_t)lut16(wa[j] >> 16, t0, t1, t2, t3);
+            const uint32_t a1 = (uint32_t)lut16(wb[j], t0, t1, t2, t3), a3 = (uint32_t)lut16(wb[j] >> 16, t0, t1, t2, t3);
+            float mA = 1.f, mB = 1.f;
+            if (ssfg) {
+                const int gi = gshift >= 0 ? (blk >> gshift) : (blk * 32) / v.group;
+                mA = mt[getbits(modA, gi, 4)];
+                mB = mt[getbits(modB, gi, 4)];
+            }
+#pragma unroll
+            for (int nt = 0; nt < NTILE; ++nt) {
+                const int tb = nt * 8 + g;          // this thread's B-fragment token
+                uint2 bx = make_uint2(0u, 0u);
+                if (tb < m) bx = __ldg(reinterpret_cast<const uint2*>(xq + (size_t)tb * K + (size_t)blk * 32 + 8 * tg));
+                int c0, c1, c2, c3;
+                const int z = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                             "{%10,%11,%12,%13};\n"
+                             : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx.x), "r"(bx.y), "r"(z), "r"(z), "r"(z), "r"(z));
+                const int tc = nt * 8 + 2 * tg;     // this thread's C-fragment tokens tc, tc + 1
+                const float s0 = tc < m ? __ldg(sx + (size_t)tc * KB + blk) : 0.f;
+                const float s1 = tc + 1 < m ? __ldg(sx + (size_t)(tc + 1) * KB + blk) : 0.f;
+                acc[nt][0] = fmaf(mA * s0, (float)c0, acc[nt][0]);
+                acc[nt][1] = fmaf(mA * s1, (float)c1, acc[nt][1]);
+                acc[nt][2] = fmaf(mB * s0, (float)c2, acc[nt][2]);
+                acc[nt][3] = fmaf(mB * s1, (float)c3, acc[nt][3]);
+            }
+        }
+    }
+    float* yo = y + (size_t)blockIdx.y * split_stride;
+    const float rA = r[iA] * tphi, rB = r[iB] * tphi;
+#pragma unroll
+    for (int nt = 0; nt < NTILE; ++nt) {
+        const int tc = nt * 8 + 2 * tg;
+        if (ilA < nrows) {
+            if (tc < m) yo[(size_t)tc * nrows + ilA] = rA * acc[nt][0];
+            if (tc + 1 < m) yo[(size_t)(tc + 1) * nrows + ilA] = rA * acc[nt][1];
+        }
+        if (ilB < nrows) {
+            if (tc < m) yo[(size_t)tc * nrows + ilB] = rB * acc[nt][2];
+            if (tc + 1 < m) yo[(size_t)(tc + 1) * nrows + ilB] = rB * acc[nt][3];
+        }
+    }
+#else
+    __trap();   // the entry point refuses devices below sm_80
+#endif
+}
+}  // namespace
+extern "C" {
+
+// P2 (optional symbol, 2026-12-13, UNTESTED): y [m, nrows] = rows [row0, row0 + nrows) of an NRA b4 weight (SSF /
+// SSFG) applied to m (1..16) tokens quantized by atse_cuda_nra_mmq_quant(m) (xq [m, k], then s [m, k/32]), through
+// the tensor cores (sm_80+). Same arithmetic scheme as atse_cuda_nra_q8_gemv_mt, another f32 summation order.
+atse_cuda_status atse_cuda_nra_tc_small(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux, uint64_t y,
+                                       int32_t n, int32_t k, int32_t kind, int32_t bits, int32_t group, int32_t row0,
+                                       int32_t nrows, int32_t m) {
+    ATSE_ENTER(ctx);
+    atse_cuda_status s = check_nra(n, k, kind, bits, group);
+    if (s != ATSE_CUDA_OK) return s;
+    if (!(kind < 8 && bits == 4) || m < 1 || m > 16 || k % 128 ||
+        atse_cuda_nra_q8_supported(k, kind, bits, group) != ATSE_CUDA_OK || row0 < 0 || nrows <= 0 || row0 + nrows > n ||
+        ((words | q) & 15)) {
+        set_error("nra_tc_small: b4 (SSF / SSFG), 1 <= m <= 16, k % 128 == 0, valid row range, 16-byte aligned");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (q8_res_choice()) { set_error("nra_tc_small: residual activations not supported"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    static int major[64] = {};
+    const int dev = ctx->device;
+    if (dev >= 0 && dev < 64 && !major[dev]) cudaDeviceGetAttribute(&major[dev], cudaDevAttrComputeCapabilityMajor, dev);
+    if (dev < 0 || dev >= 64 || major[dev] < 8) {
+        set_error("nra_tc_small: needs sm_80 or newer");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    NraView v = make_nra(words, aux, n, k, kind, bits, group);
+    const int8_t* xq = dptr<int8_t>(q);
+    const float* sx = reinterpret_cast<const float*>(xq + (size_t)m * k);
+    int gshift = -1;
+    if ((kind & 7) == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+        for (gshift = 0; (32 << gshift) < group; ++gshift) {}
+    const int nr = (nrows + 63) / 64, nk = k / 128;
+    const size_t ny = (size_t)m * nrows;
+    float* part = nullptr;
+    const int sp = mmq_splits(ctx, nr, nk, ny, &part);
+    const int kpb = (nk + sp - 1) / sp;
+    float* yp = dptr<float>(y);
+    float* yo = sp > 1 ? part : yp;
+    const dim3 grid((unsigned)nr, (unsigned)sp);
+    if (m <= 8) k_nra_tc_small<1><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yo, row0, nrows, gshift, m, kpb, ny);
+    else k_nra_tc_small<2><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, yo, row0, nrows, gshift, m, kpb, ny);
+    if (sp > 1) k_splitk_sum<<<(unsigned)((ny + 255) / 256), 256, 0, ctx->stream>>>(yp, part, ny, sp);
+    return launch_status("nra_tc_small");
 }
 
 // Gen 1 D3 (optional symbol): `nparts` (1..3) NRA linears sharing x (same k, kind, bits, group), each y_p = W_p x,
@@ -3386,6 +3623,282 @@ static atse_cuda_status q8_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t 
     }
     k_nra_q8_gemv_parts<7, 1><<<(unsigned)blk, 128, 0, ctx->stream>>>(P, k, res);
     return launch_status("nra_q8_gemv_parts_mixed");
+}
+
+}  // extern "C"
+
+// ---- MoE step X2 (2026-12-13): device-routed MoE for decode steps -------------------------------------------------
+// UNTESTED (written without a GPU run). A routed MoE layer of a few tokens (decode, batched decode of <= 16 users,
+// verify steps) in five launches with no host round trip, so a decode step stays inside one CUDA graph:
+//   k_moe_route  softmax over the router logits, top-k (ties: lower index), renormalized weights; sigmoid shared gate
+//   k_moe_xq     per (token, slot): int8 x * c of the chosen expert's gate and up matrices (32-blocks, f32 scales)
+//   k_moe_gu     gate / up GEMVs of every slot (the b4 q8 body; expert chosen through a device table)
+//   k_moe_act    h = silu(g) * u * routing weight * c_down, int8 per 32-block
+//   k_moe_down   per token and output row: the k experts' down rows as one dot product over k * I columns, plus the
+//                gated shared expert's output; written to out (no atomics, no scatter)
+// Expert table: per expert 6 device addresses {gate words, gate aux, up words, up aux, down words, down aux}; every
+// expert of a layer has the same NRA spec (b4, SSF / SSFG, one group), H % 128 == 0, I % 128 == 0, k <= 16.
+namespace {
+
+struct MoeExp { uint64_t gw, ga, uw, ua, dw, da; };
+
+__device__ __forceinline__ NraView nra_view_d(uint64_t w, uint64_t a, int rows, int cols, int kind, int bits,
+                                              int group) {
+    NraView v{};
+    v.words = reinterpret_cast<const uint32_t*>(w);
+    v.aux = reinterpret_cast<const float*>(a);
+    v.planar = 0;
+    v.rows = rows; v.cols = cols; v.kind = kind; v.bits = bits; v.group = group;
+    v.wpr = (int)(((int64_t)cols * bits + 31) / 32);
+    v.mpr = kind == NRA_SSFG ? ((cols / group) * 4 + 31) / 32 : 0;
+    return v;
+}
+
+// block-wide (value, index) maximum, larger value first, then the lower index; 256 threads
+__device__ __forceinline__ void moe_argmax(float& bv, int& bi, float* sv, int* si) {
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __syncthreads();
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    bv = sv[0]; bi = si[0];
+    for (int q = 1; q < (int)(blockDim.x >> 5); ++q)
+        if (sv[q] > bv || (sv[q] == bv && si[q] < bi)) { bv = sv[q]; bi = si[q]; }
+}
+
+__global__ void __launch_bounds__(256) k_moe_route(const float* __restrict__ logits, const float* __restrict__ glog,
+                                                   int E, int k, int norm, int* __restrict__ idx,
+                                                   float* __restrict__ w, float* __restrict__ sg) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int tok = blockIdx.x, tid = threadIdx.x;
+    const float* lg = logits + (size_t)tok * E;
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int e = tid + 256 * q;
+        v[q] = e < E ? __ldg(lg + e) : -INFINITY;
+    }
+    // max and sum of exp (softmax denominator)
+    float m = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    int dummy = 0;
+    moe_argmax(m, dummy, sv, si);
+    float z = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) z += tid + 256 * q < E ? __expf(v[q] - m) : 0.f;
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffff, z, o);
+    __syncthreads();
+    if ((tid & 31) == 0) sv[tid >> 5] = z;
+    __syncthreads();
+    z = 0.f;
+    for (int q = 0; q < (int)(blockDim.x >> 5); ++q) z += sv[q];
+    float sum = 0.f;
+    for (int j = 0; j < k; ++j) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int e = tid + 256 * q;
+            if (e < E && (v[q] > bv || (v[q] == bv && e < bi))) { bv = v[q]; bi = e; }
+        }
+        moe_argmax(bv, bi, sv, si);
+        if (bi % 256 == tid) v[bi / 256] = -INFINITY;
+        if (tid == 0) {
+            const float p = __expf(bv - m) / z;
+            idx[tok * k + j] = bi;
+            w[tok * k + j] = p;
+            sum += p;
+        }
+    }
+    if (tid == 0) {
+        if (norm)
+            for (int j = 0; j < k; ++j) w[tok * k + j] /= sum;
+        if (glog && sg) sg[tok] = 1.f / (1.f + __expf(-__ldg(glog + tok)));
+    }
+}
+
+// xq per slot: [gate: H int8 | H/32 f32][up: H int8 | H/32 f32]
+__global__ void __launch_bounds__(128) k_moe_xq(const float* __restrict__ x, const MoeExp* __restrict__ tab,
+                                                const int* __restrict__ idx, int k, int H, int I,
+                                                int8_t* __restrict__ xq) {
+    const int slot = blockIdx.x, tok = slot / k;
+    const MoeExp ex = tab[idx[slot]];
+    const float* cg = reinterpret_cast<const float*>(ex.ga) + I;   // aux = r[rows = I], c[cols = H], ...
+    const float* cu = reinterpret_cast<const float*>(ex.ua) + I;
+    const float* xr = x + (size_t)tok * H;
+    const size_t P = (size_t)H + H / 8;
+    int8_t* base = xq + (size_t)slot * 2 * P;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, KB = H / 32;
+    for (int b = warp; b < 2 * KB; b += 4) {
+        const int part = b >= KB, bb = b - part * KB, col = bb * 32 + lane;
+        const float val = __ldg(xr + col) * __ldg((part ? cu : cg) + col);
+        float a = fabsf(val);
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        const float s = a / 127.f;
+        int8_t* q = base + part * P;
+        q[col] = (int8_t)__float2int_rn(s > 0.f ? val / s : 0.f);
+        if (lane == 0) reinterpret_cast<float*>(q + H)[bb] = s;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_gu(const MoeExp* __restrict__ tab, const int* __restrict__ idx,
+                                                const int8_t* __restrict__ xq, float* __restrict__ gu, int H, int I,
+                                                int kind, int group, int gshift) {
+    const int slot = blockIdx.y, nb = (I + 3) / 4;
+    const int part = (int)blockIdx.x >= nb, blk = blockIdx.x - part * nb;
+    const MoeExp ex = tab[idx[slot]];
+    const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, 4, group);
+    const size_t P = (size_t)H + H / 8;
+    const int8_t* q = xq + (size_t)slot * 2 * P + part * P;
+    q8_body_b4<1>(v, q, reinterpret_cast<const float*>(q + H), gu + (size_t)slot * 2 * I + part * I, 0, I, gshift, blk);
+}
+
+// hq per slot: [I int8 | I/32 f32]
+__global__ void __launch_bounds__(128) k_moe_act(const float* __restrict__ gu, const MoeExp* __restrict__ tab,
+                                                 const int* __restrict__ idx, const float* __restrict__ w, int H,
+                                                 int I, int8_t* __restrict__ hq) {
+    const int slot = blockIdx.x;
+    const float* cd = reinterpret_cast<const float*>(tab[idx[slot]].da) + H;   // down aux: r[H], c[I], ...
+    const float wt = __ldg(w + slot);
+    const float* g = gu + (size_t)slot * 2 * I;
+    int8_t* q = hq + (size_t)slot * ((size_t)I + I / 8);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int b = warp; b < I / 32; b += 4) {
+        const int col = b * 32 + lane;
+        const float gv = g[col], uv = g[I + col];
+        const float val = gv / (1.f + __expf(-gv)) * uv * wt * __ldg(cd + col);
+        float a = fabsf(val);
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        const float s = a / 127.f;
+        q[col] = (int8_t)__float2int_rn(s > 0.f ? val / s : 0.f);
+        if (lane == 0) reinterpret_cast<float*>(q + I)[b] = s;
+    }
+}
+
+constexpr int MOE_MAX_K = 16;
+
+__global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab, const int* __restrict__ idx,
+                                                  const int8_t* __restrict__ hq, int k, int H, int I, int kind,
+                                                  int group, int gshift, const float* __restrict__ shared,
+                                                  const float* __restrict__ sg, float* __restrict__ out) {
+    __shared__ uint32_t s_t[MOE_MAX_K][4];
+    __shared__ float s_tphi[MOE_MAX_K];
+    __shared__ float s_mt[MOE_MAX_K][16];
+    __shared__ uint64_t s_dw[MOE_MAX_K], s_da[MOE_MAX_K];
+    const int tok = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool ssfg = kind == NRA_SSFG;
+    // per chosen expert: int8 level table (as q8_body_b4: t_phi = max|phi| / 127, phi8 = rn(phi / t_phi)), mod table
+    for (int j = warp; j < k; j += 4) {
+        const MoeExp ex = tab[idx[tok * k + j]];
+        const float* atbl = reinterpret_cast<const float*>(ex.da) + H + I;
+        const float lv = lane < 16 ? __ldg(atbl + lane) : 0.f;
+        float tmax = fabsf(lv);
+        for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+        const float tphi = tmax / 127.f;
+        const int q8l = lane < 16 && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+        uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (lane & 3));
+        pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+        pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+        if (lane < 16 && (lane & 3) == 0) s_t[j][lane >> 2] = pk;
+        if (lane < 16) s_mt[j][lane] = ssfg ? __ldg(atbl + 16 + lane) : 1.f;
+        if (lane == 0) { s_tphi[j] = tphi; s_dw[j] = ex.dw; s_da[j] = ex.da; }
+    }
+    __syncthreads();
+    const int i = blockIdx.x * 4 + warp;
+    if (i >= H) return;
+    const int KBe = I / 32, wpr = I / 8, mpr = ssfg ? ((I / group) * 4 + 31) / 32 : 0;
+    const size_t PI = (size_t)I + I / 8;
+    float acc = 0.f;
+    for (int b = lane; b < k * KBe; b += 32) {
+        const int j = b / KBe, bb = b - j * KBe;
+        const uint32_t* dw = reinterpret_cast<const uint32_t*>(s_dw[j]);
+        const float* da = reinterpret_cast<const float*>(s_da[j]);
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(dw + (size_t)i * wpr + bb * 4));
+        const int8_t* hb = hq + (size_t)(tok * k + j) * PI;
+        const int4 xa = __ldg(reinterpret_cast<const int4*>(hb + bb * 32));
+        const int4 xb = __ldg(reinterpret_cast<const int4*>(hb + bb * 32 + 16));
+        const float s = __ldg(reinterpret_cast<const float*>(hb + I) + bb);
+        const uint32_t t0 = s_t[j][0], t1 = s_t[j][1], t2 = s_t[j][2], t3 = s_t[j][3];
+        int isum = __dp4a(lut16(q.x, t0, t1, t2, t3), xa.x, 0);
+        isum = __dp4a(lut16(q.x >> 16, t0, t1, t2, t3), xa.y, isum);
+        isum = __dp4a(lut16(q.y, t0, t1, t2, t3), xa.z, isum);
+        isum = __dp4a(lut16(q.y >> 16, t0, t1, t2, t3), xa.w, isum);
+        isum = __dp4a(lut16(q.z, t0, t1, t2, t3), xb.x, isum);
+        isum = __dp4a(lut16(q.z >> 16, t0, t1, t2, t3), xb.y, isum);
+        isum = __dp4a(lut16(q.w, t0, t1, t2, t3), xb.z, isum);
+        isum = __dp4a(lut16(q.w >> 16, t0, t1, t2, t3), xb.w, isum);
+        float mm = 1.f;
+        if (ssfg) {
+            const uint32_t* mods = dw + (size_t)H * wpr + (size_t)i * mpr;
+            const int gi = gshift >= 0 ? (bb >> gshift) : (bb * 32) / group;
+            mm = s_mt[j][getbits(mods, gi, 4)];
+        }
+        acc += (__ldg(da + i) * s_tphi[j]) * mm * s * (float)isum;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) {
+        const size_t oi = (size_t)tok * H + i;
+        if (shared) acc += (sg ? __ldg(sg + tok) : 1.f) * __ldg(shared + oi);
+        out[oi] = acc;
+    }
+}
+
+size_t moe_al16(size_t x) { return (x + 15) & ~(size_t)15; }
+
+}  // namespace
+
+extern "C" {
+
+int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I) {
+    if (t <= 0 || k <= 0 || H <= 0 || I <= 0) return -1;
+    const size_t s = (size_t)t * k;
+    return (int64_t)(moe_al16(s * 2 * ((size_t)H + H / 8)) + moe_al16(s * 2 * I * 4) + moe_al16(s * ((size_t)I + I / 8)));
+}
+
+atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t, int32_t E,
+                                     int32_t k, int32_t norm, uint64_t idx, uint64_t w, uint64_t sg) {
+    ATSE_ENTER(ctx);
+    if (t <= 0 || E <= 0 || E > 1024 || k <= 0 || k > E || k > MOE_MAX_K) {
+        set_error("moe_route: 1 <= k <= min(E, 16), E <= 1024, t > 0");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_moe_route<<<(unsigned)t, 256, 0, ctx->stream>>>(dptr<float>(logits), glog ? dptr<float>(glog) : nullptr, E, k,
+                                                      norm, dptr<int>(idx), dptr<float>(w),
+                                                      sg ? dptr<float>(sg) : nullptr);
+    return launch_status("moe_route");
+}
+
+atse_cuda_status atse_cuda_moe_b4_decode(atse_cuda_ctx* ctx, uint64_t x, uint64_t tab, uint64_t idx, uint64_t w,
+                                         int32_t t, int32_t k, int32_t H, int32_t I, int32_t kind, int32_t group,
+                                         uint64_t scratch, uint64_t shared, uint64_t sg, uint64_t out) {
+    ATSE_ENTER(ctx);
+    if (t <= 0 || k <= 0 || k > MOE_MAX_K || H % 128 || I % 128 || (kind != NRA_SSF && kind != NRA_SSFG) ||
+        atse_cuda_nra_q8_supported(H, kind, 4, group) != ATSE_CUDA_OK ||
+        atse_cuda_nra_q8_supported(I, kind, 4, group) != ATSE_CUDA_OK || (scratch & 15) || (x & 3)) {
+        set_error("moe_b4_decode: b4 SSF / SSFG experts, H % 128 == 0, I % 128 == 0, k <= 16, aligned scratch");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    int gshift = -1;
+    if (kind == NRA_SSFG && ((group / 32) & (group / 32 - 1)) == 0)
+        for (gshift = 0; (32 << gshift) < group; ++gshift) {}
+    const size_t s = (size_t)t * k;
+    int8_t* xq = dptr<int8_t>(scratch);
+    float* gu = reinterpret_cast<float*>(xq + moe_al16(s * 2 * ((size_t)H + H / 8)));
+    int8_t* hq = reinterpret_cast<int8_t*>(gu) + moe_al16(s * 2 * I * 4);
+    const MoeExp* tb = dptr<MoeExp>(tab);
+    const int* ix = dptr<int>(idx);
+    k_moe_xq<<<(unsigned)s, 128, 0, ctx->stream>>>(dptr<float>(x), tb, ix, k, H, I, xq);
+    k_moe_gu<<<dim3((unsigned)(2 * ((I + 3) / 4)), (unsigned)s), 128, 0, ctx->stream>>>(tb, ix, xq, gu, H, I, kind,
+                                                                                         group, gshift);
+    k_moe_act<<<(unsigned)s, 128, 0, ctx->stream>>>(gu, tb, ix, dptr<float>(w), H, I, hq);
+    k_moe_down<<<dim3((unsigned)((H + 3) / 4), (unsigned)t), 128, 0, ctx->stream>>>(
+        tb, ix, hq, k, H, I, kind, group, gshift, shared ? dptr<float>(shared) : nullptr,
+        sg ? dptr<float>(sg) : nullptr, dptr<float>(out));
+    return launch_status("moe_b4_decode");
 }
 
 }  // extern "C"
