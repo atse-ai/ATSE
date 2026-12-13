@@ -915,6 +915,27 @@ fn spec_lookup_env() -> Option<(usize, usize, bool)> {
 /// X4 (12-13): ATSE_MOE_STATS=<file> (host routing, ATSE_MOE_DEV=0): per MoE layer and expert, the number of tokens
 /// routed and the summed routing weight, as JSON {"layers", "experts", "count": [[..]], "weight": [[..]]}, rewritten
 /// after every last MoE layer. The layer is the call number modulo the MoE layer count (layers run in order).
+/// X4 (12-13): ATSE_MOE_DUMP=<dir> (host routing, ATSE_MOE_DEV=0): every MoE layer appends its normalized input rows
+/// (f16, hidden wide) to <dir>/layer_NN.f16 (calibration activations for a GPTQ-style quantizer). The layer is the
+/// call number modulo the MoE layer count, as for ATSE_MOE_STATS.
+fn moe_dump_dir() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("ATSE_MOE_DUMP").ok().filter(|s| !s.is_empty())).as_deref()
+}
+
+fn moe_dump_add(dir: &str, nl: usize, x: &[f32]) {
+    use std::io::Write;
+    static N: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    let mut g = N.lock().unwrap_or_else(|e| e.into_inner());
+    let layer = *g % nl;
+    *g += 1;
+    let bytes: Vec<u8> = x.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+    let path = std::path::Path::new(dir).join(format!("layer_{layer:02}.f16"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(&bytes);
+    }
+}
+
 fn moe_stats_path() -> Option<&'static str> {
     static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     P.get_or_init(|| std::env::var("ATSE_MOE_STATS").ok().filter(|s| !s.is_empty())).as_deref()
@@ -4245,6 +4266,12 @@ impl Engine {
         let mc = c.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without a MoE config".into()))?;
         let ctx = &self.ctx;
         let w = &self.work;
+        if let Some(dir) = moe_dump_dir() {
+            // X4 calibration: append this layer's normalized MoE input (t x hidden, f16) to DIR/layer_NN.f16
+            let nl = c.layers.saturating_sub(mc.first_dense).max(1);
+            let x = ctx.download_f32(xn, t * c.hidden)?;
+            moe_dump_add(dir, nl, &x);
+        }
         let mw = w.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without its scratch".into()))?;
         let h = c.hidden;
         if let (Some((tab, spec)), Some(scr)) = (m.dev.as_ref().filter(|_| t <= MOE_DEV_MAX && mc.softmax), mw.dev_scratch.as_ref()) {
