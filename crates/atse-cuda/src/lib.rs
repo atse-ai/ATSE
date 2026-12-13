@@ -652,6 +652,15 @@ impl Context {
         self.check(unsafe { (self.api().pool_reserve)(self.raw(), bytes) })
     }
 
+    /// Smallest request the pool takes from the reserved arena (mirrors kArenaMin in context.hpp).
+    pub const ARENA_MIN: u64 = 256 << 10;
+
+    /// Arena bytes of one request: its rounded size when the arena takes it, else 0.
+    pub fn arena_part(bytes: u64) -> u64 {
+        let r = Self::pool_round(bytes);
+        if r >= Self::ARENA_MIN { r } else { 0 }
+    }
+
     /// Size the pool rounds a request of `bytes` to (mirrors the C++ pool).
     pub fn pool_round(bytes: u64) -> u64 {
         if bytes <= 512 {
@@ -659,6 +668,9 @@ impl Context {
         }
         if bytes >= 1 << 20 {
             return bytes.div_ceil(65536) * 65536;
+        }
+        if bytes >= Self::ARENA_MIN {
+            return bytes.div_ceil(4096) * 4096;
         }
         let p = bytes.next_power_of_two();
         let step = (p / 8).max(512);
@@ -1954,7 +1966,9 @@ impl Context {
     /// MoE step X2 (2026-12-13): true when the backend has the device-routed MoE kernels.
     pub fn has_moe_dev(&self) -> bool {
         let a = self.api();
+        // X4 (2026-12-13): the expert table has 7 words per expert (+ bits); an older backend reads 6
         a.moe_b4_scratch.is_some() && a.moe_route.is_some() && a.moe_b4_decode.is_some()
+            && a.moe_tab_words.map_or(false, |f| unsafe { f() } == 7)
     }
 
     /// Scratch bytes of [`Self::moe_b4_decode`] for t tokens, k experts each, hidden H, expert width I.
@@ -1984,8 +1998,8 @@ impl Context {
     }
 
     /// MoE step X2 (UNTESTED): the routed experts of t tokens on the device (see atse_cuda.h). `tab` holds
-    /// 6 u64 device addresses per expert (gate words / aux, up words / aux, down words / aux), every expert NRA b4 of
-    /// spec `q`; out [t][h] = routed sum (+ sg * shared).
+    /// 7 u64 per expert (gate words / aux, up words / aux, down words / aux device addresses, then the expert's bits:
+    /// 3 or 4, X4), every expert NRA SSF / SSFG of the kind / group of `q`; out [t][h] = routed sum (+ sg * shared).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_b4_decode(&self, x: DView, tab: DView, idx: DView, w: DView, t: usize, k: usize, h: usize, i: usize,
                          q: NraSpec, scratch: DView, shared: Option<DView>, sg: Option<DView>, out: DView) -> Result<()> {
@@ -1997,8 +2011,8 @@ impl Context {
         scratch.need(self.moe_b4_scratch(t, k, h, i)?, "moe_b4_decode scratch")?;
         if let Some(s) = shared { s.need((t * h) as u64 * F32, "moe_b4_decode shared")?; }
         if let Some(s) = sg { s.need(t as u64 * F32, "moe_b4_decode sg")?; }
-        if q.bits != 4 || !(q.kind == 1 || q.kind == 2) {
-            return Err(bad("moe_b4_decode: b4 SSF / SSFG experts only"));
+        if !(q.bits == 3 || q.bits == 4) || !(q.kind == 1 || q.kind == 2) {
+            return Err(bad("moe_b4_decode: b3 / b4 SSF / SSFG experts only"));
         }
         // SAFETY: sizes checked above (the expert table's addresses come from live device buffers of the engine).
         self.check(unsafe {

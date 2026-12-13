@@ -341,6 +341,8 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_nra_tc_small(atse_cuda_ctx* ctx, uint64
  * means weight 1). tab = device array of experts, 6 uint64 each: gate words, gate aux, up words, up aux, down words,
  * down aux (NRA b4 SSF / SSFG, one spec for all); H, I multiples of 128; scratch = moe_b4_scratch(t, k, H, I) bytes. */
 ATSE_CUDA_API int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I);
+/* X4 (2026-12-13): u64 words per expert in the moe_b4_decode table: 7 (6 addresses, then the expert's bits, 3 or 4). */
+ATSE_CUDA_API int32_t atse_cuda_moe_tab_words(void);
 ATSE_CUDA_API atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t,
                                                    int32_t E, int32_t k, int32_t norm, uint64_t idx, uint64_t w,
                                                    uint64_t sg);

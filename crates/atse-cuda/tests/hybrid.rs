@@ -138,8 +138,10 @@ fn hyb_linear_attention_matches_cpu_reference() {
             ctx.hyb_gated_norm(out.view(), zb.view(), nwb.view(), t, nv, dv, vd, eps).unwrap();
             let got = ctx.download_f32(out.view(), t * vd).unwrap();
             let e = max_rel(&got, &want);
-            eprintln!("dev {dev} chunk {ci} ({t} tokens): max error / max |value| = {e:.2e}");
-            assert!(e < 2e-4, "chunk {ci}: error {e}");
+            // bf16 recurrent state (the default since M1, 12-12; ATSE_HYB_STATE16=0 = f32) is rounded every token
+            let tol = if atse_cuda::Context::hyb_state_bytes(1, 1) == 128 * 4 { 2e-4 } else { 5e-3 };
+            eprintln!("dev {dev} chunk {ci} ({t} tokens): max error / max |value| = {e:.2e} (limit {tol:.0e})");
+            assert!(e < tol, "chunk {ci}: error {e}");
         }
     }
 }

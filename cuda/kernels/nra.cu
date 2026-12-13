@@ -3637,10 +3637,71 @@ static atse_cuda_status q8_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t 
 //   k_moe_down   per token and output row: the k experts' down rows as one dot product over k * I columns, plus the
 //                gated shared expert's output; written to out (no atomics, no scatter)
 // Expert table: per expert 6 device addresses {gate words, gate aux, up words, up aux, down words, down aux}; every
-// expert of a layer has the same NRA spec (b4, SSF / SSFG, one group), H % 128 == 0, I % 128 == 0, k <= 16.
+// expert of a layer has the same NRA spec (b4, SSF / SSFG, one group; X4: b3 or b4 per expert, MoeExp.bits), H % 128 == 0, I % 128 == 0, k <= 16.
 namespace {
 
-struct MoeExp { uint64_t gw, ga, uw, ua, dw, da; };
+// X4 (2026-12-13): + bits (3 or 4) of the expert's three matrices (hot experts b4, cold b3)
+struct MoeExp { uint64_t gw, ga, uw, ua, dw, da, bits; };
+
+// b3 (X4): codes 4 at a time (12 bits) spread to the nibbles __byte_perm reads; 8-entry int8 table in t0 / t1
+__device__ __forceinline__ uint32_t b3_spread(uint32_t x) {
+    return (x & 7u) | ((x << 1) & 0x70u) | ((x << 2) & 0x700u) | ((x << 3) & 0x7000u);
+}
+
+// int32 dot product of one b3 32-block (3 words, codes LSB-first) with 32 int8 activations
+__device__ __forceinline__ int b3_dot32(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t t0, uint32_t t1, int4 xa,
+                                        int4 xb) {
+    const uint32_t w[3] = {w0, w1, w2};
+    const int xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    int isum = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {                          // 8 codes = 24 bits at bit 24 e
+        const int bit = 24 * e, wi = bit >> 5, off = bit & 31;
+        const uint64_t win = ((uint64_t)w[wi] | (wi + 1 < 3 ? (uint64_t)w[wi + 1 < 3 ? wi + 1 : 2] << 32 : 0ull)) >> off;
+        const uint32_t c = (uint32_t)win;
+        isum = __dp4a((int)__byte_perm(t0, t1, b3_spread(c & 0xFFFu)), xs[2 * e], isum);
+        isum = __dp4a((int)__byte_perm(t0, t1, b3_spread((c >> 12) & 0xFFFu)), xs[2 * e + 1], isum);
+    }
+    return isum;
+}
+
+// b3 single-token q8 GEMV body (one row per warp, one 32-block per lane; same scheme as q8_body_b4<1>)
+__device__ __forceinline__ void q8_body_b3(const NraView& v, const int8_t* __restrict__ xq,
+                                           const float* __restrict__ sx, float* __restrict__ y, int row0, int nrows,
+                                           int gshift, int blk) {
+    const float* r = v.aux;
+    const float* atbl = r + v.rows + v.cols;
+    const int tl = threadIdx.x & 31;
+    const float lv = tl < 8 ? __ldg(atbl + tl) : 0.f;
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    const float tphi = tmax / 127.f;
+    const int q8l = tl < 8 && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+    const uint32_t t0 = __shfl_sync(0xffffffff, pk, 0), t1 = __shfl_sync(0xffffffff, pk, 4);
+    const bool ssfg = v.kind == NRA_SSFG;
+    __shared__ float mt[16];
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? atbl[8 + threadIdx.x] : 1.f;
+    __syncthreads();
+    const int il = blk * (blockDim.x / 32) + threadIdx.x / 32;
+    if (il >= nrows) return;
+    const int i = row0 + il, KB = v.cols / 32;
+    const uint32_t* rowp = v.words + (size_t)i * v.wpr;
+    const uint32_t* modp = v.words + (size_t)v.rows * v.wpr + (size_t)i * v.mpr;
+    float acc = 0.f;
+    for (int b = tl; b < KB; b += 32) {
+        const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32));
+        const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32 + 16));
+        const int isum = b3_dot32(__ldg(rowp + 3 * b), __ldg(rowp + 3 * b + 1), __ldg(rowp + 3 * b + 2), t0, t1, xa, xb);
+        const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
+        const float mm = ssfg ? mt[getbits(modp, gi, 4)] : 1.f;
+        acc += (mm * __ldg(sx + b)) * (float)isum;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (tl == 0) y[il] = r[i] * tphi * acc;
+}
 
 __device__ __forceinline__ NraView nra_view_d(uint64_t w, uint64_t a, int rows, int cols, int kind, int bits,
                                               int group) {
@@ -3751,10 +3812,13 @@ __global__ void __launch_bounds__(128) k_moe_gu(const MoeExp* __restrict__ tab, 
     const int slot = blockIdx.y, nb = (I + 3) / 4;
     const int part = (int)blockIdx.x >= nb, blk = blockIdx.x - part * nb;
     const MoeExp ex = tab[idx[slot]];
-    const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, 4, group);
+    const int bits = (int)ex.bits;
+    const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, bits, group);
     const size_t P = (size_t)H + H / 8;
     const int8_t* q = xq + (size_t)slot * 2 * P + part * P;
-    q8_body_b4<1>(v, q, reinterpret_cast<const float*>(q + H), gu + (size_t)slot * 2 * I + part * I, 0, I, gshift, blk);
+    float* yo = gu + (size_t)slot * 2 * I + part * I;
+    if (bits == 3) q8_body_b3(v, q, reinterpret_cast<const float*>(q + H), yo, 0, I, gshift, blk);
+    else q8_body_b4<1>(v, q, reinterpret_cast<const float*>(q + H), yo, 0, I, gshift, blk);
 }
 
 // hq per slot: [I int8 | I/32 f32]
@@ -3789,40 +3853,55 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
     __shared__ float s_tphi[MOE_MAX_K];
     __shared__ float s_mt[MOE_MAX_K][16];
     __shared__ uint64_t s_dw[MOE_MAX_K], s_da[MOE_MAX_K];
+    __shared__ int s_bits[MOE_MAX_K];
     const int tok = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool ssfg = kind == NRA_SSFG;
     // per chosen expert: int8 level table (as q8_body_b4: t_phi = max|phi| / 127, phi8 = rn(phi / t_phi)), mod table
     for (int j = warp; j < k; j += 4) {
         const MoeExp ex = tab[idx[tok * k + j]];
         const float* atbl = reinterpret_cast<const float*>(ex.da) + H + I;
-        const float lv = lane < 16 ? __ldg(atbl + lane) : 0.f;
+        const int nlev = 1 << (int)ex.bits;                 // 8 (b3) or 16 (b4) levels, then the mod table
+        const float lv = lane < nlev ? __ldg(atbl + lane) : 0.f;
         float tmax = fabsf(lv);
         for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
         const float tphi = tmax / 127.f;
-        const int q8l = lane < 16 && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+        const int q8l = lane < nlev && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
         uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (lane & 3));
         pk |= __shfl_xor_sync(0xffffffff, pk, 1);
         pk |= __shfl_xor_sync(0xffffffff, pk, 2);
         if (lane < 16 && (lane & 3) == 0) s_t[j][lane >> 2] = pk;
-        if (lane < 16) s_mt[j][lane] = ssfg ? __ldg(atbl + 16 + lane) : 1.f;
-        if (lane == 0) { s_tphi[j] = tphi; s_dw[j] = ex.dw; s_da[j] = ex.da; }
+        if (lane < 16) s_mt[j][lane] = ssfg ? __ldg(atbl + nlev + lane) : 1.f;
+        if (lane == 0) { s_tphi[j] = tphi; s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = (int)ex.bits; }
     }
     __syncthreads();
     const int i = blockIdx.x * 4 + warp;
     if (i >= H) return;
-    const int KBe = I / 32, wpr = I / 8, mpr = ssfg ? ((I / group) * 4 + 31) / 32 : 0;
+    const int KBe = I / 32, wpr4 = I / 8, wpr3 = I * 3 / 32, mpr = ssfg ? ((I / group) * 4 + 31) / 32 : 0;
     const size_t PI = (size_t)I + I / 8;
     float acc = 0.f;
     for (int b = lane; b < k * KBe; b += 32) {
         const int j = b / KBe, bb = b - j * KBe;
         const uint32_t* dw = reinterpret_cast<const uint32_t*>(s_dw[j]);
         const float* da = reinterpret_cast<const float*>(s_da[j]);
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(dw + (size_t)i * wpr + bb * 4));
         const int8_t* hb = hq + (size_t)(tok * k + j) * PI;
         const int4 xa = __ldg(reinterpret_cast<const int4*>(hb + bb * 32));
         const int4 xb = __ldg(reinterpret_cast<const int4*>(hb + bb * 32 + 16));
         const float s = __ldg(reinterpret_cast<const float*>(hb + I) + bb);
         const uint32_t t0 = s_t[j][0], t1 = s_t[j][1], t2 = s_t[j][2], t3 = s_t[j][3];
+        const int wpr = s_bits[j] == 3 ? wpr3 : wpr4;
+        if (s_bits[j] == 3) {                               // X4: cold expert, b3 (3 words per 32-block)
+            const uint32_t* r3 = dw + (size_t)i * wpr3 + bb * 3;
+            const int isum = b3_dot32(__ldg(r3), __ldg(r3 + 1), __ldg(r3 + 2), t0, t1, xa, xb);
+            float mm = 1.f;
+            if (ssfg) {
+                const uint32_t* mods = dw + (size_t)H * wpr + (size_t)i * mpr;
+                const int gi = gshift >= 0 ? (bb >> gshift) : (bb * 32) / group;
+                mm = s_mt[j][getbits(mods, gi, 4)];
+            }
+            acc += (__ldg(da + i) * s_tphi[j]) * mm * s * (float)isum;
+            continue;
+        }
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(dw + (size_t)i * wpr + bb * 4));
         int isum = __dp4a(lut16(q.x, t0, t1, t2, t3), xa.x, 0);
         isum = __dp4a(lut16(q.x >> 16, t0, t1, t2, t3), xa.y, isum);
         isum = __dp4a(lut16(q.y, t0, t1, t2, t3), xa.z, isum);
@@ -3852,6 +3931,8 @@ size_t moe_al16(size_t x) { return (x + 15) & ~(size_t)15; }
 }  // namespace
 
 extern "C" {
+
+int32_t atse_cuda_moe_tab_words(void) { return 7; }
 
 int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I) {
     if (t <= 0 || k <= 0 || H <= 0 || I <= 0) return -1;

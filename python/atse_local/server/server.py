@@ -141,10 +141,12 @@ class AtseBackend:
         # engine's load check allows for: a model that fills the card (a 27B b4 model at 12K) runs out there,
         # so fall back to 512.
         chunks = [2048, 512] if self.ctx >= 8192 else [512]
+        if self.args.prefill_chunk:
+            chunks = [int(self.args.prefill_chunk)]
         for n, chunk in enumerate(chunks):
             try:
                 self.engine = Engine(path, device=self.args.device, max_tokens=self.ctx, prefill_chunk=chunk,
-                                     attention_block=block)
+                                     attention_block=block, embedding_on_host=bool(self.args.host_embed))
                 break
             except Exception as exc:
                 if n + 1 < len(chunks) and "out of device memory" in str(exc):
@@ -722,6 +724,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=4096, help="context (KV-cache) size in tokens")
+    ap.add_argument("--prefill-chunk", type=int, default=0,
+                    help="prompt tokens per engine step (default: 2048 at --ctx >= 8192, falling back to 512)")
+    ap.add_argument("--host-embed", action="store_true",
+                    help="keep the token-embedding table in host RAM (saves ~1 GB of GPU memory on big-vocab models; "
+                         "lookups are a host copy per step, measured within 1%% of decode speed)")
     ap.add_argument("--device", type=int, default=0, help="CUDA device index")
     ap.add_argument("--reasoning-budget", type=int, default=1024,
                     help="thinking tokens when a request names no budget (-1 = unlimited); as llama-server's flag")

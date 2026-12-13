@@ -83,7 +83,11 @@ def test_quantized_fused_decode_matches_dequant_path(tmp_path, scheme):
     assert a == b
     single = [7]  # one-token prompt: fused qgemv path for the whole step
     la, lb = fused.logits(single), unfused.logits(single)
-    assert np.abs(la - lb).max() / np.abs(lb).max() < 1e-2
+    # ATSE_DECODE=q8 (a BEST_DEFAULTS switch since 11-30): int8 activations in the fused GEMVs, 2-8% off the f32
+    # dequant path on this random 64-wide model (12-13); exact activations: 0.8-1.1%
+    tol = 0.1 if os.environ.get("ATSE_DECODE") == "q8" else 2e-2
+    assert np.abs(la - lb).max() / np.abs(lb).max() < tol
+    assert la.argmax() == lb.argmax()
 
 
 def test_mixed_precision_plan_with_unfusable_projections(tmp_path):

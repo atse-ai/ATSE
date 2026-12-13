@@ -28,9 +28,13 @@ public:
     // except requests >= 1 MiB (weights, KV cache, scratch), which are rounded to 64 KiB:
     // those are long-lived or requested repeatedly with identical sizes, and a 12.5%
     // class step cost ~250 MiB of real device memory on an 8B model (Phase 10 profiling).
+    // 2026-12-13 (MoE): 256 KiB - 1 MiB requests are rounded to 4 KiB and taken from the arena too: a 35B MoE
+    // has 30,720 expert matrices of ~400 KB, which the 12.5% classes (and separate cudaMallocs) grew by > 2 GB.
+    static constexpr size_t kArenaMin = size_t(256) << 10;
     static size_t round_size(size_t n) {
         if (n <= 512) return 512;
         if (n >= (size_t(1) << 20)) return (n + 65535) / 65536 * 65536;
+        if (n >= kArenaMin) return (n + 4095) / 4096 * 4096;
         size_t p = 1;
         while (p < n) p <<= 1;
         size_t step = p / 8 > 512 ? p / 8 : 512;
@@ -68,7 +72,7 @@ public:
             it->second.pop_back();
             cached_ -= sz;
             hits_++;
-        } else if (arena_ && sz >= (size_t(1) << 20) && arena_off_ + sz <= arena_size_) {
+        } else if (arena_ && sz >= kArenaMin && arena_off_ + sz <= arena_size_) {
             *out = static_cast<char*>(arena_) + arena_off_;
             arena_off_ += sz;
             arena_ptrs_.insert(*out);

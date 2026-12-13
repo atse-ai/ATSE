@@ -110,6 +110,8 @@ struct Kept {
     tokens: Vec<u32>,
     seq: SeqState,
     tick: u64,
+    /// times a request copied this state (a shared system prompt is reused; one user's whole prompt usually not)
+    hits: u32,
 }
 
 fn common_len(a: &[u32], b: &[u32]) -> usize {
@@ -187,8 +189,10 @@ impl Scheduler {
         }
     }
 
+    /// Drop a kept state: never-reused ones first, least recently used within each group. (12-13: with plain LRU, 8
+    /// chat users filled the default 8 slots with their whole prompts and pushed out the shared system part.)
     fn drop_lru(kept: &mut Vec<Kept>) {
-        if let Some(i) = (0..kept.len()).min_by_key(|&i| kept[i].tick) {
+        if let Some(i) = (0..kept.len()).min_by_key(|&i| (kept[i].hits > 0, kept[i].tick)) {
             kept.swap_remove(i);
         }
     }
@@ -224,7 +228,7 @@ impl Scheduler {
             Err(e) => return Err(e),
         };
         engine.copy_seq(seq, &mut copy)?;
-        kept.push(Kept { tokens: tokens.to_vec(), seq: copy, tick: *tick });
+        kept.push(Kept { tokens: tokens.to_vec(), seq: copy, tick: *tick, hits: 0 });
         Ok(())
     }
 
@@ -256,6 +260,7 @@ impl Scheduler {
             if let Some(i) = best {
                 self.tick += 1;
                 self.kept[i].tick = self.tick;
+                self.kept[i].hits += 1;
                 engine.copy_seq(&self.kept[i].seq, &mut seq)?;
                 fed = self.kept[i].tokens.len();
                 self.cached_total += fed as u64;
@@ -350,6 +355,7 @@ impl Scheduler {
                     // the leader's state is here: copy it and read only the rest
                     self.tick += 1;
                     k.tick = self.tick;
+                    k.hits += 1;
                     engine.copy_seq(&k.seq, &mut r.seq)?;
                     r.fed = at;
                     r.cached = at;
@@ -461,6 +467,7 @@ impl Scheduler {
                 if let Some(k) = self.kept.iter_mut().find(|k| k.tokens.len() == at && r.prompt.starts_with(&k.tokens)) {
                     self.tick += 1;
                     k.tick = self.tick;
+                    k.hits += 1;
                     engine.copy_seq(&k.seq, &mut r.seq)?;
                     r.fed = at;
                     r.cached = at;

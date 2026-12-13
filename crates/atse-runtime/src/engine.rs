@@ -236,10 +236,19 @@ fn batch_mt_max() -> usize {
 
 /// P2 (2026-12-13): batched decode NRA b4 linears of 2 up to this many rows take the tensor-core small-batch GEMM
 /// (atse_cuda_nra_tc_small, after vLLM's Marlin idea) instead of the multi-token dp4a GEMV / MMQ (ATSE_NRA_TC,
-/// default 16, at most 16; 0 = off). Never the verify step (not bit-identical to the single-token GEMV).
+/// default 8 since the 12-13 run, at most 16; 0 = off). Never the verify step (not bit-identical to the single-token GEMV).
 fn nra_tc_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("ATSE_NRA_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(16).min(16))
+    *V.get_or_init(|| std::env::var("ATSE_NRA_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(8).min(16))
+}
+
+/// P2 run (2026-12-13, hybrid 9B-class b4 model, RTX 5070 Ti): the tensor-core kernel costs a flat ~10-11 ms per step at 2-8 users (its
+/// 4-byte weight loads are latency-bound), the dp4a GEMV 8.0 / 8.7 / 10.5 / 11.7 ms at 2 / 4 / 6 / 8: it takes over
+/// from this many rows (ATSE_NRA_TC_MIN, default 8). At 12-16 rows MMQ is as fast or ~3% faster (profile 12.2 vs 12.7 ms,
+/// scheduler 1..64 users twice), so ATSE_NRA_TC defaults to 8: the kernel runs for 8-row steps only (+9-16% at 8 users).
+fn nra_tc_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_NRA_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(2))
 }
 
 /// M1 (2026-12-12): batched decode int8 linears (the head) of at least this many rows take the tensor-core int8 GEMM
@@ -903,6 +912,40 @@ fn spec_lookup_env() -> Option<(usize, usize, bool)> {
 /// Host top-k routing of a softmax router (transformers `Qwen3_5MoeTopKRouter`): p = softmax(logits) in f32, the k
 /// largest p chosen (ties: lower index), their weights p, divided by their sum when `norm`. Returns, per expert, the
 /// (token, weight) pairs routed to it.
+/// X4 (12-13): ATSE_MOE_STATS=<file> (host routing, ATSE_MOE_DEV=0): per MoE layer and expert, the number of tokens
+/// routed and the summed routing weight, as JSON {"layers", "experts", "count": [[..]], "weight": [[..]]}, rewritten
+/// after every last MoE layer. The layer is the call number modulo the MoE layer count (layers run in order).
+fn moe_stats_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("ATSE_MOE_STATS").ok().filter(|s| !s.is_empty())).as_deref()
+}
+
+fn moe_stats_add(path: &str, nl: usize, ne: usize, per: &[Vec<(i32, f32)>]) {
+    static S: std::sync::Mutex<(usize, Vec<u64>, Vec<f64>)> = std::sync::Mutex::new((0, Vec::new(), Vec::new()));
+    let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
+    if g.1.len() != nl * ne {
+        *g = (0, vec![0; nl * ne], vec![0.0; nl * ne]);
+    }
+    let layer = g.0 % nl;
+    for (e, pairs) in per.iter().enumerate() {
+        g.1[layer * ne + e] += pairs.len() as u64;
+        g.2[layer * ne + e] += pairs.iter().map(|p| p.1 as f64).sum::<f64>();
+    }
+    g.0 += 1;
+    if layer == nl - 1 {
+        let rows = |f: &dyn Fn(usize) -> String| -> String {
+            (0..nl).map(|l| format!("[{}]", (0..ne).map(|e| f(l * ne + e)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",")
+        };
+        let js = format!(
+            "{{\"layers\":{nl},\"experts\":{ne},\"calls\":{},\"count\":[{}],\"weight\":[{}]}}",
+            g.0,
+            rows(&|i| g.1[i].to_string()),
+            rows(&|i| format!("{:.4}", g.2[i]))
+        );
+        let _ = std::fs::write(path, js);
+    }
+}
+
 fn route_softmax(logits: &[f32], e: usize, t: usize, k: usize, norm: bool) -> Vec<Vec<(i32, f32)>> {
     let mut per: Vec<Vec<(i32, f32)>> = vec![Vec::new(); e];
     let mut order: Vec<usize> = (0..e).collect();
@@ -988,14 +1031,19 @@ fn moe_dev_table(ctx: &Context, experts: &[Expert], h: usize, inter: usize) -> R
         return Ok(None);
     }
     let mut spec: Option<atse_cuda::NraSpec> = None;
-    let mut tab: Vec<u64> = Vec::with_capacity(experts.len() * 6);
+    // X4 (2026-12-13): 7 u64 per expert: gate / up / down words and aux, then the expert's bits (3 or 4; its three
+    // matrices share it); every expert of the layer has one kind and group
+    let mut tab: Vec<u64> = Vec::with_capacity(experts.len() * 7);
     for ex in experts {
         let [g, u] = ex.gate_up.as_slice() else { return Ok(None) };
+        let mut ebits = 0u8;
         for (l, n, k) in [(g, inter, h), (u, inter, h), (&ex.down, h, inter)] {
             let Weights::Nra { words, aux, q } = &l.w else { return Ok(None) };
-            if q.bits != 4 || !(q.kind == 1 || q.kind == 2) || l.n != n || l.k != k || l.parts.len() > 1 {
+            if !(q.bits == 3 || q.bits == 4) || (ebits != 0 && q.bits != ebits) || !(q.kind == 1 || q.kind == 2)
+                || l.n != n || l.k != k || l.parts.len() > 1 {
                 return Ok(None);
             }
+            ebits = q.bits;
             match &spec {
                 Some(s) if s.kind != q.kind || s.group != q.group => return Ok(None),
                 Some(_) => {}
@@ -1004,6 +1052,7 @@ fn moe_dev_table(ctx: &Context, experts: &[Expert], h: usize, inter: usize) -> R
             tab.push(words.view().ptr());
             tab.push(aux.view().ptr());
         }
+        tab.push(ebits as u64);
     }
     let Some(spec) = spec else { return Ok(None) };
     let bytes: Vec<u8> = tab.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -2013,19 +2062,17 @@ impl Engine {
                     continue;
                 }
                 let (_, t) = ld.entry(name)?;
-                let bytes = match t.encoding {
-                    Encoding::Dense => atse_core::checked_numel(&t.shape).unwrap_or(0) * 2,
-                    Encoding::Nra => nra_device_bytes(&t).unwrap_or(t.raw_size),
-                    _ => t.raw_size,
+                // per device buffer: the arena takes requests of >= 256 KiB (an NRA tensor is words + aux)
+                need += match t.encoding {
+                    Encoding::Dense => Context::arena_part(atse_core::checked_numel(&t.shape).unwrap_or(0) * 2),
+                    Encoding::Nra => nra_device_bytes(&t).unwrap_or_else(|| Context::arena_part(t.raw_size)),
+                    _ => Context::arena_part(t.raw_size),
                 };
-                if bytes >= 1 << 20 {
-                    need += Context::pool_round(bytes);
-                }
             }
             // ATSE_KVC8=1 (2026-11-29 fix): reserve the kvc8 buffers' size, not the f16 cache's
             let (kv, kvv) = layer_kv();
             for b in [kv, kvv] {
-                if b >= 1 << 20 {
+                if b >= Context::ARENA_MIN {
                     // a KV cache only for full-attention layers (all of them except in hybrid)
                     let full = c.hybrid.as_ref().map_or(c.layers, |hy| hy.full.iter().filter(|&&f| f).count());
                     need += full as u64 * Context::pool_round(b);
@@ -3433,7 +3480,7 @@ impl Engine {
         match &lin.w {
             // P2: batched decode (several users, not the verify step) through the tensor cores
             Weights::Nra { words, aux, q } if q.bits == 4 && q.kind < 8 && !self.verify.get() && self.batch_mode()
-                && m >= 2 && m <= nra_tc_max() && ctx.has_nra_tc_small() => {
+                && m >= nra_tc_min() && m <= nra_tc_max() && ctx.has_nra_tc_small() => {
                 let qb = spec.q.view();
                 ctx.mmq_actres_override(0)?;
                 let r = ctx.nra_mmq_quant(x, aux.view(), qb, m, n, k, *q)
@@ -4257,6 +4304,10 @@ impl Engine {
         } else {
             route_sigmoid(&lg, &m.corr, t, mc.top_k, mc.norm_topk, mc.scaling)
         };
+        if let Some(path) = moe_stats_path() {
+            let nl = c.layers.saturating_sub(mc.first_dense).max(1);
+            moe_stats_add(path, nl, mc.experts, &per);
+        }
         let (mut idx, mut wt, mut runs) = (Vec::with_capacity(t * mc.top_k), Vec::with_capacity(t * mc.top_k), Vec::new());
         for (e, pairs) in per.iter().enumerate() {
             if pairs.is_empty() {
@@ -5420,7 +5471,9 @@ impl Engine {
         if !(self.hyb.is_some() && self.ctx.has_hyb_batch() && hyb_batch_kernels() && !self.verify.get()) {
             return Err(RuntimeError::Unsupported("decode_batch_mixed: hybrid models with the batched kernels".into()));
         }
-        self.validate(tokens)?;
+        if b > 0 {   // prefill_batch (P1) passes no generating rows
+            self.validate(tokens)?;
+        }
         for p in prompts.iter() {
             self.validate(p.1)?;
         }
@@ -6923,7 +6976,7 @@ pub fn nra_device_fields(t: &atse_nra::NraTensor) -> Result<(Vec<u8>, Vec<u8>)> 
     Ok((words, aux.iter().flat_map(|v| v.to_le_bytes()).collect()))
 }
 
-/// Device bytes of an NRA tensor (arena sizing), without parsing the payload.
+/// Arena bytes of an NRA tensor (its device buffers of >= 256 KiB), without parsing the payload.
 fn nra_device_bytes(t: &atse_format::TensorEntry) -> Option<u64> {
     let p = atse_format::NraParams::decode(&t.encoding_params).ok()?;
     let (&k, lead) = t.shape.split_last()?;
@@ -6932,12 +6985,12 @@ fn nra_device_bytes(t: &atse_format::TensorEntry) -> Option<u64> {
         let fixed = p.layout(&t.shape).ok()?.total;
         let streams = t.raw_size - fixed;
         let blocks = p.ecsq_blocks(n as u64);
-        let il = if p.lanes != 0 { Context::pool_round(2048 + 4096) } else { 0 };
-        return Some(il + Context::pool_round(streams.max(4)) + Context::pool_round((blocks + 1) * 8)
-            + Context::pool_round(((n + k as usize + 1) * 4) as u64));
+        let il = if p.lanes != 0 { Context::arena_part(2048 + 4096) } else { 0 };
+        return Some(il + Context::arena_part(streams.max(4)) + Context::arena_part((blocks + 1) * 8)
+            + Context::arena_part(((n + k as usize + 1) * 4) as u64));
     }
     let q = atse_cuda::NraSpec { kind: p.kind as u8, bits: p.bits, group: p.group as usize };
-    Some(Context::pool_round(q.word_bytes(n, k as usize)) + Context::pool_round((q.aux_len(n, k as usize) * 4) as u64))
+    Some(Context::arena_part(q.word_bytes(n, k as usize)) + Context::arena_part((q.aux_len(n, k as usize) * 4) as u64))
 }
 
 

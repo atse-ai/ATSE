@@ -352,6 +352,9 @@ class Chat:
         env.filters["tojson"] = lambda x, indent=None, ensure_ascii=False: json.dumps(x, indent=indent,
                                                                                       ensure_ascii=ensure_ascii)
         env.globals["raise_exception"] = raise_exception
+        # {% generation %} / {% endgeneration %} (transformers' assistant-token mask for training) render nothing
+        import re
+        src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", src)
         return env.from_string(src)
 
     def render(self, messages: list[dict[str, Any]], *, thinking: bool) -> str:
