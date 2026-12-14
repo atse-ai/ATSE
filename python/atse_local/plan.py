@@ -147,7 +147,8 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
 
 def recommend(cat: dict, rep: dict) -> list[dict]:
     """Catalog models ranked for this machine: the file each would use, whether it fits wholly in VRAM, in VRAM + RAM,
-    or not at all. Best first: fits on the GPU, then fits with RAM, then larger models."""
+    or not at all ("unknown": no size known yet). Best first: fits on the GPU, then fits with RAM, then larger
+    models; unknown sizes last."""
     gpus = sorted(rep.get("gpus") or [], key=lambda g: g["free_mib"], reverse=True)
     vram = gpus[0]["free_mib"] if gpus and (rep.get("backends") or {}).get("cuda") else None
     ram = (rep.get("ram") or {}).get("free_mib")
@@ -155,8 +156,11 @@ def recommend(cat: dict, rep: dict) -> list[dict]:
     for m in cat["models"]:
         quant, ok = K.pick(m, vram, ram)
         e = m["quants"][quant]
-        where = "gpu" if K.fits_gpu(e, vram) or (ok and not e.get("split")) else "split" if ok else "none"
+        if not K.size_mib(e) and not e.get("min_vram_mib") and not e.get("gpu_mib"):
+            where = "unknown"                       # not built yet: size unknown, so no claim that it fits
+        else:
+            where = "gpu" if K.fits_gpu(e, vram) or (ok and not e.get("split")) else "split" if ok else "none"
         out.append({"model": m["name"], "quant": quant, "title": m["title"], "size_mib": K.size_mib(e),
                     "where": where, "published": bool(m.get("published", True)), "desc": m.get("desc", "")})
-    out.sort(key=lambda o: ({"gpu": 0, "split": 1, "none": 2}[o["where"]], -o["size_mib"]))
+    out.sort(key=lambda o: ({"gpu": 0, "split": 1, "none": 2, "unknown": 3}[o["where"]], -o["size_mib"]))
     return out

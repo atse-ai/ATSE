@@ -79,7 +79,7 @@ def cmd_doctor(a) -> int:
     except Exception:  # noqa: BLE001 - no catalog: skip this part
         recs = []
     if recs:
-        mark = {"gpu": "fits the GPU", "split": "GPU + RAM (slower)", "none": "too big"}
+        mark = {"gpu": "fits the GPU", "split": "GPU + RAM (slower)", "none": "too big", "unknown": "size unknown"}
         print("\nready models for this machine, best first:")
         print(_table([[f"{r['model']}:{r['quant']}", _mib(r["size_mib"]) if r["size_mib"] else "-", mark[r["where"]],
                        "" if r["published"] else "coming soon"] for r in recs], ["model", "size", "runs", ""]))

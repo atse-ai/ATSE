@@ -282,6 +282,17 @@ LOCAL_COMMANDS = ("doctor", "models", "pull", "quants", "list", "rm", "run", "se
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] in (["-h"], ["--help"]):
+        # the app's commands first (what most users want), then the converter / developer commands
+        try:
+            from atse_local.cli import build_parser as local_parser
+        except ImportError:
+            pass
+        else:
+            local_parser().print_help()
+            print("\nconverter and developer commands: atse {info,verify,convert,chat,export,generate,quantize,"
+                  "gguf-export,gguf-import,bench} (atse <command> --help)")
+            return 0
     if not argv or argv[0] in LOCAL_COMMANDS:
         try:
             from atse_local.cli import main as local_main

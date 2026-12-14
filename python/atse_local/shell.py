@@ -118,7 +118,7 @@ class Shell:
         lines.append(f"RAM    {gb(ram.get('total_mib'))} " + dim(f"({gb(ram.get('free_mib'))} free)") +
                      f"   CPU  {c.get('logical_cpus') or '?'} threads")
         print(box(lines))
-        recs = [x for x in P.recommend(self.cat, self.rep) if x["where"] != "none"]
+        recs = [x for x in P.recommend(self.cat, self.rep) if x["where"] in ("gpu", "split")]
         installed = store.installed()
         if not installed and recs:
             top = next((x for x in recs if x["published"]), recs[0])
@@ -149,12 +149,12 @@ class Shell:
     def models(self) -> None:
         recs = P.recommend(self.cat, self.rep)
         have = {m["name"] for m in store.installed()}
-        mark = {"gpu": good("● GPU"), "split": warn("◐ GPU+RAM"), "none": bad("○ too big")}
+        mark = {"gpu": good("● GPU"), "split": warn("◐ GPU+RAM"), "none": bad("○ too big"), "unknown": dim("? size unknown")}
         print(dim("  ● fits the GPU (fastest)   ◐ GPU + system RAM (slower)   ○ does not fit this PC\n"))
         for i, x in enumerate(recs):
             tag = mark[x["where"]]
             state = good("on this PC") if x["model"] in have else ("" if x["published"] else dim("coming soon"))
-            star = accent(" ★ best for this PC") if i == 0 and x["where"] != "none" else ""
+            star = accent(" ★ best for this PC") if i == 0 and x["where"] in ("gpu", "split") else ""
             print(f"  {tag}  {bold(x['model'])}:{x['quant']}  {dim(gb(x['size_mib']) if x['size_mib'] else '')}  "
                   f"{state}{star}")
             if x["desc"]:

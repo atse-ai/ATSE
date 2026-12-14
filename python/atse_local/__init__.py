@@ -6,4 +6,8 @@ you choose (`atse-local convert`), then chat in the terminal (`run`) or serve an
 
 Licensed under the Apache License, Version 2.0.
 """
-__version__ = "0.1.0"
+try:                                        # the installed package's version (atse-local ships in the atse wheel)
+    from importlib.metadata import version as _v
+    __version__ = _v("atse")
+except Exception:  # noqa: BLE001 - running from a source tree without the package installed
+    __version__ = "0.1.3"
