@@ -51,7 +51,7 @@ jobs:
         run: |
           pip install "maturin>=1.7,<2"
           cd python && maturin build --release --interpreter python --out ../dist
-      - name: Smoke test (no GPU on the runner: imports and CLI only)
+      - name: "Smoke test (no GPU on the runner: imports and CLI only)"
         shell: bash
         run: |
           pip install "$(ls dist/*.whl)[local,cuda]"
