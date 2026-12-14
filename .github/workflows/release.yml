@@ -46,17 +46,25 @@ jobs:
                 -DATSE_CUDA_ARCHS="$CUDA_ARCHS"
           cmake --build cuda/build --target atse_cuda
           mkdir -p python/atse/lib && cp cuda/build/atse_cuda.dll python/atse/lib/
+      # PowerShell, not bash: Git's /usr/bin/link would shadow MSVC's link.exe when Rust links
       - name: Wheel
-        shell: bash
+        shell: pwsh
         run: |
           pip install "maturin>=1.7,<2"
-          cd python && maturin build --release --interpreter python --out ../dist
+          cd python
+          maturin build --release --interpreter python --out ../dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "Smoke test (no GPU on the runner: imports and CLI only)"
-        shell: bash
+        shell: pwsh
         run: |
-          pip install "$(ls dist/*.whl)[local,cuda]"
-          cd "$RUNNER_TEMP" && python -c "import atse, os; print(atse.__version__, os.environ['ATSE_CUDA_LIB'])"
-          atse --help > /dev/null && atse doctor
+          $whl = (Get-ChildItem dist/*.whl | Select-Object -First 1).FullName
+          pip install "$whl[local,cuda]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cd $env:RUNNER_TEMP
+          python -c "import atse, os; print(atse.__version__, os.environ['ATSE_CUDA_LIB'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          atse --help | Out-Null
+          atse doctor
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows
