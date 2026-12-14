@@ -1,0 +1,30 @@
+name: Close outside pull requests
+
+# The project does not accept outside contributions (CONTRIBUTING.md). Pull requests from anyone who is not an owner,
+# member or collaborator are closed with a short note. pull_request_target runs this workflow from main, never the
+# pull request's code, and nothing is checked out.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  close:
+    if: ${{ !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: pr.number,
+              body: "Thanks for your interest. This project does not accept outside contributions, so this pull " +
+                    "request was closed automatically (see CONTRIBUTING.md). You are welcome to keep your changes " +
+                    "in a fork under the Apache-2.0 license.",
+            });
+            await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: "closed" });

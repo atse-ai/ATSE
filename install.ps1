@@ -1,0 +1,107 @@
+# ATSE installer for Windows: the `atse` terminal app (and, with -App, the desktop app). No cloning, no admin rights.
+#
+#   irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1))) -App
+#
+# What it does: downloads uv (a single-file Python manager, https://github.com/astral-sh/uv) into the install folder,
+# makes a private Python 3.12 environment there, installs the latest ATSE release wheel (CUDA engine inside, cuBLAS
+# from NVIDIA's PyPI package), and adds `atse` to your user PATH. Everything lives in one folder
+# (default %LOCALAPPDATA%\atse; models go to %USERPROFILE%\.atse). Uninstall: delete that folder (and the Start menu
+# shortcut with -App).
+#
+# Options: -App (desktop app + Start menu shortcut), -Version v0.1.0 (a given release), -Dir <folder>.
+param(
+    [switch]$App,
+    [string]$Version = "latest",
+    [string]$Dir = "",
+    [string]$Wheel = ""                              # a local wheel instead of the release (testing)
+)
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"            # Invoke-WebRequest is much faster without the progress bar
+$Repo = "atse-ai/ATSE"
+if (-not $Dir) { $Dir = if ($env:ATSE_INSTALL_DIR) { $env:ATSE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "atse" } }
+$Bin = Join-Path $Dir "bin"
+$Venv = Join-Path $Dir "venv"
+
+function Say($m) { Write-Host "  $m" }
+function Fail($m) { Write-Host "  error: $m" -ForegroundColor Red; exit 1 }
+
+Write-Host ""
+Write-Host "  ATSE installer" -ForegroundColor Cyan
+if (-not [Environment]::Is64BitOperatingSystem) { Fail "64-bit Windows is needed" }
+
+# ---- GPU check (a warning only: the app still installs and explains what it found)
+$smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($smi) {
+    $drv = (& nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>$null | Select-Object -First 1)
+    $gpu = (& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
+    Say "GPU: $gpu, driver $drv"
+    if ($drv -and [int]($drv.Split(".")[0]) -lt 580) {
+        Write-Host "  warning: driver $drv is older than 580; update it from nvidia.com for the CUDA engine" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  warning: no NVIDIA GPU found (nvidia-smi missing): the CUDA engine needs one" -ForegroundColor Yellow
+}
+
+# ---- the release wheel
+if ($Wheel) {
+    $asset = [pscustomobject]@{ browser_download_url = "file:///" + ((Resolve-Path $Wheel).Path -replace "\\", "/"); name = (Split-Path $Wheel -Leaf) }
+    $rel = [pscustomobject]@{ tag_name = "(local wheel)" }
+} else {
+$api = if ($Version -eq "latest") { "https://api.github.com/repos/$Repo/releases/latest" } else { "https://api.github.com/repos/$Repo/releases/tags/$Version" }
+try { $rel = Invoke-RestMethod -Uri $api -Headers @{ "User-Agent" = "atse-installer" } }
+catch { Fail "no ATSE release found ($Version) at github.com/$Repo/releases" }
+$asset = $rel.assets | Where-Object { $_.name -like "atse-*-cp312-*win_amd64.whl" } | Select-Object -First 1
+if (-not $asset) { Fail "release $($rel.tag_name) has no Windows wheel" }
+}
+Say "ATSE $($rel.tag_name)"
+
+# ---- uv
+New-Item -ItemType Directory -Force -Path $Bin | Out-Null
+$uv = Join-Path $Bin "uv.exe"
+if (-not (Test-Path $uv)) {
+    Say "downloading uv"
+    $zip = Join-Path $env:TEMP "uv-atse.zip"
+    Invoke-WebRequest -Uri "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip" -OutFile $zip
+    $tmp = Join-Path $env:TEMP "uv-atse"
+    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+    Copy-Item (Get-ChildItem $tmp -Recurse -Filter uv.exe | Select-Object -First 1).FullName $uv
+    Remove-Item $zip, $tmp -Recurse -Force
+}
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $Dir "python"
+$env:UV_CACHE_DIR = Join-Path $Dir "cache"
+
+# ---- environment and packages
+Say "Python 3.12 environment"
+& $uv venv --quiet --python 3.12 --allow-existing $Venv
+if ($LASTEXITCODE -ne 0) { Fail "could not create the Python environment" }
+$extras = if ($App) { "local,cuda,app" } else { "local,cuda" }
+Say "installing ATSE (about 1 GB with NVIDIA cuBLAS; resumes from the cache when run again)"
+& $uv pip install --quiet --python (Join-Path $Venv "Scripts\python.exe") "atse[$extras] @ $($asset.browser_download_url)"
+if ($LASTEXITCODE -ne 0) { Fail "the install failed (see above)" }
+
+# ---- launchers on PATH (only atse / atse-local, not the environment's python)
+foreach ($n in "atse", "atse-local") {
+    Set-Content -Path (Join-Path $Bin "$n.cmd") -Encoding ASCII -Value "@`"$Venv\Scripts\$n.exe`" %*"
+}
+$path = [Environment]::GetEnvironmentVariable("Path", "User")
+if (-not (($path -split ";") -contains $Bin)) {
+    [Environment]::SetEnvironmentVariable("Path", (($path.TrimEnd(";") + ";" + $Bin).TrimStart(";")), "User")
+    Say "added $Bin to your PATH"
+}
+$env:Path = "$Bin;$env:Path"
+
+if ($App) {
+    $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "ATSE Local.lnk"
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+    $s.TargetPath = Join-Path $Venv "Scripts\pythonw.exe"
+    $s.Arguments = "-m atse_local app"
+    $s.Description = "ATSE Local: run models on this PC"
+    $s.Save()
+    Say "Start menu: ATSE Local"
+}
+
+Write-Host ""
+Write-Host "  Done. Open a new terminal and type:  atse" -ForegroundColor Green
+if ($App) { Write-Host "  The desktop app: Start menu > ATSE Local (or: atse app)" -ForegroundColor Green }
+Write-Host ""

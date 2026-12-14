@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "../src/context.hpp"
 
@@ -3641,7 +3642,50 @@ static atse_cuda_status q8_parts_mixed(atse_cuda_ctx* ctx, uint64_t x, uint64_t 
 namespace {
 
 // X4 (2026-12-13): + bits (3 or 4) of the expert's three matrices (hot experts b4, cold b3)
+// Q6d (2026-12-14): bits bits 0-7 = gate / up format, bits 8-15 = the down matrix's format when it differs;
+// 6 = symmetric 6-bit quant, groups of 128 (FORMAT_SPEC 4.5.1: codes q + 32, 4 per 3 bytes, then f16 scales
+// [rows][cols / 128]); w = codes, a = scales
 struct MoeExp { uint64_t gw, ga, uw, ua, dw, da, bits; };
+
+__device__ __forceinline__ int moe_gu_bits(uint64_t b) { return (int)(b & 0xFF); }
+__device__ __forceinline__ int moe_down_bits(uint64_t b) { return (b >> 8) & 0xFF ? (int)((b >> 8) & 0xFF) : (int)(b & 0xFF); }
+
+// 4 six-bit codes in the low 24 bits of v -> 4 int8 (code - 32), byte e = code e
+__device__ __forceinline__ int q6_four(uint32_t v) {
+    const uint32_t b = (v & 63u) | (((v >> 6) & 63u) << 8) | (((v >> 12) & 63u) << 16) | (((v >> 18) & 63u) << 24);
+    return (int)__vsub4(b, 0x20202020u);
+}
+
+// 32 six-bit codes (24 bytes at c6, 4-byte aligned) dot 32 int8 (xa, xb)
+__device__ __forceinline__ int q6_dot32(const uint32_t* __restrict__ c6, int4 xa, int4 xb) {
+    const uint32_t a0 = __ldg(c6), a1 = __ldg(c6 + 1), a2 = __ldg(c6 + 2);
+    const uint32_t b0 = __ldg(c6 + 3), b1 = __ldg(c6 + 4), b2 = __ldg(c6 + 5);
+    int isum = __dp4a(q6_four(a0), xa.x, 0);
+    isum = __dp4a(q6_four((a0 >> 24) | (a1 << 8)), xa.y, isum);
+    isum = __dp4a(q6_four((a1 >> 16) | (a2 << 16)), xa.z, isum);
+    isum = __dp4a(q6_four(a2 >> 8), xa.w, isum);
+    isum = __dp4a(q6_four(b0), xb.x, isum);
+    isum = __dp4a(q6_four((b0 >> 24) | (b1 << 8)), xb.y, isum);
+    isum = __dp4a(q6_four((b1 >> 16) | (b2 << 16)), xb.z, isum);
+    return __dp4a(q6_four(b2 >> 8), xb.w, isum);
+}
+
+// rows [0, rows) of a 6-bit g128 matrix [rows][K] times the int8 input (xq, sx per 32-block); one warp per row
+__device__ __forceinline__ void q6_rows_body(const uint32_t* __restrict__ codes, const __half* __restrict__ sc,
+                                             int rows, int K, const int8_t* __restrict__ xq,
+                                             const float* __restrict__ sx, float* __restrict__ y, int blk) {
+    const int lane = threadIdx.x & 31, i = blk * (blockDim.x / 32) + threadIdx.x / 32;
+    if (i >= rows) return;
+    float acc = 0.f;
+    for (int b = lane; b < K / 32; b += 32) {
+        const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32));
+        const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32 + 16));
+        const int isum = q6_dot32(codes + ((size_t)i * K + b * 32) * 3 / 16, xa, xb);
+        acc += __half2float(sc[(size_t)i * (K / 128) + (b >> 2)]) * __ldg(sx + b) * (float)isum;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
+    if (lane == 0) y[i] = acc;
+}
 
 // b3 (X4): codes 4 at a time (12 bits) spread to the nibbles __byte_perm reads; 8-entry int8 table in t0 / t1
 __device__ __forceinline__ uint32_t b3_spread(uint32_t x) {
@@ -3791,13 +3835,14 @@ __global__ void __launch_bounds__(128) k_moe_xq(const float* __restrict__ x, con
     if (ex.bits == 0) return;                               // X5: cold expert (system RAM, run by the CPU)
     const float* cg = reinterpret_cast<const float*>(ex.ga) + I;   // aux = r[rows = I], c[cols = H], ...
     const float* cu = reinterpret_cast<const float*>(ex.ua) + I;
+    const bool q6 = moe_gu_bits(ex.bits) == 6;              // Q6d: no column scale
     const float* xr = x + (size_t)tok * H;
     const size_t P = (size_t)H + H / 8;
     int8_t* base = xq + (size_t)slot * 2 * P;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, KB = H / 32;
     for (int b = warp; b < 2 * KB; b += 4) {
         const int part = b >= KB, bb = b - part * KB, col = bb * 32 + lane;
-        const float val = __ldg(xr + col) * __ldg((part ? cu : cg) + col);
+        const float val = __ldg(xr + col) * (q6 ? 1.f : __ldg((part ? cu : cg) + col));
         float a = fabsf(val);
         for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
         const float s = a / 127.f;
@@ -3813,12 +3858,18 @@ __global__ void __launch_bounds__(128) k_moe_gu(const MoeExp* __restrict__ tab, 
     const int slot = blockIdx.y, nb = (I + 3) / 4;
     const int part = (int)blockIdx.x >= nb, blk = blockIdx.x - part * nb;
     const MoeExp ex = tab[idx[slot]];
-    const int bits = (int)ex.bits;
+    const int bits = moe_gu_bits(ex.bits);
     if (bits == 0) return;                                  // X5: cold expert
-    const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, bits, group);
     const size_t P = (size_t)H + H / 8;
     const int8_t* q = xq + (size_t)slot * 2 * P + part * P;
     float* yo = gu + (size_t)slot * 2 * I + part * I;
+    if (bits == 6) {                                        // Q6d: 6-bit gate / up
+        q6_rows_body(reinterpret_cast<const uint32_t*>(part ? ex.uw : ex.gw),
+                     reinterpret_cast<const __half*>(part ? ex.ua : ex.ga), I, H, q,
+                     reinterpret_cast<const float*>(q + H), yo, blk);
+        return;
+    }
+    const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, bits, group);
     if (bits == 3) q8_body_b3(v, q, reinterpret_cast<const float*>(q + H), yo, 0, I, gshift, blk);
     else q8_body_b4<1>(v, q, reinterpret_cast<const float*>(q + H), yo, 0, I, gshift, blk);
 }
@@ -3829,7 +3880,9 @@ __global__ void __launch_bounds__(128) k_moe_act(const float* __restrict__ gu, c
                                                  int I, int8_t* __restrict__ hq) {
     const int slot = blockIdx.x;
     if (tab[idx[slot]].bits == 0) return;                   // X5: cold expert
-    const float* cd = reinterpret_cast<const float*>(tab[idx[slot]].da) + H;   // down aux: r[H], c[I], ...
+    // down aux: r[H], c[I], ... (NRA); a 6-bit down matrix has no column scale
+    const bool q6 = moe_down_bits(tab[idx[slot]].bits) == 6;
+    const float* cd = reinterpret_cast<const float*>(tab[idx[slot]].da) + H;
     const float wt = __ldg(w + slot);
     const float* g = gu + (size_t)slot * 2 * I;
     int8_t* q = hq + (size_t)slot * ((size_t)I + I / 8);
@@ -3837,7 +3890,7 @@ __global__ void __launch_bounds__(128) k_moe_act(const float* __restrict__ gu, c
     for (int b = warp; b < I / 32; b += 4) {
         const int col = b * 32 + lane;
         const float gv = g[col], uv = g[I + col];
-        const float val = gv / (1.f + __expf(-gv)) * uv * wt * __ldg(cd + col);
+        const float val = gv / (1.f + __expf(-gv)) * uv * wt * (q6 ? 1.f : __ldg(cd + col));
         float a = fabsf(val);
         for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
         const float s = a / 127.f;
@@ -3866,8 +3919,13 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
             if (lane == 0) s_bits[j] = 0;
             continue;
         }
+        const int dbits = moe_down_bits(ex.bits);
+        if (dbits == 6) {                                   // Q6d: no level / mod tables
+            if (lane == 0) { s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = 6; }
+            continue;
+        }
         const float* atbl = reinterpret_cast<const float*>(ex.da) + H + I;
-        const int nlev = 1 << (int)ex.bits;                 // 8 (b3) or 16 (b4) levels, then the mod table
+        const int nlev = 1 << dbits;                        // 8 (b3) or 16 (b4) levels, then the mod table
         const float lv = lane < nlev ? __ldg(atbl + lane) : 0.f;
         float tmax = fabsf(lv);
         for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
@@ -3878,7 +3936,7 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
         pk |= __shfl_xor_sync(0xffffffff, pk, 2);
         if (lane < 16 && (lane & 3) == 0) s_t[j][lane >> 2] = pk;
         if (lane < 16) s_mt[j][lane] = ssfg ? __ldg(atbl + nlev + lane) : 1.f;
-        if (lane == 0) { s_tphi[j] = tphi; s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = (int)ex.bits; }
+        if (lane == 0) { s_tphi[j] = tphi; s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = dbits; }
     }
     __syncthreads();
     const int i = blockIdx.x * 4 + warp;
@@ -3895,6 +3953,12 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
         const int4 xa = __ldg(reinterpret_cast<const int4*>(hb + bb * 32));
         const int4 xb = __ldg(reinterpret_cast<const int4*>(hb + bb * 32 + 16));
         const float s = __ldg(reinterpret_cast<const float*>(hb + I) + bb);
+        if (s_bits[j] == 6) {                               // Q6d: 6-bit down row, 24 bytes per 32-block
+            const int isum = q6_dot32(reinterpret_cast<const uint32_t*>(s_dw[j]) + ((size_t)i * I + bb * 32) * 3 / 16, xa, xb);
+            const __half* sc6 = reinterpret_cast<const __half*>(s_da[j]);
+            acc += __half2float(sc6[(size_t)i * (I / 128) + (bb >> 2)]) * s * (float)isum;
+            continue;
+        }
         const uint32_t t0 = s_t[j][0], t1 = s_t[j][1], t2 = s_t[j][2], t3 = s_t[j][3];
         const int wpr = s_bits[j] == 3 ? wpr3 : wpr4;
         if (s_bits[j] == 3) {                               // X4: cold expert, b3 (3 words per 32-block)

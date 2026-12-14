@@ -1,0 +1,6 @@
+# The issue tracker is not open to the public (CONTRIBUTING.md); security reports go through SECURITY.md.
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/atse-ai/ATSE/blob/main/SECURITY.md
+    about: How to report a security problem privately.

@@ -50,6 +50,8 @@ impl HostNra {
         for (d, &v) in lv8.iter_mut().zip(levels) {
             *d = if tphi > 0.0 { (v / tphi).round_ties_even() as i8 } else { 0 };
         }
+        keep_resident(words.as_ptr().cast(), words.len() * 4);
+        keep_resident(aux.as_ptr().cast(), aux.len() * 4);
         Ok(HostNra { words, aux, n, k, bits, ssfg: kind == 2, group, wpr, mpr, lv8, tphi, kind })
     }
 
@@ -144,14 +146,263 @@ impl HostNra {
 
 /// One routed expert in RAM.
 pub struct HostExpert {
-    pub g: HostNra,
-    pub u: HostNra,
-    pub d: HostNra,
+    pub g: HostMat,
+    pub u: HostMat,
+    pub d: HostMat,
 }
 
 impl HostExpert {
     pub fn bytes(&self) -> usize {
         self.g.bytes() + self.u.bytes() + self.d.bytes()
+    }
+}
+
+/// Q6d (2026-12-14): an expert matrix: NRA or symmetric 6-bit, groups of 128.
+pub enum HostMat {
+    Nra(HostNra),
+    Q6(HostQ6),
+}
+
+impl HostMat {
+    pub fn n(&self) -> usize {
+        match self { HostMat::Nra(m) => m.n, HostMat::Q6(m) => m.n }
+    }
+
+    pub fn k(&self) -> usize {
+        match self { HostMat::Nra(m) => m.k, HostMat::Q6(m) => m.k }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self { HostMat::Nra(m) => m.bytes(), HostMat::Q6(m) => m.codes.len() + m.scales.len() * 4 }
+    }
+
+    pub fn as_nra(&self) -> Option<&HostNra> {
+        match self { HostMat::Nra(m) => Some(m), HostMat::Q6(_) => None }
+    }
+
+    /// The input a (k values) quantized for this matrix: NRA with its column scale and code order, 6-bit in natural
+    /// order.
+    fn quant_act(&self, a: &[f32], q: &mut [i8], s: &mut [f32]) {
+        match self {
+            HostMat::Nra(m) => quant_perm(a, Some(m.c()), m.bits, q, s),
+            HostMat::Q6(_) => quant_plain(a, q, s),
+        }
+    }
+
+    fn rows_tile(&self, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+        match self { HostMat::Nra(m) => m.rows_tile(r0, r1, xs, y), HostMat::Q6(m) => m.rows_tile(r0, r1, xs, y) }
+    }
+}
+
+/// Symmetric 6-bit matrix, groups of 128 (FORMAT_SPEC 4.5.1: codes q + 32 packed 4 per 3 bytes little-endian, code e
+/// of a 16-code unit at bit 6e; then f16 scales [n][k / 128]).
+pub struct HostQ6 {
+    /// n * k * 3 / 4 bytes + 32 bytes of padding (the AVX2 unpack reads 16 bytes from byte 12 of each block)
+    codes: Vec<u8>,
+    scales: Vec<f32>,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl HostQ6 {
+    pub fn new(payload: &[u8], n: usize, k: usize) -> Result<HostQ6, String> {
+        let cb = n * k / 4 * 3;
+        let ng = n * (k / 128);
+        if k % 128 != 0 || payload.len() != cb + ng * 2 {
+            return Err(format!("host 6-bit matrix: [{n}, {k}] needs k % 128 == 0 and {} payload bytes, got {}",
+                               cb + ng * 2, payload.len()));
+        }
+        let mut codes = Vec::with_capacity(cb + 32);
+        codes.extend_from_slice(&payload[..cb]);
+        codes.resize(cb + 32, 0);
+        let scales: Vec<f32> = payload[cb..].chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
+        keep_resident(codes.as_ptr(), codes.len());
+        keep_resident(scales.as_ptr().cast(), scales.len() * 4);
+        Ok(HostQ6 { codes, scales, n, k })
+    }
+
+    /// The 32 codes (q - 32) of block b of row i.
+    fn block_scalar(&self, i: usize, b: usize) -> [i8; 32] {
+        let base = (i * self.k + b * 32) / 4 * 3;
+        let mut out = [0i8; 32];
+        for (m, o) in out.chunks_exact_mut(4).enumerate() {
+            let p = base + 3 * m;
+            let v = u32::from(self.codes[p]) | u32::from(self.codes[p + 1]) << 8 | u32::from(self.codes[p + 2]) << 16;
+            for (e, d) in o.iter_mut().enumerate() {
+                *d = ((v >> (6 * e)) & 63) as i8 - 32;
+            }
+        }
+        out
+    }
+
+    fn rows_tile(&self, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if simd() {
+            // SAFETY: AVX2 checked at run time (simd()); codes are padded for the 16-byte loads
+            unsafe { q6_rows_tile_avx2(self, r0, r1, xs, y) };
+            return;
+        }
+        let (w, kb, gpr) = (r1 - r0, self.k / 32, self.k / 128);
+        for i in r0..r1 {
+            let mut acc = [0f32; TILE];
+            for b in 0..kb {
+                let c = self.block_scalar(i, b);
+                let ws = self.scales[i * gpr + b / 4];
+                for (j, (q, s)) in xs.iter().enumerate() {
+                    let isum: i32 = c.iter().zip(&q[b * 32..b * 32 + 32]).map(|(&a, &x)| i32::from(a) * i32::from(x)).sum();
+                    acc[j] += ws * s[b] * isum as f32;
+                }
+            }
+            for j in 0..xs.len() {
+                y[j * w + i - r0] = acc[j];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / 128);
+    let shuf = _mm256_setr_epi8(0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128,
+                                0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128);
+    let (m0, m1, m2, m3) = (_mm256_set1_epi32(0x3F), _mm256_set1_epi32(0x3F00), _mm256_set1_epi32(0x3F_0000),
+                            _mm256_set1_epi32(0x3F00_0000));
+    let (c32, ones) = (_mm256_set1_epi8(32), _mm256_set1_epi16(1));
+    for i in r0..r1 {
+        let mut acc = [0f32; TILE];
+        for b in 0..kb {
+            let p = m.codes.as_ptr().add((i * m.k + b * 32) / 4 * 3);
+            let lo = _mm_loadu_si128(p.cast());
+            let hi = _mm_loadu_si128(p.add(12).cast());
+            let d = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf);
+            let c = _mm256_or_si256(
+                _mm256_or_si256(_mm256_and_si256(d, m0), _mm256_and_si256(_mm256_slli_epi32::<2>(d), m1)),
+                _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32::<4>(d), m2), _mm256_and_si256(_mm256_slli_epi32::<6>(d), m3)));
+            let wv = _mm256_sub_epi8(c, c32);
+            let wa = _mm256_sign_epi8(wv, wv);
+            let ws = *m.scales.get_unchecked(i * gpr + b / 4);
+            for (j, (q, s)) in xs.iter().enumerate() {
+                let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
+                let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
+                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
+                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
+                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+            }
+        }
+        for j in 0..xs.len() {
+            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        }
+    }
+}
+
+/// v per 32-block in natural order: s = max|v| / 127, q = rn(v / s) (the input of a 6-bit matrix).
+fn quant_plain(x: &[f32], q: &mut [i8], s: &mut [f32]) {
+    for b in 0..x.len() / 32 {
+        let v = &x[b * 32..b * 32 + 32];
+        let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
+        let sc = amax / 127.0;
+        s[b] = sc;
+        let qb = &mut q[b * 32..b * 32 + 32];
+        if sc > 0.0 {
+            qb.iter_mut().zip(v).for_each(|(d, &a)| *d = rne(a / sc) as i8);
+        } else {
+            qb.fill(0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- resident memory
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessWorkingSetSize(h: isize, min: *mut usize, max: *mut usize) -> i32;
+    fn SetProcessWorkingSetSizeEx(h: isize, min: usize, max: usize, flags: u32) -> i32;
+    fn VirtualLock(p: *const std::ffi::c_void, n: usize) -> i32;
+    fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemStatus {
+    len: u32,
+    load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page: u64,
+    avail_page: u64,
+    total_virt: u64,
+    avail_virt: u64,
+    avail_ext: u64,
+}
+
+/// Bytes of physical memory available now (None when unknown).
+fn avail_phys() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0,
+                                total_page: 0, avail_page: 0, total_virt: 0, avail_virt: 0, avail_ext: 0 };
+        // SAFETY: m is a properly sized MEMORYSTATUSEX
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            return Some(m.avail_phys);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn mlock(p: *const std::ffi::c_void, n: usize) -> i32;
+}
+
+/// 1a (2026-12-14): keep an expert buffer in physical memory. Windows trims a process's working set (the 35B Quality
+/// file on a 16 GB card kept ~1.8 of its 2.7 GB of RAM experts resident); a trimmed expert faults ~400 pages back on
+/// its next use, which was the slow tail of the CPU expert step (p90 ~5-9x the median). Windows: the working-set
+/// minimum grows by the buffer and the buffer is locked (VirtualLock); Unix: mlock. Off: ATSE_MOE_CPU_LOCK=0.
+/// Failure (limits, low memory) only costs speed: reported once. Locked memory stays >= 3 GB under the physical
+/// memory that was available at the first call, so the OS and other programs keep room (a 16 GB-RAM PC with a
+/// 6 GB GPU locks ~10 GB for the Small 35B file); experts past that stay pageable.
+fn keep_resident(p: *const u8, n: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    static LOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LOCK: Mutex<()> = Mutex::new(());
+    if n == 0 || !*ON.get_or_init(|| std::env::var("ATSE_MOE_CPU_LOCK").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let budget = *BUDGET.get_or_init(|| avail_phys().map_or(u64::MAX, |a| a.saturating_sub(3 << 30)));
+    if LOCKED.load(std::sync::atomic::Ordering::Relaxed) + n as u64 > budget {
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[atse] MoE experts in system RAM: only part of them locked in memory (keeping 3 GB free for \
+                       the system); the rest may be paged out");
+        }
+        return;
+    }
+    #[cfg(windows)]
+    // SAFETY: plain Win32 calls on this process and a live buffer of n bytes
+    let ok = unsafe {
+        let h = GetCurrentProcess();
+        let (mut lo, mut hi) = (0usize, 0usize);
+        GetProcessWorkingSetSize(h, &mut lo, &mut hi) != 0
+            && SetProcessWorkingSetSizeEx(h, lo + n + 65536, hi.max(lo + n + (64 << 20)), 0) != 0
+            && VirtualLock(p.cast(), n) != 0
+    };
+    #[cfg(unix)]
+    // SAFETY: mlock on a live buffer of n bytes
+    let ok = unsafe { mlock(p.cast(), n) == 0 };
+    #[cfg(not(any(windows, unix)))]
+    let ok = true;
+    if ok {
+        LOCKED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    } else if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[atse] MoE experts in system RAM could not be locked in memory ({}); the CPU expert step may be \
+                   slower when the OS pages them out", std::io::Error::last_os_error());
     }
 }
 
@@ -178,20 +429,37 @@ fn perm_table(bits: u8) -> &'static [u8; 32] {
     if bits == 4 { P4.get_or_init(|| f(4)) } else { P3.get_or_init(|| f(3)) }
 }
 
+/// Round half to even for |x| < 2^22, as `f32::round_ties_even` (default rounding mode). 1a (2026-12-14): the
+/// baseline x86-64 target has no SSE4.1 `roundps`, so `round_ties_even` was a library call per value (~15 us per
+/// decode step for the expert inputs); this form vectorizes.
+#[inline(always)]
+fn rne(x: f32) -> f32 {
+    const M: f32 = 12_582_912.0; // 1.5 * 2^23
+    (x + M) - M
+}
+
 /// v = x (* c) per 32-block: s = max|v| / 127, q[p] = rn(v[perm(p)] / s).
 fn quant_perm(x: &[f32], c: Option<&[f32]>, bits: u8, q: &mut [i8], s: &mut [f32]) {
     let pt = perm_table(bits);
     let mut v = [0f32; 32];
+    let mut r = [0f32; 32];
     for b in 0..x.len() / 32 {
-        for (j, vj) in v.iter_mut().enumerate() {
-            let col = b * 32 + j;
-            *vj = x[col] * c.map_or(1.0, |c| c[col]);
+        let xb = &x[b * 32..b * 32 + 32];
+        match c {
+            Some(c) => v.iter_mut().zip(xb.iter().zip(&c[b * 32..b * 32 + 32])).for_each(|(d, (a, m))| *d = a * m),
+            None => v.copy_from_slice(xb),
         }
         let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
         let sc = amax / 127.0;
         s[b] = sc;
-        for p in 0..32 {
-            q[b * 32 + p] = if sc > 0.0 { (v[pt[p] as usize] / sc).round_ties_even() as i8 } else { 0 };
+        let qb = &mut q[b * 32..b * 32 + 32];
+        if sc > 0.0 {
+            r.iter_mut().zip(&v).for_each(|(d, &a)| *d = rne(a / sc));
+            for (p, d) in qb.iter_mut().enumerate() {
+                *d = r[pt[p] as usize] as i8;
+            }
+        } else {
+            qb.fill(0);
         }
     }
 }
@@ -461,12 +729,37 @@ struct JobPtr(*const JobFn);
 unsafe impl Send for JobPtr {}
 unsafe impl Sync for JobPtr {}
 
+/// A job's fat pointer as two words, so workers read it from atomics (no lock per call). 1a (2026-12-14): the old
+/// mutex every worker took after each new epoch plus an unconditional condvar notify cost ~10 us per `run`.
+fn job_words(p: JobPtr) -> [usize; 2] {
+    // SAFETY: a `*const dyn Trait` is two words (data, vtable)
+    unsafe { std::mem::transmute::<*const JobFn, [usize; 2]>(p.0) }
+}
+
+fn job_from(w: [usize; 2]) -> JobPtr {
+    // SAFETY: inverse of job_words; only dereferenced after the task claim proves the epoch (and so the job) is live
+    JobPtr(unsafe { std::mem::transmute::<[usize; 2], *const JobFn>(w) })
+}
+
+/// Claim word: epoch (24 bits) << 40 | task count (20 bits) << 20 | next task index (20 bits). The count travels
+/// with the epoch, so a successful claim always sees the count of the job it claims from.
+const IDX_BITS: u32 = 20;
+const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
+const EP_MASK: u64 = (1 << 24) - 1;
+
 struct Shared {
-    /// (epoch << 32) | next task index
     slot: AtomicU64,
     epoch: AtomicU64,
     done: AtomicUsize,
-    job: Mutex<(u64, Option<JobPtr>, usize, bool)>,
+    /// the current job's fat pointer words, written before `epoch` is published. A worker may read the next job's
+    /// words while it is being published, but it only calls the job after claiming a task of the epoch it read, and
+    /// that claim fails once the epoch's tasks are all taken (which happens before the next job is written).
+    job_data: AtomicUsize,
+    job_vt: AtomicUsize,
+    /// workers blocked on `cv` (only those need a notify)
+    sleepers: AtomicUsize,
+    stop: std::sync::atomic::AtomicBool,
+    lock: Mutex<()>,
     cv: Condvar,
     spin: std::time::Duration,
 }
@@ -476,8 +769,8 @@ pub struct Pool {
     sh: Arc<Shared>,
     workers: usize,
     handles: Vec<std::thread::JoinHandle<()>>,
-    /// one caller at a time
-    lock: Mutex<()>,
+    /// one caller at a time; holds the last epoch
+    call: Mutex<u64>,
 }
 
 impl Pool {
@@ -487,7 +780,11 @@ impl Pool {
             slot: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             done: AtomicUsize::new(0),
-            job: Mutex::new((0, None, 0, false)),
+            job_data: AtomicUsize::new(0),
+            job_vt: AtomicUsize::new(0),
+            sleepers: AtomicUsize::new(0),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            lock: Mutex::new(()),
             cv: Condvar::new(),
             spin: std::time::Duration::from_micros(spin_us),
         });
@@ -498,7 +795,7 @@ impl Pool {
                 std::thread::Builder::new().name("atse-moe-cpu".into()).spawn(move || worker(sh)).expect("moe cpu worker")
             })
             .collect();
-        Pool { sh, workers, handles, lock: Mutex::new(()) }
+        Pool { sh, workers, handles, call: Mutex::new(0) }
     }
 
     pub fn threads(&self) -> usize {
@@ -514,38 +811,43 @@ impl Pool {
             (0..n).for_each(f);
             return;
         }
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self.call.lock().unwrap_or_else(|e| e.into_inner());
         let sh = &self.sh;
         // SAFETY: lifetime erased; every task of this epoch completes before run returns (done == n below).
         let ptr = JobPtr(unsafe {
             std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const JobFn>(f as *const (dyn Fn(usize) + Sync + '_))
         });
-        let ep;
-        {
-            let mut j = sh.job.lock().unwrap_or_else(|e| e.into_inner());
-            ep = (j.0 + 1) & 0xffff_ffff;
-            *j = (ep, Some(ptr), n, false);
-            sh.done.store(0, Ordering::Relaxed);
-            sh.slot.store(ep << 32, Ordering::Release);
-            sh.epoch.store(ep, Ordering::Release);
+        assert!((n as u64) < IDX_MASK, "moe cpu pool: too many tasks ({n})");
+        let ep = (*last + 1) & EP_MASK;
+        *last = ep;
+        let w = job_words(ptr);
+        sh.done.store(0, Ordering::Relaxed);
+        sh.job_data.store(w[0], Ordering::Relaxed);
+        sh.job_vt.store(w[1], Ordering::Relaxed);
+        sh.slot.store(ep << 40 | (n as u64) << IDX_BITS, Ordering::Release);
+        sh.epoch.store(ep, Ordering::SeqCst);
+        if sh.sleepers.load(Ordering::SeqCst) > 0 {
+            let _g = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+            sh.cv.notify_all();
         }
-        sh.cv.notify_all();
-        take_tasks(sh, ep, n, ptr);
+        take_tasks(sh, ep, ptr);
         while sh.done.load(Ordering::Acquire) < n {
             std::hint::spin_loop();
         }
     }
 }
 
-fn take_tasks(sh: &Shared, ep: u64, n: usize, f: JobPtr) {
+fn take_tasks(sh: &Shared, ep: u64, f: JobPtr) {
     loop {
         let v = sh.slot.load(Ordering::Acquire);
-        if v >> 32 != ep || (v & 0xffff_ffff) as usize >= n {
+        let (n, i) = ((v >> IDX_BITS) & IDX_MASK, v & IDX_MASK);
+        if v >> 40 != ep || i >= n {
             return;
         }
         if sh.slot.compare_exchange_weak(v, v + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            // SAFETY: task (v & mask) of epoch ep is claimed by this thread only; the job lives until done == n.
-            unsafe { (*f.0)((v & 0xffff_ffff) as usize) };
+            // SAFETY: task i of epoch ep (count n from the same word) is claimed by this thread only; the job lives
+            // until done == n.
+            unsafe { (*f.0)(i as usize) };
             sh.done.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -556,43 +858,38 @@ fn worker(sh: Arc<Shared>) {
     loop {
         let t0 = std::time::Instant::now();
         let mut spins = 0u32;
-        loop {
-            if sh.epoch.load(Ordering::Acquire) != seen {
-                break;
-            }
-            spins += 1;
+        while sh.epoch.load(Ordering::Acquire) == seen {
+            spins = spins.wrapping_add(1);
             if spins % 256 != 0 || t0.elapsed() < sh.spin {
                 std::hint::spin_loop();
                 continue;
             }
-            let mut j = sh.job.lock().unwrap_or_else(|e| e.into_inner());
-            while j.0 == seen && !j.3 {
-                j = sh.cv.wait(j).unwrap_or_else(|e| e.into_inner());
+            let mut g = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+            sh.sleepers.fetch_add(1, Ordering::SeqCst);
+            while sh.epoch.load(Ordering::SeqCst) == seen && !sh.stop.load(Ordering::SeqCst) {
+                g = sh.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
-            if j.3 {
-                return;
-            }
+            sh.sleepers.fetch_sub(1, Ordering::SeqCst);
             break;
         }
-        let (ep, f, n, stop) = *sh.job.lock().unwrap_or_else(|e| e.into_inner());
-        if stop {
+        if sh.stop.load(Ordering::Acquire) {
             return;
         }
+        let ep = sh.epoch.load(Ordering::Acquire);
         seen = ep;
-        if let Some(f) = f {
-            take_tasks(&sh, ep, n, f);
-        }
+        let f = job_from([sh.job_data.load(Ordering::Acquire), sh.job_vt.load(Ordering::Acquire)]);
+        take_tasks(&sh, ep, f);
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.sh.stop.store(true, Ordering::SeqCst);
+        self.sh.epoch.store(u64::MAX, Ordering::SeqCst);         // != any 24-bit epoch
         {
-            let mut j = self.sh.job.lock().unwrap_or_else(|e| e.into_inner());
-            j.3 = true;
-            self.sh.epoch.store(u64::MAX, Ordering::Release);
+            let _g = self.sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.sh.cv.notify_all();
         }
-        self.sh.cv.notify_all();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -667,6 +964,10 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
             a = b;
         }
     }
+    // 1a (2026-12-14): with few slots (decode, small batches) the input / activation quantization is ~1 us of work:
+    // done on this thread instead of a pool round trip
+    let small = ns <= 8;
+    let run_small = |n: usize, f: &(dyn Fn(usize) + Sync)| if small { (0..n).for_each(f) } else { pool.run(n, f) };
     let ph0 = std::time::Instant::now();
     // phase 1: x * c quantized per (slot, part) -> xq[slot][part]
     let kb = h / 32;
@@ -675,14 +976,14 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     {
         let (qp, sp) = (SyncPtr(xq.as_mut_ptr().cast()), SyncPtr(xsc.as_mut_ptr()));
         let (qp, sp) = (&qp, &sp);
-        pool.run(ns * 2, &|task| {
+        run_small(ns * 2, &|task| {
             let (s, part) = (task / 2, task % 2);
             let (tok, ex, _) = slots[s];
             let m = if part == 0 { &ex.g } else { &ex.u };
             // SAFETY: disjoint (slot, part) ranges
             let q = unsafe { std::slice::from_raw_parts_mut((qp.0 as *mut i8).add(task * h), h) };
             let sc = unsafe { std::slice::from_raw_parts_mut(sp.0.add(task * kb), kb) };
-            m.quant(&x[tok * h..(tok + 1) * h], q, sc);
+            m.quant_act(&x[tok * h..(tok + 1) * h], q, sc);
         });
     }
     let ph1 = std::time::Instant::now();
@@ -719,7 +1020,7 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     {
         let (qp, sp) = (SyncPtr(aq.as_mut_ptr().cast()), SyncPtr(asc.as_mut_ptr()));
         let (qp, sp, gu) = (&qp, &sp, &gu);
-        pool.run(ns, &|s| {
+        run_small(ns, &|s| {
             let (_, ex, w) = slots[s];
             let g = &gu[s * 2 * inter..s * 2 * inter + inter];
             let u = &gu[s * 2 * inter + inter..(s + 1) * 2 * inter];
@@ -727,7 +1028,7 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
             // SAFETY: disjoint slot ranges
             let q = unsafe { std::slice::from_raw_parts_mut((qp.0 as *mut i8).add(s * inter), inter) };
             let sc = unsafe { std::slice::from_raw_parts_mut(sp.0.add(s * ib), ib) };
-            quant_perm(&a, Some(ex.d.c()), ex.d.bits, q, sc);
+            ex.d.quant_act(&a, q, sc);
         });
     }
     let ph3 = std::time::Instant::now();
@@ -754,10 +1055,11 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
                 }
             }
         }
-    });    if std::env::var("ATSE_MOE_CPU_PHASES").is_ok() {
-        let e = ph3.elapsed().as_secs_f64() * 1e3;
-        eprintln!("phases ms: quant {:.2} gu {:.2} act {:.2} down {e:.2}", (ph1 - ph0).as_secs_f64() * 1e3,
-                  (ph2 - ph1).as_secs_f64() * 1e3, (ph3 - ph2).as_secs_f64() * 1e3);
+    });
+    if std::env::var("ATSE_MOE_CPU_PHASES").is_ok() {
+        let e = ph3.elapsed().as_secs_f64() * 1e6;
+        eprintln!("phases us: slots {ns} quant {:.1} gu {:.1} act {:.1} down {e:.1}", (ph1 - ph0).as_secs_f64() * 1e6,
+                  (ph2 - ph1).as_secs_f64() * 1e6, (ph3 - ph2).as_secs_f64() * 1e6);
     }
 }
 
@@ -775,6 +1077,41 @@ mod tests {
                 ((s >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.1
             })
             .collect()
+    }
+
+    #[test]
+    fn rne_matches_round_ties_even() {
+        for i in -140_000..=140_000 {
+            let x = i as f32 / 1000.0;
+            for v in [x, x + 0.0005, -0.5 + i as f32 / 1000.0] {
+                assert_eq!(rne(v), v.round_ties_even(), "{v}");
+            }
+        }
+        for h in -300..=300 {
+            let v = h as f32 + 0.5;                                       // exact halves go to even
+            assert_eq!(rne(v), v.round_ties_even(), "{v}");
+        }
+    }
+
+    /// 1a: back-to-back jobs of varying size (decode-like 2..40 tasks, some single-task and sleeping gaps): every
+    /// task of every job runs exactly once, none past the job's count.
+    #[test]
+    fn pool_runs_every_task_once() {
+        let pool = Pool::new(8);
+        let hits: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+        for r in 0..200_000usize {
+            let n = 1 + (r * 7919) % 40;
+            pool.run(n, &|i| {
+                assert!(i < n, "task {i} of {n}");
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+            for (i, h) in hits.iter().enumerate().take(41) {
+                assert_eq!(h.swap(0, Ordering::Relaxed), usize::from(i < n), "run {r}: task {i} of {n}");
+            }
+            if r % 50_000 == 49_999 {
+                std::thread::sleep(std::time::Duration::from_millis(5));   // workers go to sleep and must wake up
+            }
+        }
     }
 
     fn host(n: usize, k: usize, bits: u8, group: Option<usize>, seed: u64) -> (HostNra, atse_nra::NraTensor) {
@@ -843,9 +1180,9 @@ mod tests {
     fn bench_real_shapes() {
         let (h, inter) = (2048, 512);
         let exps: Vec<HostExpert> = (0..64).map(|e| HostExpert {
-            g: host(inter, h, 3, Some(128), 1000 + e).0,
-            u: host(inter, h, 3, Some(128), 2000 + e).0,
-            d: host(h, inter, 3, Some(128), 3000 + e).0,
+            g: HostMat::Nra(host(inter, h, 3, Some(128), 1000 + e).0),
+            u: HostMat::Nra(host(inter, h, 3, Some(128), 2000 + e).0),
+            d: HostMat::Nra(host(h, inter, 3, Some(128), 3000 + e).0),
         }).collect();
         let p = pool();
         for (t, per_tok) in [(1usize, 4usize), (512, 5)] {
@@ -865,6 +1202,69 @@ mod tests {
         }
     }
 
+    /// Symmetric 6-bit g128 payload of w [n][k] (as the file format) and its dequantized values.
+    fn q6_payload(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let mut codes = vec![0u8; n * k / 4 * 3];
+        let mut scales = Vec::new();
+        let mut deq = vec![0f32; n * k];
+        for i in 0..n {
+            for g in 0..k / 128 {
+                let v = &w[i * k + g * 128..i * k + g * 128 + 128];
+                let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
+                let sh = half::f16::from_f32(amax / 31.0);
+                let s = sh.to_f32();
+                scales.extend_from_slice(&sh.to_le_bytes());
+                for (j, &a) in v.iter().enumerate() {
+                    let q = if s > 0.0 { (a / s).round().clamp(-32.0, 31.0) as i32 } else { 0 };
+                    let idx = i * k + g * 128 + j;
+                    deq[idx] = q as f32 * s;
+                    let bit = idx * 6;
+                    let code = (q + 32) as u32;
+                    for b in 0..6 {
+                        if code >> b & 1 == 1 {
+                            codes[(bit + b) / 8] |= 1 << ((bit + b) % 8);
+                        }
+                    }
+                }
+            }
+        }
+        codes.extend_from_slice(&scales);
+        (codes, deq)
+    }
+
+    #[test]
+    fn q6_rows_match_dense() {
+        let (n, k) = (40, 384);
+        let w = matrix(n, k, 5);
+        let (payload, deq) = q6_payload(&w, n, k);
+        let m = HostQ6::new(&payload, n, k).unwrap();
+        for i in [0, 7, 39] {
+            for b in [0, 5, 11] {
+                let c = m.block_scalar(i, b);
+                let s = m.scales[i * (k / 128) + b / 4];
+                for e in 0..32 {
+                    assert_eq!(c[e] as f32 * s, deq[i * k + b * 32 + e]);
+                }
+            }
+        }
+        let x = matrix(3, k, 9);
+        let mut q = vec![0i8; 3 * k];
+        let mut sc = vec![0f32; 3 * k / 32];
+        for t in 0..3 {
+            quant_plain(&x[t * k..(t + 1) * k], &mut q[t * k..(t + 1) * k], &mut sc[t * k / 32..(t + 1) * k / 32]);
+        }
+        let xs: Vec<(&[i8], &[f32])> = (0..3).map(|t| (&q[t * k..(t + 1) * k], &sc[t * k / 32..(t + 1) * k / 32])).collect();
+        let mut y = vec![0f32; 3 * n];
+        HostMat::Q6(m).rows_tile(0, n, &xs, &mut y);
+        for t in 0..3 {
+            for i in 0..n {
+                let r: f32 = (0..k).map(|j| deq[i * k + j] * x[t * k + j]).sum();
+                let norm: f32 = (0..k).map(|j| (deq[i * k + j] * x[t * k + j]).abs()).sum();
+                assert!((y[t * n + i] - r).abs() <= 0.02 * norm + 1e-4, "t {t} i {i}: {} vs {r}", y[t * n + i]);
+            }
+        }
+    }
+
     #[test]
     fn expert_step_matches_dense() {
         let (h, inter) = (256, 128);
@@ -872,7 +1272,7 @@ mod tests {
             let (g, gt) = host(inter, h, 3, Some(128), seed);
             let (u, ut) = host(inter, h, 3, Some(128), seed + 1);
             let (d, dt) = host(h, inter, 3, Some(128), seed + 2);
-            (HostExpert { g, u, d }, [gt, ut, dt])
+            (HostExpert { g: HostMat::Nra(g), u: HostMat::Nra(u), d: HostMat::Nra(d) }, [gt, ut, dt])
         };
         let (e0, t0) = mk(10);
         let (e1, t1) = mk(20);

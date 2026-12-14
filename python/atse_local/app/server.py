@@ -156,15 +156,24 @@ class App:
         return {"running": True, "ready": ready, "ref": s["ref"], "port": s["port"],
                 "url": f"http://127.0.0.1:{s['port']}/v1", "seconds": round(time.time() - s["started"])}
 
-    def serve(self, ref: str, context: int = 4096, command: list[str] | None = None) -> dict:
+    def serve(self, ref: str, context: int = 0, command: list[str] | None = None) -> dict:
+        """Starts the model. context 0 = fitted to this machine (atse_local.plan: GPU, context, embedding in RAM)."""
+        from .. import plan as P
         self.stop_serve()
         path = store.resolve(ref)
-        cmd = command or [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", ref,
-                          "--port", str(self.serve_port), "--ctx", str(int(context))]
+        notes: list[str] = []
+        cmd = command
+        if cmd is None:
+            p = P.fit(P.model_facts(path), hw.report(), purpose="chat", context=int(context) or None)
+            notes = p["notes"]
+            cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", ref,
+                   "--port", str(self.serve_port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
+            if p.get("host_embed"):
+                cmd.append("--host-embed")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-        self.served = {"ref": ref, "proc": proc, "port": self.serve_port, "started": time.time()}
-        return self.serve_status()
+        self.served = {"ref": ref, "proc": proc, "port": self.serve_port, "started": time.time(), "notes": notes}
+        return {**self.serve_status(), "notes": notes}
 
     def stop_serve(self) -> None:
         s, self.served = self.served, None
@@ -282,7 +291,7 @@ def make_handler(app: App):
                         app.stop_serve()
                     return self._json({"removed": store.remove(b["ref"])})
                 if self.path == "/api/serve":
-                    return self._json(app.serve(b["ref"], int(b.get("context") or 4096)))
+                    return self._json(app.serve(b["ref"], int(b.get("context") or 0)))
                 if self.path == "/api/serve/stop":
                     app.stop_serve()
                     return self._json({"running": False})

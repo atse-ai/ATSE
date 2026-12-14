@@ -1,11 +1,9 @@
 # Contributing
 
-Thanks for helping. Issues and pull requests are welcome.
+ATSE is developed by its maintainers only. **This repository does not accept outside contributions**: pull requests
+from people who are not collaborators are closed automatically, and the issue tracker is closed to the public.
 
-- **Bugs:** open an issue with your OS, GPU, driver / CUDA version, the command you ran and its full output
-  (`atse-local doctor` shows most of this).
-- **Pull requests:** keep them focused on one change, add or update tests, and run `cargo test --workspace` and
-  `python -m pytest python/tests` before sending.
-- **Hot paths** (kernels, decode loops, file parsing) belong in Rust / CUDA; Python orchestrates.
-- **Licensing:** contributions are accepted under Apache-2.0 (see LICENSE). Only add model weights, data or code you
-  have the right to share.
+You are welcome to use, fork and modify the code under the Apache-2.0 license (see LICENSE).
+
+- **Security problems:** see SECURITY.md.
+- **Using ATSE:** the README and `atse` (type `/help`) cover installing and running models.

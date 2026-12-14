@@ -197,3 +197,58 @@ def test_convert_tiny(tmp_path, quant):
     with pytest.raises(SystemExit, match="no .safetensors"):
         os.makedirs(tmp_path / "empty")
         C.check_source(str(tmp_path / "empty"))
+
+
+def _rep(vram_free, ram_free=24000, gpus=1, cuda=True):
+    g = [{"index": i, "name": f"GPU{i}", "vram_mib": 16384, "free_mib": vram_free if i == 0 else 5000}
+         for i in range(gpus)]
+    return {"gpus": g, "ram": {"total_mib": 32768, "free_mib": ram_free}, "cpu": {"expert_threads": 11},
+            "backends": {"cuda": cuda, "portable": False, "cpu": True}}
+
+
+MOE = {"size_mib": 15180, "embed_mib": 970, "layers": 40, "kv_layers": 10, "kv_heads": 2, "head_dim": 256,
+       "native_context": 262144, "moe": True, "experts": 256}
+DENSE = {"size_mib": 5000, "embed_mib": 600, "layers": 36, "kv_layers": 36, "kv_heads": 8, "head_dim": 128,
+         "native_context": 40960, "moe": False, "experts": 0}
+
+
+def test_plan_fits_gpu_split_or_none():
+    from atse_local import plan as P
+    p = P.fit(MOE, _rep(16000))                     # all on the GPU (embedding moved to RAM if needed)
+    assert p["placement"] == "gpu" and p["context"] == 32768 and p["fits"]
+    p = P.fit(MOE, _rep(12000))                     # MoE: split VRAM / RAM
+    assert p["placement"] == "split" and p["ram_mib"] > 0 and p["cpu_threads"] == 11
+    p = P.fit(MOE, _rep(12000, ram_free=4000))      # not enough RAM either
+    assert p["placement"] == "none" and not p["fits"]
+    p = P.fit(DENSE, _rep(4000))                    # dense models never split
+    assert p["placement"] == "none"
+    p = P.fit(DENSE, _rep(12000))
+    assert p["placement"] == "gpu" and p["context"] == 32768
+    assert any("not used" in n for n in P.fit(DENSE, _rep(12000, gpus=2))["notes"])
+
+
+def test_plan_serve_users_and_overrides():
+    from atse_local import plan as P
+    p = P.fit(DENSE, _rep(15000), purpose="serve")
+    assert p["context"] == 8192 and 1 < p["users"] <= 8
+    p = P.fit(DENSE, _rep(15000), purpose="serve", users=2, context=4096)
+    assert p["users"] == 2 and p["context"] == 4096
+    assert P.fit(MOE, _rep(12000), purpose="serve")["users"] == 1    # split MoE: one user
+
+
+def test_plan_recommend_orders_best_first():
+    from atse_local import catalog as K
+    from atse_local import plan as P
+    recs = P.recommend(K.load(), _rep(15500))
+    order = {"gpu": 0, "split": 1, "none": 2}
+    assert [order[r["where"]] for r in recs] == sorted(order[r["where"]] for r in recs)
+    big = next(r for r in recs if r["model"] == "qwen3.6-35b-a3b")
+    assert big["quant"] == "balanced"
+
+
+def test_atse_no_args_opens_shell(monkeypatch):
+    import atse.cli
+    import atse_local.cli
+    seen = {}
+    monkeypatch.setattr(atse_local.cli, "cmd_shell", lambda a: seen.setdefault("shell", True) and 0)
+    assert atse.cli.main([]) == 0 and seen.get("shell")

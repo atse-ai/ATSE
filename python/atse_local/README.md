@@ -4,14 +4,37 @@ Run open-weight models on your own computer with the ATSE engine: no account, no
 
 ```
 pip install "atse[local,app]"
-atse-local app                                 # the desktop app: models, convert, chat
-atse-local doctor                              # your GPU, memory and what fits
-atse-local models                              # ready ATSE models
-atse-local pull qwen3-8b:b4                    # download one (resumes, checks sha256)
-atse-local quants Qwen/Qwen3-8B                # sizes of each quant for any Hugging Face model
+atse                                           # the terminal app: chat, models and settings (/help)
+```
+
+`atse` reads your PC (GPUs, free VRAM, RAM, CPU), recommends the models that suit it, and opens the last model you
+used. Type to chat; commands start with `/`:
+
+```
+/models            models for this PC, best first (fits the GPU / GPU + RAM / too big)
+/pull <model>      download one (the file is picked for your VRAM + RAM)
+/use <model>       open a model          /setup   the settings chosen for this PC, and why
+/set context 65536 | device 1 | users 4 | thinking on | system <text> | auto
+/serve [port]      OpenAI-compatible API with the fitted settings      /stop
+/new  /undo  /stats  /doctor  /list  /rm <model>  /app  /quit
+```
+
+Settings are fitted to the machine: the GPU with the most room, the whole model in VRAM when it fits (the input
+embedding moves to system RAM when that makes it fit), else for MoE models the most-used experts on the GPU and the
+rest in RAM run by the CPU, the longest context up to 32K that keeps that placement, and for `/serve` as many users
+as fit (up to 8). Anything you `/set` is kept for next time.
+
+The same things as one-off commands:
+
+```
+atse app                                       # the desktop app: models, convert, chat
+atse doctor                                    # your GPU, memory, what fits and which models suit it
+atse models                                    # ready ATSE models
+atse pull qwen3-8b:b4                          # download one (resumes, checks sha256)
+atse quants Qwen/Qwen3-8B                      # sizes of each quant for any Hugging Face model
 atse-local convert Qwen/Qwen3-8B --quant int4-g64
-atse-local run qwen3-8b:int4-g64               # chat in the terminal
-atse-local serve qwen3-8b:int4-g64             # OpenAI-compatible API at http://127.0.0.1:8080/v1
+atse run qwen3-8b:int4-g64                     # the terminal app with this model open
+atse serve qwen3-8b:int4-g64                   # OpenAI-compatible API at http://127.0.0.1:8080/v1
 ```
 
 ## Quant types

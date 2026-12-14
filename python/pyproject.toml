@@ -13,8 +13,11 @@ dependencies = ["numpy>=1.24"]
 torch = ["torch>=2.1"]
 convert = ["safetensors>=0.4"]
 test = ["pytest>=7"]
-local = ["huggingface_hub>=0.23", "safetensors>=0.4", "fastapi>=0.110", "uvicorn>=0.29"]
+local = ["huggingface_hub>=0.23", "safetensors>=0.4", "fastapi>=0.110", "uvicorn>=0.29", "prompt_toolkit>=3.0",
+         "tokenizers>=0.19", "jinja2>=3.1"]
 app = ["pywebview>=5"]
+# release wheels: the bundled CUDA engine (atse/lib) uses NVIDIA's cuBLAS from PyPI
+cuda = ["nvidia-cublas>=13,<14"]
 
 [project.scripts]
 atse = "atse.cli:main"

@@ -276,7 +276,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# `atse-local` commands also answer to `atse` (one name for users): models, downloads, chat, API, app
+LOCAL_COMMANDS = ("doctor", "models", "pull", "quants", "list", "rm", "run", "serve", "app", "shell")
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv or argv[0] in LOCAL_COMMANDS:
+        try:
+            from atse_local.cli import main as local_main
+        except ImportError:
+            if argv:
+                raise
+        else:
+            return local_main(argv)
     args = build_parser().parse_args(argv)
     return args.fn(args)
 

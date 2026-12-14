@@ -27,20 +27,50 @@ it was stored in and executes it in that form, so what is on disk is what is in 
 
 ## Quick start
 
+Install (no cloning, no admin rights; needs an NVIDIA GPU with driver 580 or newer):
+
 ```
-pip install "atse[local,app]"
-atse-local app                                 # the desktop app: models, convert, chat
-atse-local doctor                              # your GPU, memory and what fits
-atse-local quants Qwen/Qwen3-8B                # the size of each quant for any Hugging Face model
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1 | iex
+
+# Linux
+curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh
+```
+
+For the desktop app as well: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1))) -App`
+on Windows (adds a Start menu entry), `... | sh -s -- --app` on Linux. The installer puts everything in one folder
+(`%LOCALAPPDATA%\atse` or `~/.local/share/atse`, with its own Python) and adds `atse` to your PATH.
+
+Then open a new terminal and type:
+
+```
+atse
+```
+
+`atse` reads your PC (GPUs, free VRAM, RAM, CPU), recommends the models that suit it, and opens a chat. Commands
+start with `/`: `/models` (best for this PC first), `/pull <model>`, `/use <model>`, `/setup` (the settings chosen for
+this PC and why), `/set context 65536`, `/serve` (OpenAI-compatible API), `/help`.
+
+Settings are fitted to the machine: the GPU with the most room, the whole model in VRAM when it fits, otherwise (for
+mixture-of-experts models) the most-used experts on the GPU and the rest in system RAM run by the CPU, the longest
+context that keeps that placement, and as many API users as fit.
+
+One-off commands work too:
+
+```
+atse app                                       # the desktop app: models, convert, chat
+atse doctor                                    # your GPU, memory, and which models suit this PC
+atse quants Qwen/Qwen3-8B                      # the size of each quant for any Hugging Face model
 atse-local convert Qwen/Qwen3-8B --quant int4-g64
-atse-local run qwen3-8b:int4-g64               # chat in the terminal
-atse-local serve qwen3-8b:int4-g64             # OpenAI-compatible API at http://127.0.0.1:8080/v1
+atse run qwen3-8b:int4-g64                     # the terminal app with this model open
+atse serve qwen3-8b:int4-g64                   # OpenAI-compatible API at http://127.0.0.1:8080/v1
 ```
 
 No account and no cloud: models are stored in `~/.atse/models/` (set `ATSE_HOME` to move it). Ready-made ATSE models
-on Hugging Face (`atse-local models`, `atse-local pull`) are being prepared.
+on Hugging Face (`/models`, `/pull`) are being prepared.
 
-> **Status: early.** Pre-built wheels are not published yet; build from source (below).
+> **Status: early.** Developers can also build from source (below); `pip install "atse[local,app]"` from a source
+> checkout gives the same commands.
 
 | Models | Convert | This computer |
 |---|---|---|

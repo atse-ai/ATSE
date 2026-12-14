@@ -1,5 +1,6 @@
-"""`atse-local`: download, convert and run open models with the ATSE engine.
+"""`atse-local` (also `atse`): download, convert and run open models with the ATSE engine.
 
+  atse                                       the interactive terminal app (chat, models, settings; /help)
   atse-local doctor                          what this machine has and what it can run
   atse-local models                          ready ATSE models in the catalog
   atse-local pull qwen3-8b:b4                download a ready model (resumes, checks sha256)
@@ -72,6 +73,16 @@ def cmd_doctor(a) -> int:
     if not (b["cuda"] or b["portable"] or b["cpu"]):
         print("no engine is installed: reinstall atse-local for your platform")
         return 1
+    from . import plan as P
+    try:
+        recs = P.recommend(K.load(), rep)
+    except Exception:  # noqa: BLE001 - no catalog: skip this part
+        recs = []
+    if recs:
+        mark = {"gpu": "fits the GPU", "split": "GPU + RAM (slower)", "none": "too big"}
+        print("\nready models for this machine, best first:")
+        print(_table([[f"{r['model']}:{r['quant']}", _mib(r["size_mib"]) if r["size_mib"] else "-", mark[r["where"]],
+                       "" if r["published"] else "coming soon"] for r in recs], ["model", "size", "runs", ""]))
     if free:
         print("\nwhat fits (weights + 4K context), for typical model sizes:")
         rows = []
@@ -214,18 +225,43 @@ def run_command(path: str, a, rep: dict) -> list[str]:
 
 def cmd_run(a) -> int:
     path = store.resolve(a.model)
-    return subprocess.call(run_command(path, a, hw.report()))
+    rep = hw.report()
+    if best_device(rep)[0] == "cuda" and a.backend in ("auto", "cuda"):
+        # the interactive app, with this model open and the settings fitted to this machine
+        from .shell import Shell, main as _  # noqa: F401
+        from . import shell as S
+        if os.name == "nt":
+            os.system("")
+        sh = S.Shell()
+        if a.context:
+            sh.over["context"] = a.context
+        if a.device is not None:
+            sh.over["device"] = a.device
+        if a.thinking:
+            sh.over["thinking"] = a.thinking
+        sh.banner()
+        if not sh.open(path if os.path.isfile(a.model) else a.model):
+            return 1
+        return sh.loop()
+    return subprocess.call(run_command(path, a, rep))
 
 
 def cmd_serve(a) -> int:
+    from . import plan as P
     path = store.resolve(a.model)
     alias = a.alias or (a.model if not os.path.isfile(a.model) else os.path.splitext(os.path.basename(path))[0])
+    # settings fitted to this machine where not given: GPU, context per user, users, embedding in RAM
+    p = P.fit(P.model_facts(path), hw.report(), purpose="serve", context=a.context, users=a.parallel, device=a.device)
+    for n in p["notes"]:
+        print(f"- {n}")
+    if not p["fits"]:
+        print("warning: the fitted settings do not fit this machine; the engine will try anyway")
     cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", alias, "--host", a.host,
-           "--port", str(a.port), "--ctx", str(a.context or 4096)]
-    if a.device is not None:
-        cmd += ["--device", str(a.device)]
-    if a.parallel and a.parallel > 1:
-        cmd += ["--parallel", str(a.parallel)]
+           "--port", str(a.port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
+    if p.get("host_embed"):
+        cmd.append("--host-embed")
+    if p["users"] > 1:
+        cmd += ["--parallel", str(p["users"])]
         if a.prefix_cache is not None:
             cmd += ["--prefix-cache", str(a.prefix_cache)]
     if getattr(a, "mtp", 0):
@@ -245,11 +281,19 @@ def cmd_app(a) -> int:
     return app_main(argv)
 
 
+def cmd_shell(a) -> int:
+    from .shell import main as shell_main
+    return shell_main(getattr(a, "catalog", None))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="atse-local", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"atse-local {__version__}")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("shell", help="the interactive terminal app (also: no command)")
+    s.add_argument("--catalog", default=None)
+    s.set_defaults(fn=cmd_shell)
     s = sub.add_parser("doctor", help="what this machine has and can run")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_doctor)
@@ -285,8 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     for nm, fn, hlp in (("run", cmd_run, "chat in the terminal"), ("serve", cmd_serve, "OpenAI-compatible API")):
         s = sub.add_parser(nm, help=hlp)
         s.add_argument("model", help="name[:quant] from `list`, or a .atse file")
-        s.add_argument("--context", type=int, default=None)
-        s.add_argument("--device", type=int, default=None)
+        s.add_argument("--context", type=int, default=None, help="default: fitted to this machine")
+        s.add_argument("--device", type=int, default=None, help="default: the GPU with the most free memory")
         if nm == "run":
             s.add_argument("--thinking", choices=["on", "off"], default=None)
             s.add_argument("--backend", choices=["auto", "cuda", "portable"], default="auto")
@@ -294,8 +338,9 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--host", default="127.0.0.1")
             s.add_argument("--port", type=int, default=8080)
             s.add_argument("--alias", default=None)
-            s.add_argument("--parallel", type=int, default=1,
-                           help="users generating at once (1-32); each needs its own KV cache of --context tokens")
+            s.add_argument("--parallel", type=int, default=None,
+                           help="users generating at once (1-32; default: as many as fit this machine, up to 8); each "
+                                "needs its own KV cache of --context tokens")
             s.add_argument("--prefix-cache", type=int, default=None,
                            help="with --parallel: prompt states kept for reuse by later requests (default 8, 0 = off)")
             s.add_argument("--mtp", type=int, default=0,
@@ -312,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     a = build_parser().parse_args(argv)
+    if a.cmd is None:                                  # no command: the interactive app
+        return cmd_shell(a)
     return a.fn(a)
 
 

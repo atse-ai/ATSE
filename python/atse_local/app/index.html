@@ -280,7 +280,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
         <div class="tools">
           <select id="chatModel" aria-label="Model"></select>
           <select id="chatCtx" aria-label="Context length">
-            <option value="4096">4K context</option><option value="8192">8K context</option>
+            <option value="0" selected>Context: best for this PC</option><option value="4096">4K context</option><option value="8192">8K context</option>
             <option value="16384">16K context</option><option value="32768">32K context</option></select>
           <label class="switch"><input type="checkbox" id="thinking"> Think first</label>
           <span class="sp"></span>
@@ -550,7 +550,11 @@ async function refreshServe() {
 async function loadModel(r) {
   if (!r) return;
   $("#chatModel").value = r;
-  try { await api("/api/serve", {ref: r, context: +$("#chatCtx").value}); refreshServe(); } catch (e) { toast(e.message, true); }
+  try {
+    const st = await api("/api/serve", {ref: r, context: +$("#chatCtx").value});
+    if (st.notes && st.notes.length) toast(st.notes.join(" · "));
+    refreshServe();
+  } catch (e) { toast(e.message, true); }
 }
 $("#chatModel").addEventListener("change", e => loadModel(e.target.value));
 $("#chatCtx").addEventListener("change", () => serve.running && loadModel(serve.ref));

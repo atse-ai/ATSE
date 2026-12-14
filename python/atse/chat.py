@@ -120,10 +120,20 @@ def _flat_config(config: dict | None) -> dict:
     return {**config, **config["text_config"]}
 
 
+def _template_source(model, tcfg: dict | None):
+    """The chat template: chat_template.jinja (newer Hugging Face models keep it there) or tokenizer_config.json."""
+    if "chat_template.jinja" in model.files():
+        return model.read_file("chat_template.jinja").decode("utf-8")
+    return (tcfg or {}).get("chat_template")
+
+
 def read_profile(model) -> dict:
     """The model's chat profile: the embedded ``atse_chat.json`` over :func:`default_profile`."""
     files = model.files()
     tcfg = json.loads(model.read_file("tokenizer_config.json")) if "tokenizer_config.json" in files else None
+    tmpl = _template_source(model, tcfg)
+    if tmpl is not None:
+        tcfg = {**(tcfg or {}), "chat_template": tmpl}
     prof = default_profile(tcfg, _flat_config(model.config()))
     if PROFILE_FILE in files:
         emb = json.loads(model.read_file(PROFILE_FILE))
@@ -227,7 +237,7 @@ class Chat:
         self.tokenizer = Tokenizer.from_str(m.read_file("tokenizer.json").decode("utf-8"))
         tcfg = json.loads(m.read_file("tokenizer_config.json")) if "tokenizer_config.json" in files else {}
         self.profile = _merge(read_profile(m), profile or {})
-        self._template = self._compile_template(tcfg.get("chat_template"))
+        self._template = self._compile_template(_template_source(m, tcfg))
         self._bos = tcfg.get("bos_token")
         p = self.profile
         th = p["thinking"]
@@ -400,13 +410,15 @@ class Chat:
     def send(self, content: str, *, thinking: bool | None = None, effort: str | None = None,
              max_new_tokens: int | None = None, think_budget: int | None | str = "level",
              sampling: dict | None = None, on_text: Callable[[str, str], None] | None = None,
-             seed: int | None = None, anti_loop: dict | None = None) -> Reply:
+             seed: int | None = None, anti_loop: dict | None = None,
+             should_stop: Callable[[], bool] | None = None) -> Reply:
         """Add a user message, generate the reply, and add it to the conversation.
 
         ``thinking`` / ``effort``: this turn only. ``think_budget``: override the level's budget (None = unlimited).
         ``sampling``: overrides of temperature / top_p / top_k / min_p / presence_penalty. ``on_text(kind, text)``
         streams text pieces as they are generated, kind = "reasoning" or "answer". ``anti_loop``: overrides of the
-        profile's ``anti_loop`` (DRY + loop detector, see :meth:`_set_anti_loop`; ``{}`` keeps the profile's)."""
+        profile's ``anti_loop`` (DRY + loop detector, see :meth:`_set_anti_loop`; ``{}`` keeps the profile's).
+        ``should_stop()``: polled per token; True ends the reply there (kept in the conversation, e.g. Ctrl+C)."""
         thinking = self.thinking if thinking is None else bool(thinking)
         if thinking and not self.thinking_supported:
             raise ValueError("this model's profile has no thinking mode")
@@ -462,18 +474,24 @@ class Chat:
 
         streamer = None
         cb = None
+        if on_text is None and should_stop is not None:
+            def cb(tok: int, forced: bool) -> bool:
+                return not should_stop()
         if on_text is not None:
             streamer = _Streamer(self.decode_visible, on_text)
             state = {"in_think": think_open}
             end, start = getattr(self, "_think_end", None), getattr(self, "_think_start", None)
 
             def cb(tok: int, forced: bool) -> bool:
+                if should_stop is not None and should_stop():
+                    return False
                 if tok in self._stop:
                     return True
-                if thinking and tok == start:
+                # thinking off: some templates still let the model open an (empty) block: never shown as answer
+                if start is not None and tok == start:
                     state["in_think"] = True
                     return True
-                if thinking and tok == end:
+                if end is not None and tok == end:
                     streamer.flush()
                     state["in_think"] = False
                     return True
@@ -500,8 +518,9 @@ class Chat:
         body = [t for t in out if t not in self._stop]
         reasoning = None
         answer_ids = body
-        if thinking and self._think_end in body:
-            j = body.index(self._think_end)
+        tend = getattr(self, "_think_end", None)
+        if tend is not None and tend in body and (thinking or getattr(self, "_think_start", None) in body):
+            j = body.index(tend)
             r_ids = [t for t in body[:j] if t != self._think_start]
             reasoning = self.decode_visible(r_ids).strip()
             answer_ids = body[j + 1:]

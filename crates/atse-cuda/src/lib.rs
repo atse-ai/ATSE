@@ -2626,6 +2626,24 @@ impl Context {
     /// Capture all work enqueued by `f` on this context's stream into a graph
     /// (nothing executes during capture). `f` must not synchronize, allocate,
     /// or copy from pageable host memory.
+    /// Start capturing the stream's launches (nothing runs until the graph is launched). For callers that end and
+    /// restart captures around host work (1c, 2026-12-14: MoE experts split GPU / CPU); else use [`Context::capture`].
+    pub fn capture_begin(&self) -> Result<()> {
+        self.check(unsafe { (self.api().graph_begin)(self.raw()) })
+    }
+
+    /// End the capture started by [`Context::capture_begin`].
+    pub fn capture_end(&self) -> Result<Graph> {
+        let mut g = 0u64;
+        self.check(unsafe { (self.api().graph_end)(self.raw(), &mut g) })?;
+        Ok(Graph { ctx: self.clone(), raw: g })
+    }
+
+    /// Drop a capture in progress (after an error).
+    pub fn capture_abort(&self) {
+        unsafe { (self.api().graph_abort)(self.raw()) };
+    }
+
     pub fn capture(&self, f: impl FnOnce() -> Result<()>) -> Result<Graph> {
         self.check(unsafe { (self.api().graph_begin)(self.raw()) })?;
         if let Err(e) = f() {
