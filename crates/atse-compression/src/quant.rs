@@ -90,13 +90,13 @@ fn quant_group(x: &[f32], bits: u8, symmetric: bool, codes: &mut [u8]) -> (f16, 
     let qmax_u = ((1u32 << bits) - 1) as f32; // 255 or 15
     if symmetric {
         let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let levels = if bits == 8 { 127.0 } else { 7.0 };
+        let levels = match bits { 8 => 127.0, 6 => 31.0, _ => 7.0 };
         let s16 = f16::from_f32(amax / levels);
         let s = s16.to_f32();
         let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
         for (c, &v) in codes.iter_mut().zip(x) {
             let q = (v * inv).round().clamp(-levels, levels);
-            *c = if bits == 8 { (q as i8) as u8 } else { (q as i32 + 8) as u8 };
+            *c = match bits { 8 => (q as i8) as u8, 6 => (q as i32 + 32) as u8, _ => (q as i32 + 8) as u8 };
         }
         (s16, f16::ZERO)
     } else {
@@ -119,6 +119,7 @@ fn dequant_code(c: u8, bits: u8, symmetric: bool, s: f32, m: f32) -> f32 {
     match (bits, symmetric) {
         (8, true) => (c as i8) as f32 * s,
         (4, true) => (c as i32 - 8) as f32 * s,
+        (6, true) => (c as i32 - 32) as f32 * s,
         _ => c as f32 * s + m,
     }
 }
@@ -151,7 +152,7 @@ pub fn quantize(dtype: DType, shape: &[u64], raw: &[u8], params: QuantParams) ->
     let (rows, cols, g, gpr) = (layout.rows as usize, layout.cols as usize, layout.group as usize, layout.groups_per_row as usize);
     let bits = params.bits;
     let sym = params.symmetric;
-    let q_row = if bits == 8 { cols } else { cols / 2 };
+    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, _ => cols / 2 };
     let mut q = vec![0u8; layout.q_bytes as usize];
     let mut scales = vec![f16::ZERO; rows * gpr];
     let mut mins = vec![f16::ZERO; rows * gpr];
@@ -180,6 +181,11 @@ pub fn quantize(dtype: DType, shape: &[u64], raw: &[u8], params: QuantParams) ->
                         let qrow = &mut qc[r * q_row..(r + 1) * q_row];
                         if bits == 8 {
                             qrow[gi * g..(gi + 1) * g].copy_from_slice(&codes);
+                        } else if bits == 6 {
+                            for (j, c4) in codes.as_chunks::<4>().0.iter().enumerate() {
+                                let v = c4[0] as u32 | (c4[1] as u32) << 6 | (c4[2] as u32) << 12 | (c4[3] as u32) << 18;
+                                qrow[(gi * g / 4 + j) * 3..(gi * g / 4 + j) * 3 + 3].copy_from_slice(&v.to_le_bytes()[..3]);
+                            }
                         } else {
                             for (j, pair) in codes.as_chunks::<2>().0.iter().enumerate() {
                                 qrow[gi * g / 2 + j] = pair[0] | (pair[1] << 4);
@@ -211,7 +217,7 @@ pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Res
     }
     let (rows, cols, g, gpr) = (layout.rows as usize, layout.cols as usize, layout.group as usize, layout.groups_per_row as usize);
     let (bits, sym) = (params.bits, params.symmetric);
-    let q_row = if bits == 8 { cols } else { cols / 2 };
+    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, _ => cols / 2 };
     let q = &payload[..layout.q_bytes as usize];
     let read_f16 = |b: &[u8], i: usize| f16::from_le_bytes([b[2 * i], b[2 * i + 1]]).to_f32();
     let sbytes = &payload[layout.q_bytes as usize..(layout.q_bytes + layout.scale_bytes) as usize];
@@ -230,7 +236,14 @@ pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Res
                         let s = read_f16(sbytes, r * gpr + gi);
                         let m = if sym { 0.0 } else { read_f16(mbytes, r * gpr + gi) };
                         for j in gi * g..(gi + 1) * g {
-                            let c = if bits == 8 { qrow[j] } else { (qrow[j / 2] >> ((j & 1) * 4)) & 0x0F };
+                            let c = match bits {
+                                8 => qrow[j],
+                                6 => {
+                                    let b = &qrow[(j / 4) * 3..(j / 4) * 3 + 3];
+                                    (((b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16) >> (6 * (j % 4))) & 63) as u8
+                                }
+                                _ => (qrow[j / 2] >> ((j & 1) * 4)) & 0x0F,
+                            };
                             orow[j] = dequant_code(c, bits, sym, s, m);
                         }
                     }
@@ -280,7 +293,7 @@ mod tests {
         let raw = bf16_bytes(&w);
         let orig = to_f32(DType::BF16, &raw).unwrap();
         let mut errs = vec![];
-        for (bits, sym, g) in [(8, true, 0), (8, true, 64), (4, false, 64), (4, true, 64), (4, false, 0)] {
+        for (bits, sym, g) in [(8, true, 0), (8, true, 64), (4, false, 64), (4, true, 64), (4, false, 0), (6, true, 64)] {
             let p = QuantParams { bits, symmetric: sym, group_size: g };
             let qz = quantize(DType::BF16, &shape, &raw, p).unwrap();
             assert_eq!(qz.payload.len() as u64, qz.layout.total);

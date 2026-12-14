@@ -3788,6 +3788,7 @@ __global__ void __launch_bounds__(128) k_moe_xq(const float* __restrict__ x, con
                                                 int8_t* __restrict__ xq) {
     const int slot = blockIdx.x, tok = slot / k;
     const MoeExp ex = tab[idx[slot]];
+    if (ex.bits == 0) return;                               // X5: cold expert (system RAM, run by the CPU)
     const float* cg = reinterpret_cast<const float*>(ex.ga) + I;   // aux = r[rows = I], c[cols = H], ...
     const float* cu = reinterpret_cast<const float*>(ex.ua) + I;
     const float* xr = x + (size_t)tok * H;
@@ -3813,6 +3814,7 @@ __global__ void __launch_bounds__(128) k_moe_gu(const MoeExp* __restrict__ tab, 
     const int part = (int)blockIdx.x >= nb, blk = blockIdx.x - part * nb;
     const MoeExp ex = tab[idx[slot]];
     const int bits = (int)ex.bits;
+    if (bits == 0) return;                                  // X5: cold expert
     const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, bits, group);
     const size_t P = (size_t)H + H / 8;
     const int8_t* q = xq + (size_t)slot * 2 * P + part * P;
@@ -3826,6 +3828,7 @@ __global__ void __launch_bounds__(128) k_moe_act(const float* __restrict__ gu, c
                                                  const int* __restrict__ idx, const float* __restrict__ w, int H,
                                                  int I, int8_t* __restrict__ hq) {
     const int slot = blockIdx.x;
+    if (tab[idx[slot]].bits == 0) return;                   // X5: cold expert
     const float* cd = reinterpret_cast<const float*>(tab[idx[slot]].da) + H;   // down aux: r[H], c[I], ...
     const float wt = __ldg(w + slot);
     const float* g = gu + (size_t)slot * 2 * I;
@@ -3859,6 +3862,10 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
     // per chosen expert: int8 level table (as q8_body_b4: t_phi = max|phi| / 127, phi8 = rn(phi / t_phi)), mod table
     for (int j = warp; j < k; j += 4) {
         const MoeExp ex = tab[idx[tok * k + j]];
+        if (ex.bits == 0) {                                 // X5: cold expert, skipped below
+            if (lane == 0) s_bits[j] = 0;
+            continue;
+        }
         const float* atbl = reinterpret_cast<const float*>(ex.da) + H + I;
         const int nlev = 1 << (int)ex.bits;                 // 8 (b3) or 16 (b4) levels, then the mod table
         const float lv = lane < nlev ? __ldg(atbl + lane) : 0.f;
@@ -3881,6 +3888,7 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
     float acc = 0.f;
     for (int b = lane; b < k * KBe; b += 32) {
         const int j = b / KBe, bb = b - j * KBe;
+        if (s_bits[j] == 0) continue;
         const uint32_t* dw = reinterpret_cast<const uint32_t*>(s_dw[j]);
         const float* da = reinterpret_cast<const float*>(s_da[j]);
         const int8_t* hb = hq + (size_t)(tok * k + j) * PI;
@@ -3933,6 +3941,9 @@ size_t moe_al16(size_t x) { return (x + 15) & ~(size_t)15; }
 extern "C" {
 
 int32_t atse_cuda_moe_tab_words(void) { return 7; }
+
+/* X5 (2026-12-14): table entries with bits == 0 (cold experts, run on the CPU) are skipped. */
+int32_t atse_cuda_moe_cold_skip(void) { return 1; }
 
 int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I) {
     if (t <= 0 || k <= 0 || H <= 0 || I <= 0) return -1;

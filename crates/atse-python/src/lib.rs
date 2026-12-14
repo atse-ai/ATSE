@@ -1296,6 +1296,17 @@ impl Engine {
     }
 }
 
+/// X5: CPU facts of the MoE expert kernels (dict: logical_cpus, avx2, fma, avx512f, avx512vnni, expert_kernel,
+/// expert_threads; values as strings).
+#[pyfunction]
+fn cpu_features<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (k, v) in atse_runtime::moe_cpu_info() {
+        d.set_item(k, v)?;
+    }
+    Ok(d)
+}
+
 /// CUDA backend availability: list of device dicts, or raises AtseError with the reason.
 #[pyfunction]
 fn cuda_devices<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -1364,6 +1375,7 @@ fn _atse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<Seq>()?;
     m.add_function(wrap_pyfunction!(cuda_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(cpu_features, m)?)?;
     m.add_function(wrap_pyfunction!(dtype_size, m)?)?;
     m.add_function(wrap_pyfunction!(convert_safetensors, m)?)?;
     m.add_function(wrap_pyfunction!(export_safetensors, m)?)?;

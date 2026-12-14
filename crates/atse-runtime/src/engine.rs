@@ -262,6 +262,13 @@ fn q8_tc_min() -> usize {
     *V.get_or_init(|| std::env::var("ATSE_Q8_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(9))
 }
 
+/// X8 (opt-in, ATSE_Q8_TC_PREFILL=1): int8 matrices in prompt chunks through the int8 tensor-core GEMM. Off by default:
+/// no speed gain measured on the 35B MoE, and the int8 activations put a small test model's logits 2.8% off (limit 2%).
+fn q8_tc_prefill() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_Q8_TC_PREFILL").is_ok_and(|v| v == "1"))
+}
+
 fn decode_q8() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("ATSE_DECODE").map_or(false, |v| v == "q8"))
@@ -838,18 +845,31 @@ struct Expert {
     down: Linear,
 }
 
+/// X5 (2026-12-14): a routed expert in VRAM, or a cold one in system RAM run by the CPU (decode) / staged to the
+/// GPU (prefill); `names` = its gate / up / down tensor names (role switches of the staged linears).
+enum ExpertW {
+    Gpu(Expert),
+    Host(Box<(crate::moe_cpu::HostExpert, [String; 3])>),
+}
+
 /// Routed experts of one layer (docs/MOE_PLAN.md). The router runs on the GPU; top-k selection runs on the host
 /// (the logits are copied back once per layer), which is also where an expert's tier (GPU / host) gets decided.
 struct MoeLayer {
     router: Linear,
     /// e_score_correction_bias: added to the sigmoid scores for choosing the experts only.
     corr: Vec<f32>,
-    experts: Vec<Expert>,
+    experts: Vec<ExpertW>,
+    /// X5: experts of this layer in system RAM
+    n_host: usize,
+    /// X5: MoE layer index (decoder layer - first_dense), for the personal usage statistics
+    layer: usize,
     /// hybrid MoE: `mlp.shared_expert_gate` [1][hidden]; the shared expert's output is scaled by sigmoid(x . w)
     sgate: Option<Linear>,
     /// MoE step X2: device expert table (6 u64 addresses per expert) and the experts' common NRA spec, when every
     /// expert is b4 SSF / SSFG with separate gate / up (see [`moe_dev_table`])
     dev: Option<(DeviceBuffer, atse_cuda::NraSpec)>,
+    /// Q1 pruning test (ATSE_MOE_PRUNE): f32 [experts], -1e30 for blocked experts, added to the router logits
+    mask: Option<DeviceBuffer>,
 }
 
 /// MoE scratch, sized for `prefill_chunk` tokens.
@@ -869,6 +889,9 @@ struct MoeWork {
     idx: DeviceBuffer,
     w: DeviceBuffer,
 }
+
+/// Q4b: batched rows of a 6-bit matrix through the multi-token qgemv up to this many rows (beyond: dequant + GEMM).
+const Q6_MT_MAX: usize = 16;
 
 /// Most sequences one batched decode step takes ([`Engine::decode_batch`]; also bounded by `prefill_chunk`).
 pub const MAX_BATCH: usize = 128;
@@ -934,6 +957,18 @@ fn moe_dump_add(dir: &str, nl: usize, x: &[f32]) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(&bytes);
     }
+}
+
+/// Q1 (2026-12-13): ATSE_MOE_PRUNE=FILE.json {"<MoE layer index>": [expert ids to block], ...}: those experts never
+/// win the top-k (their router logits get -1e30; softmax top-k renormalizes over the rest). Pruning test only.
+fn moe_prune() -> Option<&'static serde_json::Value> {
+    static P: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let path = std::env::var("ATSE_MOE_PRUNE").ok().filter(|s| !s.is_empty())?;
+        let txt = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("ATSE_MOE_PRUNE {path}: {e}"));
+        Some(serde_json::from_str(&txt).unwrap_or_else(|e| panic!("ATSE_MOE_PRUNE {path}: {e}")))
+    })
+    .as_ref()
 }
 
 fn moe_stats_path() -> Option<&'static str> {
@@ -1005,6 +1040,114 @@ fn route_sigmoid(logits: &[f32], corr: &[f32], t: usize, k: usize, norm: bool, s
     per
 }
 
+/// X5: (layer, expert) of a routed expert tensor "...layers.<l>.mlp.experts.<e>...." (not the MTP layer's).
+fn expert_of(name: &str) -> Option<(usize, usize)> {
+    if name.starts_with("mtp.") {
+        return None;
+    }
+    let i = name.find("layers.")? + 7;
+    let rest = &name[i..];
+    let dot = rest.find('.')?;
+    let l: usize = rest[..dot].parse().ok()?;
+    let rest = rest[dot..].strip_prefix(".mlp.experts.")?;
+    let dot = rest.find('.')?;
+    Some((l, rest[..dot].parse().ok()?))
+}
+
+/// X5 (2026-12-14): which routed experts stay in VRAM. ATSE_MOE_GPU_EXPERTS = "all" (every expert on the GPU, as
+/// before), N (the N best-ranked experts), or unset / "auto": every expert when the model fits in free VRAM, else as
+/// many as fit next to the rest of the model, the KV cache and the work allowance (`margin`); the rest are kept in
+/// system RAM and run by the CPU. Ranking: share of their layer's routing weight in a routing statistics file
+/// (the JSON ATSE_MOE_STATS writes: per layer routing counts and weights) from ATSE_MOE_ROUTE, else <model>.route.json or
+/// route.json next to the model; without one, the same count per layer in index order. Returns (arena bytes of the
+/// GPU experts, cold flags [layer][expert] or None when all stay on the GPU).
+fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, free: Option<u64>, margin: u64,
+                  ok: bool) -> Result<(u64, Option<Vec<Vec<bool>>>)> {
+    let all: u64 = exp.iter().flatten().sum();
+    let Some(m) = c.moe.as_ref().filter(|_| !exp.is_empty()) else { return Ok((all, None)) };
+    let mode = std::env::var("ATSE_MOE_GPU_EXPERTS").unwrap_or_default().trim().to_ascii_lowercase();
+    if mode == "all" || !ok {
+        return Ok((all, None));
+    }
+    let forced: Option<usize> = mode.parse().ok();
+    let budget = match (forced, free) {
+        (Some(_), _) => u64::MAX,
+        (None, Some(f)) if rest + all + margin > f => f.saturating_sub(rest + margin),
+        _ => return Ok((all, None)),
+    };
+    // ranking
+    let route = std::env::var("ATSE_MOE_ROUTE").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| Some(path.with_extension("route.json")).filter(|p| p.is_file()))
+        .or_else(|| path.parent().map(|d| d.join("route.json")).filter(|p| p.is_file()));
+    let nl = c.layers - m.first_dense;
+    let mut score: Vec<(f64, usize, usize)> = Vec::new();
+    let mut src = "no routing statistics: same count per layer";
+    if let Some(rp) = &route {
+        let txt = std::fs::read_to_string(rp).map_err(|e| RuntimeError::Unsupported(format!("{}: {e}", rp.display())))?;
+        let js: serde_json::Value = serde_json::from_str(&txt).map_err(|e| RuntimeError::Unsupported(format!("{}: {e}", rp.display())))?;
+        let w = js.get("weight").and_then(|v| v.as_array()).filter(|a| a.len() == nl)
+            .ok_or_else(|| RuntimeError::Unsupported(format!("{}: no weight[{nl}][..] array", rp.display())))?;
+        for (ml, row) in w.iter().enumerate() {
+            let r: Vec<f64> = row.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
+            if r.len() != m.experts {
+                return Err(RuntimeError::Unsupported(format!("{}: layer {ml} has {} experts, not {}", rp.display(), r.len(), m.experts)));
+            }
+            let tot: f64 = r.iter().sum::<f64>().max(1e-30);
+            score.extend(r.iter().enumerate().map(|(e, &x)| (x / tot, ml + m.first_dense, e)));
+        }
+        src = "routing statistics";
+        // personal hot set: this user's statistics (>= 2,000 tokens) blended in, ATSE_MOE_USER_MIX (default 0.5)
+        let mix: f64 = std::env::var("ATSE_MOE_USER_MIX").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+        if let Some((uw, _, calls)) = read_route(&user_route_path(path), nl, m.experts).filter(|u| u.2 >= 2000 * nl as u64) {
+            if mix > 0.0 {
+                for (i, sc) in score.iter_mut().enumerate() {
+                    let (ml, e) = (i / m.experts, i % m.experts);
+                    let row = &uw[ml * m.experts..(ml + 1) * m.experts];
+                    let tot = row.iter().sum::<f64>().max(1e-30);
+                    sc.0 = (1.0 - mix) * sc.0 + mix * uw[ml * m.experts + e] / tot;
+                }
+                src = if calls > 0 { "routing statistics + this user's own use" } else { src };
+            }
+        }
+    } else {
+        for l in m.first_dense..c.layers {
+            score.extend((0..m.experts).map(|e| (-(e as f64), l, e)));
+        }
+    }
+    score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let cap = forced.unwrap_or(usize::MAX);
+    let mut cold = vec![vec![false; m.experts]; c.layers];
+    for row in cold.iter_mut().skip(m.first_dense) {
+        row.fill(true);
+    }
+    let (mut used, mut nhot, mut cover) = (0u64, 0usize, 0f64);
+    for &(sc, l, e) in &score {
+        let b = exp[l][e];
+        if nhot >= cap || used + b > budget {
+            if forced.is_some() || route.is_some() {
+                break;
+            }
+            continue;
+        }
+        used += b;
+        nhot += 1;
+        cover += sc.max(0.0);
+        cold[l][e] = false;
+    }
+    let total = nl * m.experts;
+    if nhot == total {
+        return Ok((all, None));
+    }
+    let cold_b: u64 = all - used;
+    eprintln!(
+        "[atse] MoE split (X5): {nhot} of {total} experts on the GPU ({:.0} MiB), {} in system RAM ({:.0} MiB) run by \
+         the CPU on {} threads; {src}{}",
+        used as f64 / 1048576.0, total - nhot, cold_b as f64 / 1048576.0, crate::moe_cpu::pool().threads(),
+        if route.is_some() { format!(", {:.1}% of the routing weight on the GPU", 100.0 * cover / nl as f64) } else { String::new() }
+    );
+    Ok((used, Some(cold)))
+}
+
 /// The MLP of decoder layer `l` (`base` = "<prefix>layers.<l>."): dense gate / up / down, or for a routed MoE layer
 /// the shared expert (as gate_up / down) plus the router and experts. GLM names the shared expert
 /// `mlp.shared_experts.*`, the hybrid MoE `mlp.shared_expert.*` (with `mlp.shared_expert_gate.weight`).
@@ -1025,19 +1168,47 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
                                      (&p(&format!("{sh}.up_proj.weight")), si)], h)?;
             let dn = ld.linear(&p(&format!("{sh}.down_proj.weight")), h, si)?;
             let mut experts = Vec::with_capacity(m.experts);
+            let mut n_host = 0;
             for e in 0..m.experts {
                 let q = |s: &str| p(&format!("mlp.experts.{e}.{s}"));
-                experts.push(Expert {
+                if ld.cold.as_ref().is_some_and(|c| c.get(l).is_some_and(|r| r.get(e).copied().unwrap_or(false))) {
+                    let names = [q("gate_proj.weight"), q("up_proj.weight"), q("down_proj.weight")];
+                    let hx = crate::moe_cpu::HostExpert {
+                        g: ld.host_nra(&names[0], m.inter, h)?,
+                        u: ld.host_nra(&names[1], m.inter, h)?,
+                        d: ld.host_nra(&names[2], h, m.inter)?,
+                    };
+                    experts.push(ExpertW::Host(Box::new((hx, names))));
+                    n_host += 1;
+                    continue;
+                }
+                experts.push(ExpertW::Gpu(Expert {
                     gate_up: ld.projection(&[(&q("gate_proj.weight"), m.inter), (&q("up_proj.weight"), m.inter)], h)?,
                     down: ld.linear(&q("down_proj.weight"), h, m.inter)?,
-                });
+                }));
             }
             let cb = p("mlp.gate.e_score_correction_bias");
             let corr = if ld.has(&cb) { ld.f32_values(&cb, m.experts)? } else { vec![0.0; m.experts] };
             let router = ld.linear(&p("mlp.gate.weight"), m.experts, h)?;
             let sgate = if m.shared_gate { Some(ld.linear(&p("mlp.shared_expert_gate.weight"), 1, h)?) } else { None };
             let dev = if m.softmax && moe_dev_env() && ld.ctx.has_moe_dev() { moe_dev_table(ld.ctx, &experts, h, m.inter)? } else { None };
-            Ok((gu, dn, Some(MoeLayer { router, corr, experts, sgate, dev })))
+            let mask = match moe_prune().and_then(|j| j.get((l - m.first_dense).to_string())).and_then(|v| v.as_array()) {
+                Some(ids) => {
+                    let mut mk = vec![0f32; m.experts];
+                    for id in ids.iter().filter_map(|x| x.as_u64()).filter(|&x| (x as usize) < m.experts) {
+                        mk[id as usize] = -1e30;
+                    }
+                    let b: Vec<u8> = mk.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    Some(ld.ctx.upload(&b)?)
+                }
+                None => None,
+            };
+            if n_host > 0 && dev.is_none() {
+                return Err(RuntimeError::Unsupported(format!(
+                    "layer {l}: experts in system RAM need the device-routed MoE path (b3 / b4 SSF / SSFG experts, \
+                     hidden and expert width multiples of 128, ATSE_MOE_DEV on, a CUDA backend with moe_cold_skip)")));
+            }
+            Ok((gu, dn, Some(MoeLayer { router, corr, experts, n_host, layer: l - m.first_dense, sgate, dev, mask })))
         }
         None => Ok((ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
                     ld.linear(&p("mlp.down_proj.weight"), h, i)?, None)),
@@ -1047,7 +1218,7 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
 /// MoE step X2: the device expert table of one layer (gate words, gate aux, up words, up aux, down words, down aux
 /// per expert), when every expert is NRA b4 SSF / SSFG of one spec with gate and up stored apart (NRA tensors are never
 /// fused) and the shapes suit the kernels (hidden and expert width multiples of 128); otherwise None (host routing).
-fn moe_dev_table(ctx: &Context, experts: &[Expert], h: usize, inter: usize) -> Result<Option<(DeviceBuffer, atse_cuda::NraSpec)>> {
+fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> Result<Option<(DeviceBuffer, atse_cuda::NraSpec)>> {
     if h % 128 != 0 || inter % 128 != 0 {
         return Ok(None);
     }
@@ -1056,6 +1227,24 @@ fn moe_dev_table(ctx: &Context, experts: &[Expert], h: usize, inter: usize) -> R
     // matrices share it); every expert of the layer has one kind and group
     let mut tab: Vec<u64> = Vec::with_capacity(experts.len() * 7);
     for ex in experts {
+        let ex = match ex {
+            ExpertW::Gpu(x) => x,
+            ExpertW::Host(hx) => {
+                // X5: cold expert: no device addresses, bits 0 (skipped by the kernels; the CPU adds its output)
+                if !ctx.has_moe_cold_skip() {
+                    return Ok(None);
+                }
+                let d = &hx.0.d;
+                let hs = atse_cuda::NraSpec { kind: d.kind, bits: d.bits, group: hx.0.g.group_size() };
+                match &spec {
+                    Some(s) if s.kind != hs.kind || s.group != hs.group => return Ok(None),
+                    Some(_) => {}
+                    None => spec = Some(hs),
+                }
+                tab.extend([0u64; 7]);
+                continue;
+            }
+        };
         let [g, u] = ex.gate_up.as_slice() else { return Ok(None) };
         let mut ebits = 0u8;
         for (l, n, k) in [(g, inter, h), (u, inter, h), (&ex.down, h, inter)] {
@@ -1271,6 +1460,10 @@ pub struct Engine {
     batch_graphs_off: bool,
     /// X2: every MoE layer has its device expert table (decode / batched / verify steps route on the device)
     moe_dev_all: bool,
+    /// X5: device copy of one cold expert for the host-routed (prefill) path, reused for every staged expert
+    moe_stage: RefCell<Option<Expert>>,
+    /// X5: this user's routing statistics (personal hot set), while experts are split
+    moe_learn: Option<RefCell<MoeLearn>>,
     /// Multi-user step 3: row segments per layer of the batched decode step being enqueued (None = the active
     /// sequence only).
     batch_segs: RefCell<Option<Vec<Vec<SegState>>>>,
@@ -1427,6 +1620,121 @@ fn moe_dev_env() -> bool {
 
 /// Most tokens of a device-routed MoE step (decode, batched decode, verify); longer steps route on the host.
 const MOE_DEV_MAX: usize = 16;
+
+/// X5 personal hot set: routing weight per (MoE layer, expert) of this user's own use, merged into
+/// <model>.route.user.json (ATSE_MOE_STATS format) every ~30 s and when the engine is dropped. On while experts are
+/// split GPU / RAM; ATSE_MOE_LEARN=0 turns it off. moe_split_plan blends it into the ranking at the next load.
+struct MoeLearn {
+    path: std::path::PathBuf,
+    nl: usize,
+    ne: usize,
+    w: Vec<f64>,
+    cnt: Vec<u64>,
+    calls: u64,
+    last: Instant,
+}
+
+impl MoeLearn {
+    fn new(model: &Path, nl: usize, ne: usize) -> MoeLearn {
+        let mut l = MoeLearn { path: user_route_path(model), nl, ne, w: vec![0.0; nl * ne], cnt: vec![0; nl * ne], calls: 0,
+                               last: Instant::now() };
+        // continue from the saved statistics
+        if let Some((w, c, calls)) = read_route(&l.path, nl, ne) {
+            l.w = w;
+            l.cnt = c;
+            l.calls = calls;
+        }
+        l
+    }
+
+    fn add(&mut self, layer: usize, pairs: impl Iterator<Item = (usize, f32)>) {
+        if layer >= self.nl {
+            return;
+        }
+        for (e, w) in pairs {
+            if e < self.ne {
+                self.w[layer * self.ne + e] += w as f64;
+                self.cnt[layer * self.ne + e] += 1;
+            }
+        }
+        self.calls += 1;
+        if self.last.elapsed().as_secs() >= 30 {
+            self.save();
+        }
+    }
+
+    fn save(&mut self) {
+        self.last = Instant::now();
+        let rows = |f: &dyn Fn(usize) -> String| -> String {
+            (0..self.nl).map(|l| format!("[{}]", (0..self.ne).map(|e| f(l * self.ne + e)).collect::<Vec<_>>().join(",")))
+                .collect::<Vec<_>>().join(",")
+        };
+        let js = format!("{{\"layers\":{},\"experts\":{},\"calls\":{},\"count\":[{}],\"weight\":[{}]}}", self.nl, self.ne,
+                         self.calls, rows(&|i| self.cnt[i].to_string()), rows(&|i| format!("{:.4}", self.w[i])));
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, js).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+fn user_route_path(model: &Path) -> std::path::PathBuf {
+    std::env::var("ATSE_MOE_USER_ROUTE").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
+        .unwrap_or_else(|| model.with_extension("route.user.json"))
+}
+
+/// (weight, count, calls) of a routing statistics file with nl layers of ne experts.
+fn read_route(p: &Path, nl: usize, ne: usize) -> Option<(Vec<f64>, Vec<u64>, u64)> {
+    let js: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    let grid = |k: &str| -> Option<Vec<f64>> {
+        let a = js.get(k)?.as_array()?;
+        if a.len() != nl {
+            return None;
+        }
+        let mut v = Vec::with_capacity(nl * ne);
+        for row in a {
+            let r = row.as_array()?;
+            if r.len() != ne {
+                return None;
+            }
+            v.extend(r.iter().map(|x| x.as_f64().unwrap_or(0.0)));
+        }
+        Some(v)
+    };
+    let w = grid("weight")?;
+    let c = grid("count").map(|v| v.iter().map(|&x| x as u64).collect()).unwrap_or_else(|| vec![0; nl * ne]);
+    Some((w, c, js.get("calls").and_then(|x| x.as_u64()).unwrap_or(0)))
+}
+
+fn moe_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_MOE_TRACE").is_ok())
+}
+
+/// X5 trace (ATSE_MOE_TRACE): device-path layer times (wait for routing + copy, CPU experts, upload wait), printed
+/// every 400 calls as mean microseconds.
+fn moe_trace_add(v: [f64; 3], slots: usize) {
+    static S: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
+    let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..3 {
+        g.0[i] += v[i];
+    }
+    g.1 += 1;
+    g.2 += slots;
+    if g.1 == 400 {
+        let n = g.1 as f64;
+        eprintln!("[moe trace decode] per layer: wait+copy {:.0} us, cpu {:.0} us, upload {:.0} us, slots {:.2}",
+                  g.0[0] / n * 1e6, g.0[1] / n * 1e6, g.0[2] / n * 1e6, g.2 as f64 / n);
+        *g = ([0.0; 3], 0, 0);
+    }
+}
+
+/// X5: host-routed steps (prompt chunks) run the cold experts on the CPU (default) or upload each to the GPU
+/// (ATSE_MOE_PREFILL=stage).
+fn moe_prefill_cpu() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_MOE_PREFILL").map_or(true, |v| v.trim() != "stage"))
+}
 
 /// A4 paged KV (2026-12-12): a multi-user sequence's caches grow in steps of this many positions (a multiple of the
 /// 8-bit cache's 128-position groups).
@@ -1643,6 +1951,8 @@ struct Loader<'a> {
     ecsq_exec: EcsqExec,
     /// Bytes read from the mapped file since the last working-set trim (2026-12-02, GPU-only loading).
     read: std::cell::Cell<u64>,
+    /// X5 (2026-12-14): [layer][expert] true = the expert stays in system RAM (see `moe_split_plan`)
+    cold: Option<Vec<Vec<bool>>>,
 }
 
 /// Host staging piece of streamed tensor uploads.
@@ -1698,6 +2008,24 @@ impl Loader<'_> {
 
     fn has(&self, name: &str) -> bool {
         self.model.shard_of(name).is_some()
+    }
+
+    /// X5: an NRA matrix [n, k] kept in system RAM (device field layout) for the CPU expert kernels.
+    fn host_nra(&self, name: &str, n: usize, k: usize) -> Result<crate::moe_cpu::HostNra> {
+        let (f, t) = self.entry(name)?;
+        if t.shape != [n as u64, k as u64] {
+            return Err(shape_err(name, &t.shape, &[n, k]));
+        }
+        if t.encoding != Encoding::Nra {
+            return Err(RuntimeError::Unsupported(format!("{name}: experts in system RAM must be NRA-encoded")));
+        }
+        let p = atse_format::NraParams::decode(&t.encoding_params).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+        let payload = f.tensor_data(name)?;
+        self.note_read(t.raw_size);
+        let nt = atse_nra::NraTensor::parse(p, &t.shape, &payload).map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))?;
+        let (w, a) = nra_device_fields(&nt)?;
+        crate::moe_cpu::HostNra::new(&w, &a, n, k, p.kind as u8, p.bits, p.group as usize)
+            .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))
     }
 
     /// Dense float tensor as f32 values (dequantizing / converting as needed).
@@ -1915,7 +2243,8 @@ impl Loader<'_> {
             Encoding::Quant => {
                 let p = QuantParams::decode(&first.encoding_params).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
                 let group = if p.group_size == 0 { k } else { p.group_size as usize };
-                let per_word = if p.bits == 8 { 4 } else { 8 };
+                // Q4b: 6-bit codes go 16 to 3 words through the GEMV
+                let per_word = match p.bits { 8 => 4, 6 => 16, _ => 8 };
                 let fused_ok = self.fused_ok_bits && k.is_multiple_of(8) && group.is_multiple_of(per_word);
                 // The fused payload is [codes of all parts][scales of all parts][mins of all parts];
                 // upload each part's sections directly to their offsets.
@@ -1977,7 +2306,7 @@ impl Engine {
         }
         let cuda = Cuda::load()?;
         let ctx = cuda.context(opts.device)?;
-        let ld = Loader { model: &model, ctx: &ctx, fused_ok_bits: true, ecsq_exec: opts.ecsq_exec, read: Default::default() };
+        let mut ld = Loader { model: &model, ctx: &ctx, fused_ok_bits: true, ecsq_exec: opts.ecsq_exec, read: Default::default(), cold: None };
         let (h, d, qd, kvd, i) = (c.hidden, c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim, c.intermediate);
         // 2026-11-29 defaults (kvc8_env / prefill_tc_env): explicit switches win; unset = on where supported
         let kv8_env = std::env::var("ATSE_KV8").is_ok_and(|v| v.starts_with('1'));
@@ -2078,17 +2407,23 @@ impl Engine {
             // Hybrid checkpoints carry a vision encoder and an MTP head the text engine never loads
             let unused = |n: &str| hyb && (n.starts_with("model.visual.") || (n.starts_with("mtp.") && !mtp_on));
             let mut need = 0u64;
+            // X5: routed experts' arena bytes [layer][expert], placed by moe_split_plan below
+            let mut exp_bytes: Vec<Vec<u64>> = c.moe.as_ref().map_or(Vec::new(), |m| vec![vec![0; m.experts]; c.layers]);
             for name in model.tensor_names() {
                 if name.starts_with("atse.file/") || (host_embed && name == embed_name) || unused(name) {
                     continue;
                 }
                 let (_, t) = ld.entry(name)?;
                 // per device buffer: the arena takes requests of >= 256 KiB (an NRA tensor is words + aux)
-                need += match t.encoding {
+                let b = match t.encoding {
                     Encoding::Dense => Context::arena_part(atse_core::checked_numel(&t.shape).unwrap_or(0) * 2),
                     Encoding::Nra => nra_device_bytes(&t).unwrap_or_else(|| Context::arena_part(t.raw_size)),
                     _ => Context::arena_part(t.raw_size),
                 };
+                match expert_of(name).filter(|&(l, e)| l < exp_bytes.len() && e < exp_bytes[l].len()) {
+                    Some((l, e)) => exp_bytes[l][e] += b,
+                    None => need += b,
+                }
             }
             // ATSE_KVC8=1 (2026-11-29 fix): reserve the kvc8 buffers' size, not the f16 cache's
             let (kv, kvv) = layer_kv();
@@ -2098,6 +2433,15 @@ impl Engine {
                     let full = c.hybrid.as_ref().map_or(c.layers, |hy| hy.full.iter().filter(|&&f| f).count());
                     need += full as u64 * Context::pool_round(b);
                 }
+            }
+            {
+                let margin: u64 = std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(768) << 20;
+                let free = ctx.mem_info().ok().map(|f| f.0);
+                let split_ok = c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_cold_skip();
+                let (hot, cold) = moe_split_plan(&c, path, &exp_bytes, need, free, margin, split_ok)?;
+                need += hot;
+                ld.cold = cold;
             }
             if need > 0 {
                 // GPU memory only: refuse to start when the weights, caches and an allowance for the work buffers and
@@ -2284,8 +2628,19 @@ impl Engine {
             if let Some(m) = &l.moe {
                 lin_extra.push(&m.router);
                 for e in &m.experts {
-                    lin_extra.extend(e.gate_up.iter());
-                    lin_extra.push(&e.down);
+                    match e {
+                        ExpertW::Gpu(e) => {
+                            lin_extra.extend(e.gate_up.iter());
+                            lin_extra.push(&e.down);
+                        }
+                        ExpertW::Host(hx) => {
+                            // X5: staged to the GPU for prefill: same scratch as a device expert
+                            for mm in [&hx.0.g, &hx.0.u, &hx.0.d] {
+                                max_quant = max_quant.max(mm.n * mm.k);
+                                nra_k = nra_k.max(mm.k);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(b) = &l.bias {
@@ -2513,12 +2868,19 @@ impl Engine {
         });
         // X2: every MoE layer routed on the device (decode steps): CUDA graphs as asked
         let moe_dev_all = c.moe.is_some() && c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_dev()
-            && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()));
+            && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()))
+            // X5: a step with experts in system RAM waits for the CPU in every layer: no graphs
+            && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.n_host == 0));
         if moe_dev_all {
             opts.cuda_graphs = graphs_asked;
         }
         Ok(Engine {
             moe_dev_all,
+            moe_stage: RefCell::new(None),
+            moe_learn: (layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.n_host > 0))
+                && std::env::var("ATSE_MOE_LEARN").map_or(true, |v| v != "0"))
+                .then(|| c.moe.as_ref().map(|m| RefCell::new(MoeLearn::new(path, c.layers - m.first_dense, m.experts))))
+                .flatten(),
             any_table_exact,
             ctx,
             config: c,
@@ -3141,6 +3503,8 @@ impl Engine {
                 m <= batch_mt_max() || (q.bits == 4 && q.kind < 8 && m <= nra_tc_max() && self.ctx.has_nra_tc_small())
             }
             Weights::Quant { bits: 8, sym: true, .. } => m <= MAX_BATCH && batch_mt_max() > 0,
+            // Q4b: 6-bit through the multi-token qgemv (weights read once per 4 rows)
+            Weights::Quant { bits: 6, fused_ok: true, .. } => m <= Q6_MT_MAX,
             // S3.4: an int4 head through q8_i4_gemv_mt (32 rows per launch)
             Weights::Quant { bits: 4, group, .. } => {
                 group % 32 == 0 && decode_q8() && lin.q8_ok
@@ -3263,6 +3627,15 @@ impl Engine {
                 }
                 ctx.nra_mmq_quant(x, aux.view(), qb, m, n, k, *q)?;
                 ctx.nra_mmq_gemm(qb, words.view(), aux.view(), y, m, n, k, *q, 0, n)?;
+            }
+            Weights::Quant { p, group, bits: 8, sym: true, .. }
+                if !small && m >= q8_tc_min() && q8_tc_prefill() && ctx.has_q8_tc() && k % 64 == 0
+                    && m * (k + k / 8) <= self.work.xb.bytes() as usize =>
+            {
+                // X8 (2026-12-13): int8 matrices in prompt chunks through the int8 tensor-core GEMM (activations
+                // quantized to int8 per block in the xb scratch) instead of dequantizing the weights to bf16 every chunk
+                let sc = v(&self.work.xb, m * (k + k / 8))?;
+                ctx.q8_i8_gemm_tc(x, sc, p.view(), y, n, k, *group, m)?
             }
             _ => {
                 let xb = v(&self.work.xb, m * k * 2)?;
@@ -3519,6 +3892,7 @@ impl Engine {
                 Ok(r?)
             }
             Weights::Quant { p, group, bits: 8, sym: true, .. } => Ok(ctx.q8_i8_gemv_mt(x, spec.q.view(), p.view(), y, n, k, *group, m)?),
+            Weights::Quant { p, group, bits: 6, sym, fused_ok: true } => Ok(ctx.qgemv(x, p.view(), y, m, n, k, *group, 6, *sym)?),
             // S3.4: int4 RTN (e.g. a 4-bit head) when the single-token path is q8_i4_gemv: weights read once
             Weights::Quant { p, group, bits: 4, sym, .. }
                 if decode_q8() && lin.q8_ok && group % 32 == 0 && ctx.has_q8_i4_mt()
@@ -4287,16 +4661,71 @@ impl Engine {
             let (iv, wv) = (v(&mw.idx, t * mc.top_k * 4)?, v(&mw.w, t * mc.top_k * 4)?);
             self.op("moe.router", || {
                 self.linear(&m.router, xn, logits, t)?;
+                if let Some(mk) = &m.mask {
+                    ctx.add_bias(logits, mk.view(), t, mc.experts)?;
+                }
                 if let Some(g) = &m.sgate {
                     self.linear(g, xn, gl, t)?;
                 }
                 Ok(ctx.moe_route(logits, m.sgate.as_ref().map(|_| gl), t, mc.experts, mc.top_k, mc.norm_topk, iv, wv,
                                  m.sgate.as_ref().map(|_| sg))?)
             })?;
-            return self.op("moe.experts", || {
-                Ok(ctx.moe_b4_decode(xn, tab.view(), iv, wv, t, mc.top_k, h, mc.inter, spec.clone(), scr.view(), Some(so),
+            if m.n_host == 0 {
+                return self.op("moe.experts", || {
+                    Ok(ctx.moe_b4_decode(xn, tab.view(), iv, wv, t, mc.top_k, h, mc.inter, spec.clone(), scr.view(),
+                                         Some(so), m.sgate.as_ref().map(|_| sg), o)?)
+                });
+            }
+            // X5: routing and the step's input to the host; the GPU runs the hot experts (cold ones are skipped)
+            // while the CPU runs the cold ones; their sum is added to o
+            let k = mc.top_k;
+            // one synchronous copy: x, w and idx packed into the router logits buffer (free after routing) when it is
+            // large enough
+            let td0 = std::time::Instant::now();
+            let pk = t * h + 2 * t * k;
+            let (ix, wt, xh) = if mw.logits.bytes() >= (pk * 4) as u64 {
+                let lb = mw.logits.view();
+                ctx.copy(lb.slice(0, (t * h * 4) as u64)?, xn.slice(0, (t * h * 4) as u64)?)?;
+                ctx.copy(lb.slice((t * h * 4) as u64, (t * k * 4) as u64)?, wv)?;
+                ctx.copy(lb.slice(((t * h + t * k) * 4) as u64, (t * k * 4) as u64)?, iv)?;
+                let mut all = ctx.download_f32(lb, pk)?;
+                let ix: Vec<i32> = all[t * h + t * k..].iter().map(|f| f.to_bits() as i32).collect();
+                let wt = all[t * h..t * h + t * k].to_vec();
+                all.truncate(t * h);
+                (ix, wt, all)
+            } else {
+                (ctx.download_i32(iv, t * k)?, ctx.download_f32(wv, t * k)?, ctx.download_f32(xn, t * h)?)
+            };
+            self.op("moe.experts", || {
+                Ok(ctx.moe_b4_decode(xn, tab.view(), iv, wv, t, k, h, mc.inter, spec.clone(), scr.view(), Some(so),
                                      m.sgate.as_ref().map(|_| sg), o)?)
-            });
+            })?;
+            if let Some(lr) = &self.moe_learn {
+                lr.borrow_mut().add(m.layer, ix.iter().zip(&wt).map(|(&e, &w)| (e as usize, w)));
+            }
+            let mut slots = Vec::new();
+            for (s, (&e, &wgt)) in ix.iter().zip(&wt).enumerate() {
+                if let Some(ExpertW::Host(hx)) = m.experts.get(e as usize) {
+                    slots.push((s / k, &hx.0, wgt));
+                }
+            }
+            if slots.is_empty() {
+                return Ok(());
+            }
+            let mut out = vec![0f32; t * h];
+            let td1 = std::time::Instant::now();
+            self.op("moe.cpu", || {
+                crate::moe_cpu::experts(crate::moe_cpu::pool(), &xh, h, mc.inter, t, &slots, &mut out);
+                Ok(())
+            })?;
+            let td2 = std::time::Instant::now();
+            let cb = v(&mw.mx, t * h * 4)?;
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), t * h * 4) };
+            ctx.upload_into(cb, bytes)?;
+            if moe_trace() {
+                moe_trace_add([(td1 - td0).as_secs_f64(), (td2 - td1).as_secs_f64(), td2.elapsed().as_secs_f64()], slots.len());
+            }
+            return self.op("moe.cpu", || Ok(ctx.add(o, cb, t * h)?));
         }
         // shared expert -> o (gated: -> mo, scaled into o after routing)
         let so = if m.sgate.is_some() { v(&mw.mo, t * h * 4)? } else { o };
@@ -4307,7 +4736,13 @@ impl Engine {
         })?;
         // router logits -> host top-k
         let logits = v(&mw.logits, t * mc.experts * 4)?;
-        self.op("moe.router", || self.linear(&m.router, xn, logits, t))?;
+        self.op("moe.router", || {
+            self.linear(&m.router, xn, logits, t)?;
+            if let Some(mk) = &m.mask {
+                ctx.add_bias(logits, mk.view(), t, mc.experts)?;
+            }
+            Ok(())
+        })?;
         if let Some(sg) = &m.sgate {
             // o = sigmoid(x . w_gate) * shared, as a weighted scatter of the t shared rows (indices 0..t)
             let gl = v(&mw.glog, t * 4)?;
@@ -4336,9 +4771,22 @@ impl Engine {
             moe_stats_add(path, nl, mc.experts, &per);
         }
         let (mut idx, mut wt, mut runs) = (Vec::with_capacity(t * mc.top_k), Vec::with_capacity(t * mc.top_k), Vec::new());
+        // X5: cold experts on the CPU (default) while the GPU runs the hot ones; ATSE_MOE_PREFILL=stage uploads each
+        // cold expert to the GPU instead
+        let cpu_cold = m.n_host > 0 && moe_prefill_cpu();
+        if let Some(lr) = &self.moe_learn {
+            lr.borrow_mut().add(m.layer, per.iter().enumerate().flat_map(|(e, p)| p.iter().map(move |&(_, w)| (e, w))));
+        }
+        let mut slots = Vec::new();
         for (e, pairs) in per.iter().enumerate() {
             if pairs.is_empty() {
                 continue;
+            }
+            if cpu_cold {
+                if let ExpertW::Host(hx) = &m.experts[e] {
+                    slots.extend(pairs.iter().map(|&(tok, wv)| (tok as usize, &hx.0, wv)));
+                    continue;
+                }
             }
             runs.push((e, idx.len(), pairs.len()));
             for &(tok, wv) in pairs {
@@ -4346,12 +4794,21 @@ impl Engine {
                 wt.push(wv);
             }
         }
+        let tr0 = std::time::Instant::now();
+        let xh = if slots.is_empty() { None } else { Some(ctx.download_f32(xn, t * h)?) };
         let ib: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
         let wb: Vec<u8> = wt.iter().flat_map(|x| x.to_le_bytes()).collect();
         ctx.upload_into(v(&mw.idx, ib.len())?, &ib)?;
         ctx.upload_into(v(&mw.w, wb.len())?, &wb)?;
         for (e, off, n) in runs {
-            let ex = &m.experts[e];
+            let staged;
+            let ex = match &m.experts[e] {
+                ExpertW::Gpu(x) => x,
+                ExpertW::Host(hx) => {
+                    staged = self.stage_expert(hx)?;
+                    &*staged
+                }
+            };
             let iv = mw.idx.view().slice((off * 4) as u64, (n * 4) as u64)?;
             let wv = mw.w.view().slice((off * 4) as u64, (n * 4) as u64)?;
             let xin = if t == 1 {
@@ -4369,7 +4826,65 @@ impl Engine {
             })?;
             self.op("moe.scatter", || Ok(ctx.scatter_add_scaled(mo, iv, wv, o, n, h)?))?;
         }
+        let tr1 = std::time::Instant::now();
+        if !slots.is_empty() {
+            // the GPU loop above is queued (asynchronous); the CPU works meanwhile
+            let mut out = vec![0f32; t * h];
+            self.op("moe.cpu", || {
+                crate::moe_cpu::experts(crate::moe_cpu::pool(), xh.as_ref().expect("host x"), h, mc.inter, t, &slots, &mut out);
+                Ok(())
+            })?;
+            let cb = v(&mw.mx, t * h * 4)?;
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), t * h * 4) };
+            let tr2 = std::time::Instant::now();
+            ctx.upload_into(cb, bytes)?;
+            self.op("moe.cpu", || Ok(ctx.add(o, cb, t * h)?))?;
+            if std::env::var("ATSE_MOE_TRACE").is_ok() {
+                eprintln!("[moe trace] t {t} slots {} enqueue {:.2} ms cpu {:.2} ms wait {:.2} ms", slots.len(),
+                          (tr1 - tr0).as_secs_f64() * 1e3, (tr2 - tr1).as_secs_f64() * 1e3, tr2.elapsed().as_secs_f64() * 1e3);
+            }
+        }
         Ok(())
+    }
+
+    /// X5: copy a cold expert into the staging expert (device buffers reused while large enough; the synchronous
+    /// uploads also wait for the previous staged expert's kernels).
+    fn stage_expert(&self, hx: &(crate::moe_cpu::HostExpert, [String; 3])) -> Result<std::cell::Ref<'_, Expert>> {
+        {
+            let mut st = self.moe_stage.borrow_mut();
+            let mut old = st.take().map(|e| {
+                let mut v = e.gate_up;
+                v.push(e.down);
+                v
+            }).unwrap_or_default();
+            let mut lins = Vec::with_capacity(3);
+            for (i, mm) in [&hx.0.g, &hx.0.u, &hx.0.d].into_iter().enumerate() {
+                let (wb, ab) = (mm.words_bytes(), mm.aux_bytes());
+                let q = atse_cuda::NraSpec { kind: mm.kind, bits: mm.bits, group: mm.group_size() };
+                let prev = if old.is_empty() { None } else { Some(old.remove(0)) };
+                let (words, aux) = match prev.map(|l| l.w) {
+                    Some(Weights::Nra { words, aux, .. }) if words.bytes() >= wb.len() as u64 && aux.bytes() >= ab.len() as u64 => (words, aux),
+                    _ => (self.ctx.alloc(wb.len() as u64)?, self.ctx.alloc(ab.len() as u64)?),
+                };
+                self.ctx.upload_into(words.view().slice(0, wb.len() as u64)?, wb)?;
+                self.ctx.upload_into(aux.view().slice(0, ab.len() as u64)?, ab)?;
+                let name = &hx.1[i];
+                lins.push(Linear {
+                    w: Weights::Nra { words, aux, q },
+                    n: mm.n,
+                    k: mm.k,
+                    parts: vec![mm.n],
+                    q8_ok: !q8_skipped(name),
+                    res_on: q8_res_role(name),
+                    mmq_res_on: mmq_res_role(name),
+                    mmq_actres_on: mmq_actres_role(name),
+                    table_exact: false,
+                });
+            }
+            let down = lins.pop().expect("3 linears");
+            *st = Some(Expert { gate_up: lins, down });
+        }
+        Ok(std::cell::Ref::map(self.moe_stage.borrow(), |s| s.as_ref().expect("staged expert")))
     }
 
     fn enqueue(&self, ids: &[i32], pos: &[i32], scoring: Option<&Scoring>, n_ctx_bound: Option<usize>) -> Result<()> {
@@ -5168,7 +5683,7 @@ impl Engine {
         if self.mtp.is_none() {
             return Ok(None);
         }
-        self.ensure_spec()?;
+        self.ensure_spec(16)?;
         let Some(m) = self.mtp.as_ref() else { return Ok(None) };
         let (ring, h) = (m.ring, self.config.hidden);
         let j0 = m.len.max(m.lo).min(upto);
@@ -5401,7 +5916,7 @@ impl Engine {
         if !self.ctx.has_q8_mt() {
             return Err(RuntimeError::Unsupported("verify step: the CUDA backend has no multi-token q8 GEMV".into()));
         }
-        self.ensure_spec()?;
+        self.ensure_spec(tokens.len())?;
         self.mtp_pre(tokens)?;
         let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         let pos: Vec<i32> = (self.seq_len..self.seq_len + t).map(|p| p as i32).collect();
@@ -5419,16 +5934,24 @@ impl Engine {
         Ok(self.ctx.download_i32(spec.argmax.view(), t)?.into_iter().map(|x| x as u32).collect())
     }
 
-    /// Track 2 / multi-user step 3: the logits + argmax buffers of up to 8 rows (allocated on first use).
-    fn ensure_spec(&mut self) -> Result<()> {
+    /// Track 2 / multi-user step 3: the q, logits + argmax buffers (allocated on first use). X8 (2026-12-13): the logits
+    /// buffer holds `rows` rows (at least 16; grown on demand), not MAX_BATCH: 128 x vocab f32 is 121 MiB on a 248K
+    /// vocabulary, which 8 users at one row each never touch.
+    fn ensure_spec(&mut self, rows: usize) -> Result<()> {
+        let rows = rows.clamp(16, MAX_BATCH);
+        let lbytes = (rows * self.config.vocab * 4) as u64;
         if self.spec.is_none() {
             let widest = self.layers.iter().flat_map(|l| [l.down.k, l.o.k]).max().unwrap_or(0).max(self.config.hidden);
             let qbytes = 2 * MAX_BATCH * (widest + widest / 8 + 64);
             self.spec = Some(SpecBufs {
                 q: self.ctx.alloc(qbytes as u64)?,
-                logits: self.ctx.alloc((MAX_BATCH * self.config.vocab * 4) as u64)?,
+                logits: self.ctx.alloc(lbytes)?,
                 argmax: self.ctx.alloc((MAX_BATCH * 4) as u64)?,
             });
+        } else if let Some(sp) = self.spec.as_mut() {
+            if sp.logits.bytes() < lbytes {
+                sp.logits = self.ctx.alloc(lbytes)?;
+            }
         }
         Ok(())
     }
@@ -5514,7 +6037,7 @@ impl Engine {
                 return Err(RuntimeError::Input("decode_batch_mixed: a prompt's sequence cannot take its chunk".into()));
             }
         }
-        self.ensure_spec()?;
+        self.ensure_spec(b + prompts.len())?;
         for (pseq, _, _) in prompts.iter() {
             if pseq.seq_len == 0 {
                 // a new prompt starts from zero conv and delta-rule states (as Engine::step)
@@ -5693,7 +6216,7 @@ impl Engine {
                 return Err(RuntimeError::Input(format!("decode_batch: sequence {i} was truncated into its 8-bit cache")));
             }
         }
-        self.ensure_spec()?;
+        self.ensure_spec(seqs.len())?;
         let ids: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
         let pos: Vec<i32> = seqs.iter().map(|s| s.seq_len as i32).collect();
         let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -5856,7 +6379,7 @@ impl Engine {
                 return Err(RuntimeError::Input(format!("spec_batch: sequence {i} was truncated into its 8-bit cache")));
             }
         }
-        self.ensure_spec()?;
+        self.ensure_spec(total)?;
         for s in seqs.iter_mut() {
             self.seq_state_copy(s, true)?;
         }
@@ -7191,3 +7714,11 @@ mod tests {
     }
 }
     
+impl Drop for Engine {
+    /// X5: keep this user's routing statistics (personal hot set).
+    fn drop(&mut self) {
+        if let Some(l) = &self.moe_learn {
+            l.borrow_mut().save();
+        }
+    }
+}

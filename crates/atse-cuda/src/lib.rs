@@ -1971,6 +1971,11 @@ impl Context {
             && a.moe_tab_words.map_or(false, |f| unsafe { f() } == 7)
     }
 
+    /// X5 (2026-12-14): true when the device MoE kernels skip table entries with bits 0 (cold experts on the CPU).
+    pub fn has_moe_cold_skip(&self) -> bool {
+        self.has_moe_dev() && self.api().moe_cold_skip.map_or(false, |f| unsafe { f() } == 1)
+    }
+
     /// Scratch bytes of [`Self::moe_b4_decode`] for t tokens, k experts each, hidden H, expert width I.
     pub fn moe_b4_scratch(&self, t: usize, k: usize, h: usize, i: usize) -> Result<u64> {
         let f = self.api().moe_b4_scratch.ok_or_else(|| bad("moe_b4_scratch: not in this CUDA backend build"))?;
@@ -2638,7 +2643,7 @@ impl Context {
     pub fn quant_payload_bytes(rows: usize, cols: usize, group: usize, bits: u8, symmetric: bool) -> u64 {
         let g = if group == 0 { cols } else { group };
         let n_groups = (rows * (cols / g)) as u64;
-        let q = (rows * cols) as u64 / if bits == 8 { 1 } else { 2 };
+        let q = match bits { 8 => (rows * cols) as u64, 6 => (rows * cols) as u64 / 4 * 3, _ => (rows * cols) as u64 / 2 };
         q + n_groups * 2 * if symmetric { 1 } else { 2 }
     }
 

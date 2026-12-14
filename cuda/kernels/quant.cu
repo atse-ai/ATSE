@@ -29,7 +29,7 @@ __host__ QView make_view(uint64_t payload, int rows, int cols, int group, int bi
     v.groups = cols / v.group;
     v.bits = bits;
     v.sym = sym != 0;
-    uint64_t q_bytes = (uint64_t)rows * cols / (bits == 8 ? 1 : 2);
+    uint64_t q_bytes = bits == 8 ? (uint64_t)rows * cols : bits == 6 ? (uint64_t)rows * cols / 4 * 3 : (uint64_t)rows * cols / 2;
     v.q = dptr<uint8_t>(payload);
     v.scales = reinterpret_cast<const __half*>(v.q + q_bytes);
     v.mins = v.scales + (uint64_t)rows * v.groups;
@@ -37,7 +37,7 @@ __host__ QView make_view(uint64_t payload, int rows, int cols, int group, int bi
 }
 
 __device__ __forceinline__ float deq(int c, float s, float m, int bits, bool sym) {
-    if (sym) return bits == 8 ? (float)(int8_t)c * s : (float)(c - 8) * s;
+    if (sym) return bits == 8 ? (float)(int8_t)c * s : bits == 6 ? (float)(c - 32) * s : (float)(c - 8) * s;
     return (float)c * s + m;
 }
 
@@ -49,11 +49,93 @@ __global__ void k_dequant(QView v, __nv_bfloat16* out, int row0, int nrows) {
         uint64_t i = base + j;
         uint64_t r = i / v.cols;
         int c = (int)(i % v.cols);
-        int code = v.bits == 8 ? v.q[i] : (v.q[i / 2] >> ((i & 1) * 4)) & 0xF;
+        int code;
+        if (v.bits == 8) code = v.q[i];
+        else if (v.bits == 6) {
+            const uint8_t* b = v.q + (i / 4) * 3;
+            code = (int)((((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16)) >> (6 * (i & 3))) & 63u);
+        } else code = (v.q[i / 2] >> ((i & 1) * 4)) & 0xF;
         uint64_t gi = r * v.groups + c / v.group;
         float s = __half2float(v.scales[gi]);
         float m = v.sym ? 0.f : __half2float(v.mins[gi]);
         out[j] = __float2bfloat16(deq(code, s, m, v.bits, v.sym));
+    }
+}
+
+// Q4b (2026-12-14): 6-bit symmetric codes, 16 per 3 words (rows start on a word: cols % 16 == 0). Code e of a unit at
+// bit 6e (LSB-first), value (c - 32) * scale.
+__device__ __forceinline__ void q6_unpack16(uint32_t w0, uint32_t w1, uint32_t w2, int* c) {
+    const uint64_t lo = (uint64_t)w0 | ((uint64_t)w1 << 32), hi = (uint64_t)w1 | ((uint64_t)w2 << 32);
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        const int bit = 6 * e;
+        c[e] = bit + 6 <= 64 ? (int)((lo >> bit) & 63u) : (int)((hi >> (bit - 32)) & 63u);
+    }
+}
+
+// rows [row0, row0 + nrows) -> bf16; one thread per 16 codes (groups are multiples of 16)
+__global__ void k_dequant6(QView v, __nv_bfloat16* out, int row0, int nrows) {
+    const int upr = v.cols / 16;
+    const uint64_t units = (uint64_t)nrows * upr;
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(v.q);
+    for (uint64_t t = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; t < units; t += (uint64_t)gridDim.x * blockDim.x) {
+        const int r = row0 + (int)(t / upr), u = (int)(t % upr);
+        const uint32_t* w = q + ((uint64_t)r * upr + u) * 3;
+        int c[16];
+        q6_unpack16(w[0], w[1], w[2], c);
+        const float s = __half2float(v.scales[(uint64_t)r * v.groups + (u * 16) / v.group]);
+        __nv_bfloat16* o = out + (uint64_t)(r - row0) * v.cols + u * 16;
+#pragma unroll
+        for (int e = 0; e < 16; e += 2) {
+            __nv_bfloat162 pr;
+            pr.x = __float2bfloat16((float)(c[e] - 32) * s);
+            pr.y = __float2bfloat16((float)(c[e + 1] - 32) * s);
+            *reinterpret_cast<__nv_bfloat162*>(o + e) = pr;
+        }
+    }
+}
+
+// GEMV of MT tokens at a time, one warp per row, each lane 16 codes (3 words) per step
+template <int MT>
+__global__ void k_q6gemv(QView v, const float* __restrict__ x, float* __restrict__ y, int m_total) {
+    const int warps = blockDim.x / 32;
+    const int n = blockIdx.x * warps + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (n >= v.rows) return;
+    const int K = v.cols, units = K / 16;
+    const uint32_t* row = reinterpret_cast<const uint32_t*>(v.q) + (uint64_t)n * units * 3;
+    const __half* srow = v.scales + (uint64_t)n * v.groups;
+    for (int m0 = 0; m0 < m_total; m0 += MT) {
+        float acc[MT];
+#pragma unroll
+        for (int j = 0; j < MT; ++j) acc[j] = 0.f;
+        for (int u = lane; u < units; u += 32) {
+            const uint32_t* w = row + u * 3;
+            int c[16];
+            q6_unpack16(__ldg(w), __ldg(w + 1), __ldg(w + 2), c);
+            const float s = __half2float(srow[(u * 16) / v.group]);
+            const int k0 = u * 16;
+#pragma unroll
+            for (int j = 0; j < MT; ++j) {
+                if (m0 + j < m_total) {
+                    const float* xr = x + (uint64_t)(m0 + j) * K + k0;
+                    float a = 0.f;
+#pragma unroll
+                    for (int e = 0; e < 16; e += 4) {
+                        const float4 xv = *reinterpret_cast<const float4*>(xr + e);
+                        a += (float)(c[e] - 32) * xv.x + (float)(c[e + 1] - 32) * xv.y + (float)(c[e + 2] - 32) * xv.z
+                             + (float)(c[e + 3] - 32) * xv.w;
+                    }
+                    acc[j] += a * s;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < MT; ++j) {
+            float a = acc[j];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && m0 + j < m_total) y[(uint64_t)(m0 + j) * v.rows + n] = a;
+        }
     }
 }
 
@@ -186,12 +268,16 @@ __global__ void k_gemv_bf16(const __nv_bfloat16* __restrict__ w, const float* __
 
 atse_cuda_status check_q(int rows, int cols, int group, int bits) {
     int g = group ? group : cols;
-    if (rows <= 0 || cols <= 0 || (bits != 4 && bits != 8) || g <= 0 || cols % g) {
+    if (rows <= 0 || cols <= 0 || (bits != 4 && bits != 6 && bits != 8) || g <= 0 || cols % g) {
         set_error("quant: bad shape / params");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
     if (bits == 4 && g % 2) {
         set_error("quant: 4-bit groups must be even");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    if (bits == 6 && g % 16) {
+        set_error("quant: 6-bit groups must be a multiple of 16");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
     return ATSE_CUDA_OK;
@@ -503,6 +589,11 @@ atse_cuda_status atse_cuda_dequant_bf16(atse_cuda_ctx* ctx, uint64_t payload, ui
     if (s != ATSE_CUDA_OK) return s;
     if (row0 < 0 || nrows <= 0 || row0 + nrows > rows) { set_error("dequant: bad row range"); return ATSE_CUDA_ERR_INVALID_ARG; }
     QView v = make_view(payload, rows, cols, group, bits, symmetric);
+    if (bits == 6) {
+        uint64_t units = (uint64_t)nrows * (cols / 16);
+        k_dequant6<<<grid_for(units, 256), 256, 0, ctx->stream>>>(v, dptr<__nv_bfloat16>(out), row0, nrows);
+        return launch_status("dequant_bf16 (6-bit)");
+    }
     const int per = bits == 8 ? 4 : 8;
     if (cols % per == 0 && v.group % per == 0 && out % 16 == 0 && payload % 4 == 0) {
         uint64_t words = (uint64_t)nrows * (cols / per);
@@ -533,6 +624,12 @@ atse_cuda_status atse_cuda_qgemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t payloa
     dim3 grid((n + warps - 1) / warps);
     float* xp = dptr<float>(x);
     float* yp = dptr<float>(y);
+    if (bits == 6) {
+        if (k % 16 || g % 16) { set_error("qgemv 6-bit: k and group multiples of 16"); return ATSE_CUDA_ERR_INVALID_ARG; }
+        if (m == 1) k_q6gemv<1><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);
+        else k_q6gemv<4><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);
+        return launch_status("qgemv (6-bit)");
+    }
     if (bits == 8) {
         if (m == 1) k_qgemv<8, 1><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);
         else k_qgemv<8, 4><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);

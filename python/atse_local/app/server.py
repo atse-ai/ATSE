@@ -103,6 +103,11 @@ class App:
         from .. import download
         cat = K.load(self.catalog_source)
         name, quant = store.parse_ref(ref)
+        if quant is None:                              # no quant named: the best file this machine runs (VRAM + RAM)
+            rep = hw.report()
+            gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"], reverse=True)
+            quant, _ = K.pick(K.find(cat, name, None)[0], gpus[0]["free_mib"] if gpus else None,
+                              rep["ram"].get("free_mib"))
         m, quant, e = K.find(cat, name, quant)
         if not m.get("published", True):
             raise ValueError(f"{name}:{quant} is not published yet")

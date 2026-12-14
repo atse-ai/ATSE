@@ -16,10 +16,12 @@
 
 mod config;
 mod engine;
+mod moe_cpu;
 mod serve;
 
 pub use config::{Arch, Hybrid, ModelConfig, Yarn};
 pub use engine::{dry_penalties, nra_device_fields, sample_nucleus, AntiLoop, ContinueStats, Drafter, EcsqExec, Engine, EngineDrafter, EngineOptions, GenerateStats, mtp_time_report, MtpDrafter, NgramDrafter, ProfileReport, Sampling, SeqState, SpecStats, ThinkBudget, BatchSampler, KV_PAGE, MAX_BATCH};
+pub use moe_cpu::cpu_info as moe_cpu_info;
 pub use serve::{Event, Finish, GenParams, Scheduler};
 
 #[derive(Debug, thiserror::Error)]

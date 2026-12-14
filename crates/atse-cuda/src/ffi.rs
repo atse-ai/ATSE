@@ -176,6 +176,7 @@ api! {
         nra_tc_small: "atse_cuda_nra_tc_small" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, i32) -> i32;
         moe_b4_scratch: "atse_cuda_moe_b4_scratch" => fn(i32, i32, i32, i32) -> i64;
         moe_tab_words: "atse_cuda_moe_tab_words" => fn() -> i32;
+        moe_cold_skip: "atse_cuda_moe_cold_skip" => fn() -> i32;
         moe_route: "atse_cuda_moe_route" => fn(Ctx, u64, u64, i32, i32, i32, i32, u64, u64, u64) -> i32;
         moe_b4_decode: "atse_cuda_moe_b4_decode" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64, u64, u64, u64) -> i32;
         q8_mt_max_rows: "atse_cuda_q8_mt_max_rows" => fn() -> i32;

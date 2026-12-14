@@ -53,6 +53,12 @@ def cmd_doctor(a) -> int:
         return 0
     print(f"atse-local {__version__}  |  {rep['os']} {rep['machine']}  |  Python {rep['python']}")
     print(f"RAM: {_mib(rep['ram']['total_mib'])} total, {_mib(rep['ram']['free_mib'])} free")
+    c = rep.get("cpu") or {}
+    simd = [x for x in ("avx2", "avx512f", "avx512vnni") if c.get(x) is True]
+    print(f"CPU: {c.get('name') or '?'}, {c.get('logical_cpus') or '?'} threads"
+          + (f", {'/'.join(simd).upper()}" if simd else "")
+          + (f"; MoE experts beyond VRAM run on {c['expert_threads']} CPU threads ({c['expert_kernel']} kernel)"
+             if c.get("expert_kernel") else ""))
     if rep["gpus"]:
         for g in rep["gpus"]:
             print(f"GPU {g['index']}: {g['name']}  {_mib(g['vram_mib'])} VRAM, {_mib(g['free_mib'])} free"
@@ -93,7 +99,8 @@ EXAMPLES = {
 
 def cmd_models(a) -> int:
     cat = K.load(a.catalog)
-    rows = [[r["ref"], r["title"], _mib(r["size_mib"]) if r["size_mib"] else "-", _mib(r["min_vram_mib"]),
+    rows = [[r["ref"], r["title"], _mib(r["size_mib"]) if r["size_mib"] else "-",
+             _mib(r["min_vram_mib"]) + (" + RAM" if r["split"] else ""),
              r["license"] or "?", "yes" if r["available"] else f"needs {r['requires']}" if r["requires"] else "soon"]
             for r in K.rows(cat)]
     print(_table(rows, ["model", "name", "size", "min VRAM", "license", "available"]))
@@ -105,6 +112,12 @@ def cmd_pull(a) -> int:
     from . import download
     cat = K.load(a.catalog)
     name, quant = store.parse_ref(a.model)
+    if quant is None:                                  # no quant named: the best file this machine runs
+        rep = hw.report()
+        m, _, _ = K.find(cat, name, None)
+        quant, ok = K.pick(m, best_device(rep)[2] if rep["gpus"] else None, rep["ram"].get("free_mib"))
+        print(f"no quant given: {quant}" + (" fits this machine" if ok else
+                                            " (the smallest; it may not fit this machine's free VRAM + RAM)"))
     m, quant, e = K.find(cat, name, quant)
     if not m.get("published", True):
         raise SystemExit(f"{name}:{quant} is not published yet")

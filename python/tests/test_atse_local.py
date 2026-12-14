@@ -59,6 +59,29 @@ def test_catalog():
 CFG8B = cli.EXAMPLES["~8B"]
 
 
+def test_catalog_pick_by_vram_and_ram():
+    """Whole-in-VRAM files first (no CPU round trips), then files that fit split across VRAM + RAM (MoE, X5); dense
+    files need min VRAM only; nothing fits -> the smallest, flagged."""
+    m = {"name": "moe", "title": "MoE", "quants": {
+        "quality": {"approx_mib": 18300, "gpu_mib": 18400, "min_vram_mib": 4608, "split": True},
+        "balanced": {"approx_mib": 15180, "gpu_mib": 15041, "min_vram_mib": 4608, "split": True},
+        "small": {"approx_mib": 14481, "gpu_mib": 14343, "min_vram_mib": 4608, "split": True}}}
+    assert K.pick(m, 23000, 30000) == ("quality", True)      # 24 GB GPU: everything in VRAM
+    assert K.pick(m, 15500, 30000) == ("balanced", True)     # 16 GB GPU: the best file that fits wholly
+    assert K.pick(m, 14800, 30000) == ("small", True)        # 16 GB GPU, busy desktop
+    assert K.pick(m, 11000, 30000) == ("quality", True)      # 12 GB GPU + 32 GB RAM: split, best answers
+    assert K.pick(m, 5800, 16000) == ("quality", True)        # 6 GB GPU + 16 GB free RAM (a 24-32 GB PC)
+    assert K.pick(m, 5800, 12000) == ("small", True)          # 6 GB GPU + a 16 GB-RAM PC (~12 GB free)
+    assert K.pick(m, 5800, 9000) == ("small", False)          # not enough together
+    assert K.pick(m, 4000, 64000) == ("small", False)         # under the VRAM floor
+    assert K.pick(m, None, 64000) == ("small", False)         # no GPU
+    d = {"name": "d", "title": "D", "quants": {"b4": {"bytes": 5 << 30, "min_vram_mib": 6144}}}
+    assert K.pick(d, 8000, 0) == ("b4", True) and K.pick(d, 4000, 99999) == ("b4", False)
+    cat = K.load()
+    q = next(x for x in cat["models"] if x["name"] == "qwen3.6-35b-a3b")
+    assert list(q["quants"]) == ["quality", "balanced", "small"] and all(e["split"] for e in q["quants"].values())
+
+
 def test_quant_sizes_and_recommend():
     s = Q.model_shape(CFG8B)
     assert 7e9 < s["params"] < 9e9

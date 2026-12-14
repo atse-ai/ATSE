@@ -364,7 +364,7 @@
   {
    "name": "qwen3.6-35b-a3b",
    "title": "Qwen3.6 35B-A3B",
-   "desc": "Fast mixture-of-experts Qwen with long context.",
+   "desc": "Fast mixture-of-experts Qwen with long context. Runs on 6 GB GPUs too: the experts that do not fit in VRAM run on the CPU from system RAM.",
    "license": "apache-2.0",
    "upstream": "Qwen/Qwen3.6-35B-A3B",
    "tags": [
@@ -374,14 +374,39 @@
     "big"
    ],
    "published": false,
-   "requires": "moe",
    "quants": {
-    "b4": {
+    "quality": {
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",
-     "file": "qwen3.6-35b-a3b-b4.atse",
+     "file": "qwen3.6-35b-a3b-quality.atse",
      "sha256": null,
      "bytes": null,
-     "min_vram_mib": null
+     "approx_mib": 18321,
+     "gpu_mib": 18400,
+     "min_vram_mib": 4608,
+     "split": true,
+     "desc": "4-bit experts (imatrix-calibrated), 6-bit rest, 8-bit head: the best answers (WikiText-2 ppl 6.172). All on a 24 GB GPU; on smaller GPUs part of the experts run on the CPU (needs ~18 GB VRAM + RAM free)"
+    },
+    "balanced": {
+     "repo": "atse-ai/qwen3.6-35b-a3b-atse",
+     "file": "qwen3.6-35b-a3b-balanced.atse",
+     "sha256": null,
+     "bytes": null,
+     "approx_mib": 15180,
+     "gpu_mib": 15041,
+     "min_vram_mib": 4608,
+     "split": true,
+     "desc": "the 1,866 most-used experts 4-bit, the rest 3-bit (imatrix-calibrated), 6-bit rest, 8-bit head: ppl 6.274, all on a 16 GB GPU at full speed"
+    },
+    "small": {
+     "repo": "atse-ai/qwen3.6-35b-a3b-atse",
+     "file": "qwen3.6-35b-a3b-small.atse",
+     "sha256": null,
+     "bytes": null,
+     "approx_mib": 14481,
+     "gpu_mib": 14343,
+     "min_vram_mib": 4608,
+     "split": true,
+     "desc": "3-bit experts (imatrix-calibrated), 6-bit rest, 8-bit head: ppl 6.323; a 16 GB GPU with room to spare, or a 6 GB GPU + 16 GB RAM"
     }
    }
   },

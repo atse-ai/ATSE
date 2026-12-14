@@ -53,12 +53,52 @@ def find(cat: dict, name: str, quant: str | None) -> tuple[dict, str, dict]:
     return m, quant, m["quants"][quant]
 
 
+RAM_MARGIN_MIB = 2048     # the OS and the app keep this much system RAM
+VRAM_MARGIN_MIB = 768     # CUDA context, engine workspace and the desktop
+
+
+def size_mib(e: dict) -> int:
+    return (e.get("bytes") or 0) >> 20 or int(e.get("approx_mib") or 0)
+
+
+def fits(e: dict, vram_free: int | None, ram_free: int | None) -> bool:
+    """Whether a catalog file runs here. Dense files need min_vram_mib of free VRAM. Files with "split": true (MoE:
+    the engine keeps the most-used experts on the GPU and runs the rest on the CPU from system RAM, X5) need
+    min_vram_mib of VRAM and the whole file in VRAM + RAM together."""
+    if vram_free is None:
+        return False
+    if vram_free < (e.get("min_vram_mib") or 0):
+        return False
+    if not e.get("split"):
+        return True
+    room = max(0, vram_free - VRAM_MARGIN_MIB) + max(0, (ram_free or 0) - RAM_MARGIN_MIB)
+    return room >= size_mib(e)
+
+
+def fits_gpu(e: dict, vram_free: int | None) -> bool:
+    """Whether the whole file runs in VRAM (gpu_mib: VRAM it uses at 8K context, measured), so no expert runs on the
+    CPU: a split costs a CPU round trip per layer (16 GB card, 35B-A3B: 185 tok/s all on the GPU vs 73 split)."""
+    return vram_free is not None and bool(e.get("gpu_mib")) and vram_free >= e["gpu_mib"] + 256
+
+
+def pick(m: dict, vram_free: int | None, ram_free: int | None) -> tuple[str, bool]:
+    """(quant, fits): in catalog order (best quality first), the first quant that runs wholly in VRAM, else the first
+    that fits at all (split files: VRAM + RAM); when none fits, the smallest, with fits = False."""
+    for q, e in m["quants"].items():
+        if fits_gpu(e, vram_free):
+            return q, True
+    for q, e in m["quants"].items():
+        if fits(e, vram_free, ram_free):
+            return q, True
+    return min(m["quants"].items(), key=lambda qe: size_mib(qe[1]))[0], False
+
+
 def rows(cat: dict) -> list[dict]:
     out = []
     for m in cat["models"]:
         for q, e in m["quants"].items():
-            out.append({"ref": f"{m['name']}:{q}", "title": m["title"], "size_mib": (e.get("bytes") or 0) >> 20,
-                        "min_vram_mib": e.get("min_vram_mib"), "license": m.get("license"),
+            out.append({"ref": f"{m['name']}:{q}", "title": m["title"], "size_mib": size_mib(e),
+                        "min_vram_mib": e.get("min_vram_mib"), "split": bool(e.get("split")), "license": m.get("license"),
                         "available": bool(m.get("published", True)), "requires": m.get("requires"),
                         "desc": e.get("desc") or m.get("desc", "")})
     return out

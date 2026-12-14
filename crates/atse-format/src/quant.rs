@@ -48,7 +48,7 @@ impl QuantParams {
         if b[0] != QUANT_PARAMS_VERSION {
             return Err(bad(format!("unknown params version {}", b[0])));
         }
-        if b[1] != 4 && b[1] != 8 {
+        if b[1] != 4 && b[1] != 6 && b[1] != 8 {
             return Err(bad(format!("unsupported bit width {}", b[1])));
         }
         if b[2] > 1 {
@@ -76,9 +76,13 @@ impl QuantParams {
         if self.bits == 4 && group % 2 != 0 {
             return Err(bad(format!("4-bit groups must be even, got {group}")));
         }
+        // Q4b (2026-12-14): 6-bit symmetric, 4 codes (q + 32) little-endian in 3 bytes, groups of 16k
+        if self.bits == 6 && (!self.symmetric || group % 16 != 0) {
+            return Err(bad(format!("6-bit quantization is symmetric with groups of a multiple of 16, got {group}")));
+        }
         let groups_per_row = cols / group;
         let numel = rows.checked_mul(cols).ok_or_else(|| bad("shape overflow".into()))?;
-        let q_bytes = if self.bits == 8 { numel } else { numel / 2 };
+        let q_bytes = match self.bits { 8 => numel, 6 => numel / 4 * 3, _ => numel / 2 };
         let n_groups = rows * groups_per_row;
         let scale_bytes = n_groups * 2;
         let min_bytes = if self.symmetric { 0 } else { n_groups * 2 };

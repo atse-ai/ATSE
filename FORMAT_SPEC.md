@@ -158,7 +158,7 @@ Unknown encodings are rejected.
 | Offset | Size | Field | Values |
 |-------:|-----:|-------|--------|
 | 0 | 1 | version | `1` |
-| 1 | 1 | bits | `4` or `8` |
+| 1 | 1 | bits | `4`, `6` (symmetric only, since 2026-12-14) or `8` |
 | 2 | 1 | symmetric | `0` or `1` |
 | 3 | 1 | scale dtype | `9` (f16), the only value in v1.1 |
 | 4 | 4 | group_size (u32) | elements per group along the last dimension; `0` = whole row (per-channel) |
@@ -167,13 +167,16 @@ Unknown encodings are rejected.
 
 The tensor is viewed as `[rows, cols]`: `cols` is the last dimension and
 `rows` is the product of the others (rank ≥ 1, non-empty). `group = group_size`
-(or `cols` if 0) must divide `cols`, and must be even for 4-bit.
+(or `cols` if 0) must divide `cols`, and must be even for 4-bit and a multiple of
+16 for 6-bit.
 `G = cols / group` groups per row. The payload (`raw_size` bytes) is:
 
 1. **codes**, row-major: 8-bit = one byte per element (`i8` if symmetric, `u8`
    if asymmetric); 4-bit = two elements per byte, element `2j` in the low
-   nibble and `2j+1` in the high nibble, unsigned 0..15. Size `rows·cols`
-   (8-bit) or `rows·cols/2` (4-bit).
+   nibble and `2j+1` in the high nibble, unsigned 0..15; 6-bit = four elements
+   per 3 bytes, elements `4j..4j+3` forming the little-endian 24-bit value
+   `c0 | c1 << 6 | c2 << 12 | c3 << 18` (unsigned 0..63). Size `rows·cols`
+   (8-bit), `rows·cols·3/4` (6-bit) or `rows·cols/2` (4-bit).
 2. **scales**: `rows × G` f16.
 3. **mins** (asymmetric only): `rows × G` f16.
 
@@ -183,6 +186,7 @@ Reconstruction of element `x` in group `(r, g)` with scale `s` and min `m`:
 |--------|---------|
 | 8-bit symmetric | `x = q · s`, `q ∈ [−127, 127]` |
 | 4-bit symmetric | `x = (q − 8) · s`, stored `q ∈ [1, 15]` |
+| 6-bit symmetric | `x = (q − 32) · s`, stored `q ∈ [1, 63]` |
 | asymmetric | `x = q · s + m`, `q ∈ [0, 2^bits − 1]` |
 
 `raw_size` must equal the payload size implied by the shape and parameters.

@@ -82,6 +82,21 @@ def backends() -> dict:
     return out
 
 
+def cpu() -> dict:
+    """CPU facts for the MoE expert kernels (X5: experts that do not fit in VRAM run on the CPU from system RAM)."""
+    out = {"logical_cpus": os.cpu_count(), "name": platform.processor() or None}
+    try:
+        from atse import _atse
+        f = getattr(_atse, "cpu_features", None)
+        if f:
+            out.update({k: (v == "true" if v in ("true", "false") else int(v) if v.isdigit() else v)
+                        for k, v in f().items()})
+    except Exception:  # noqa: BLE001 - reported as unknown
+        pass
+    return out
+
+
 def report() -> dict:
     return {"os": f"{platform.system()} {platform.release()}", "machine": platform.machine(),
-            "python": platform.python_version(), "gpus": nvidia_gpus(), "ram": ram_mib(), "backends": backends()}
+            "python": platform.python_version(), "gpus": nvidia_gpus(), "ram": ram_mib(), "cpu": cpu(),
+            "backends": backends()}
