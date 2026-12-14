@@ -31,8 +31,8 @@ jobs:
       - uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "13.2.0"
-          method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+          # the full installer: CUDA 13's network sub-packages leave out parts nvcc needs (crt, nvvm)
+          method: local
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v6
@@ -69,8 +69,10 @@ jobs:
     steps:
       - name: Tools
         run: |
-          apt-get update -qq && apt-get install -y -qq git curl build-essential ninja-build cmake >/dev/null
+          apt-get update -qq && apt-get install -y -qq git curl build-essential >/dev/null
           curl -LsSf https://astral.sh/uv/install.sh | sh
+          # Ubuntu 22.04's cmake is 3.22; cuda/CMakeLists.txt needs >= 3.24
+          "$HOME/.local/bin/uv" tool install -q cmake && "$HOME/.local/bin/uv" tool install -q ninja
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       - name: Checkout
         run: |
@@ -81,6 +83,7 @@ jobs:
           git checkout -q FETCH_HEAD
       - name: CUDA engine
         run: |
+          export PATH="$HOME/.local/bin:$PATH"
           cmake -S cuda -B cuda/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DATSE_CUDA_ARCHS="$CUDA_ARCHS"
           cmake --build cuda/build --target atse_cuda
           mkdir -p python/atse/lib && cp cuda/build/libatse_cuda.so python/atse/lib/
