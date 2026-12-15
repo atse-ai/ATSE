@@ -378,13 +378,13 @@
     "quality": {
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",
      "file": "qwen3.6-35b-a3b-quality.atse",
-     "sha256": null,
-     "bytes": 22294146453,
-     "approx_mib": 21261,
-     "gpu_mib": 21341,
+     "sha256": "080d404c6957f8e62bf911ffc2c2d75d3ec1aa6324596636d3b82004bbc31dac",
+     "bytes": 22728157080,
+     "approx_mib": 21675,
+     "gpu_mib": 21755,
      "min_vram_mib": 4608,
      "split": true,
-     "desc": "5-bit experts for the most-used and every down matrix, 4-bit (imatrix-calibrated) for the rest, 8-bit rest and head: the closest to the original model (KL 0.022 vs bf16, top-token match 96.1%). On a 16 GB GPU the least-used experts run on the CPU; needs ~21.3 GB VRAM + RAM free",
+     "desc": "5-bit experts for the most-used and every down matrix, 4-bit (imatrix-calibrated) for the rest, 8-bit rest and head: the closest to the original model (KL 0.022 vs bf16, top-token match 96.1%), with the MTP head for faster decoding (exact, 1.4-1.7x). On a 16 GB GPU the least-used experts run on the CPU; needs ~21.7 GB VRAM + RAM free",
      "route": {
       "file": "qwen3.6-35b-a3b-quality.route.json",
       "sha256": "1065694f9f04f8b1d825e8d2421ece2be713fb5f46058c013087e614c4fe2c97",

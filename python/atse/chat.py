@@ -293,6 +293,12 @@ class Chat:
         engine_options.setdefault("attention_block", block)
         self._check_memory(device)
         self.engine = Engine(model, device=device, max_tokens=self.context, rope_yarn=rope, **engine_options)
+        # S6 (2026-12-15): a model with an MTP head drafts with it (3 drafts per verify step: 1.45-1.57x decode on the
+        # split 35B MoE file, same tokens), others with n-grams
+        try:
+            self._mtp = bool(self.engine.info().get("mtp"))
+        except Exception:
+            self._mtp = False
 
         # ---- token ids of the control strings ----
         self._stop = [i for i in (self._single_id(s) for s in p.get("stop", [])) if i is not None]
@@ -508,7 +514,7 @@ class Chat:
         out, stats = self.engine._e.continue_generate(
             keep, ids[keep:], max_new, samp.get("temperature", 0.0), samp.get("top_k", 0), samp.get("top_p", 1.0),
             samp.get("min_p", 0.0), samp.get("presence_penalty", 0.0), seed_, self._stop, on_token=cb,
-            **(dict(speculative=self.speculative, history=list(ids), ngram_min=2) if self.speculative else {}), **kw)
+            **(self._spec_kw(ids) if self.speculative else {}), **kw)
         if streamer is not None:
             streamer.flush()
         fed = stats["seq_len"] - len(ids)
@@ -536,6 +542,11 @@ class Chat:
             msg["reasoning_content"] = reasoning
         self.messages.append(msg)
         return Reply(answer=answer, reasoning=reasoning, tokens=out, thinking=thinking, effort=effort, stats=stats)
+
+    def _spec_kw(self, ids) -> dict:
+        if self._mtp:
+            return dict(speculative=min(int(self.speculative), 3), history=list(ids), drafter="mtp")
+        return dict(speculative=self.speculative, history=list(ids), ngram_min=2)
 
     def _set_anti_loop(self, al: dict) -> None:
         """2026-12-09: DRY penalty and loop detector of the engine (Engine.set_anti_loop). Keys: dry_multiplier

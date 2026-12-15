@@ -1569,6 +1569,10 @@ pub struct Engine {
     moe_seg_graphs: bool,
     /// 1c: the active sequence's captured segment graphs
     moe_seg: Option<MoeSegGraph>,
+    /// S6 (2026-12-15): segment graphs of verify steps (speculative decoding on a split file), per verify key
+    moe_seg_verify: BTreeMap<usize, MoeSegGraph>,
+    /// S6: verify steps of this engine could not be captured: they run eagerly (decode keeps its segment graphs)
+    moe_seg_verify_off: bool,
     /// 1c: graphs and host steps recorded while a split decode step is being captured
     moe_seg_rec: RefCell<Option<(Vec<Graph>, Vec<MoeHostStep>)>>,
     /// Multi-user step 3: row segments per layer of the batched decode step being enqueued (None = the active
@@ -1655,6 +1659,7 @@ pub struct SeqState {
     cap: usize,
     decode_graph: Option<Graph>,
     moe_seg: Option<MoeSegGraph>,
+    moe_seg_verify: BTreeMap<usize, MoeSegGraph>,
     verify_graphs: BTreeMap<usize, Graph>,
     snaps: Vec<HybSnap>,
     snap_free: Vec<DeviceBuffer>,
@@ -2747,6 +2752,9 @@ impl Engine {
             {
                 let margin: u64 = std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(768) << 20;
+                // S6 (2026-12-15): a file with an MTP head drafts (speculative decoding): its verify buffers and draft
+                // head are allocated at the first speculative step (~280 MiB measured on the 35B, + a 32K draft head)
+                let margin = margin + if mtp_on { 448 << 20 } else { 0 };
                 let split_ok = c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_cold_skip();
                 // X5c: the host-to-GPU copy bandwidth decides whether prompt chunks stage cold experts (measured before
                 // the free memory is read; its test buffer goes back to the driver)
@@ -3216,6 +3224,8 @@ impl Engine {
             moe_dev_all,
             moe_seg_graphs,
             moe_seg: None,
+            moe_seg_verify: BTreeMap::new(),
+            moe_seg_verify_off: false,
             moe_seg_rec: RefCell::new(None),
             moe_stage: RefCell::new(None),
             moe_arena,
@@ -3638,6 +3648,7 @@ impl Engine {
         // graphs captured the old buffers and capacity
         s.decode_graph = None;
         s.moe_seg = None;
+        s.moe_seg_verify.clear();
         s.verify_graphs.clear();
         Ok(())
     }
@@ -3675,6 +3686,7 @@ impl Engine {
             cap,
             decode_graph: None,
             moe_seg: None,
+            moe_seg_verify: BTreeMap::new(),
             verify_graphs: BTreeMap::new(),
             snaps: Vec::new(),
             snap_free: Vec::new(),
@@ -3740,6 +3752,7 @@ impl Engine {
         std::mem::swap(&mut self.kv_cap, &mut s.cap);
         std::mem::swap(&mut self.decode_graph, &mut s.decode_graph);
         std::mem::swap(&mut self.moe_seg, &mut s.moe_seg);
+        std::mem::swap(&mut self.moe_seg_verify, &mut s.moe_seg_verify);
         std::mem::swap(&mut self.verify_graphs, &mut s.verify_graphs);
         std::mem::swap(&mut self.snaps, &mut s.snaps);
         std::mem::swap(&mut self.snap_free, &mut s.snap_free);
@@ -4567,42 +4580,16 @@ impl Engine {
         // 1c: experts split GPU / CPU: segment graphs between the per-layer host steps
         if t == 1 && scoring.is_none() && self.moe_seg_graphs && self.prof.is_none() {
             if self.moe_seg.is_none() {
-                let ctx = self.ctx.clone();
-                *self.moe_seg_rec.borrow_mut() = Some((Vec::new(), Vec::new()));
-                // nothing runs while capturing: on any error the step runs eagerly below, from scratch
-                let r = ctx.capture_begin().map_err(RuntimeError::from)
-                    .and_then(|_| self.enqueue(&ids, &pos, None, Some(self.kv_cap)));
-                let rec = self.moe_seg_rec.borrow_mut().take();
-                let fin = match r {
-                    Ok(()) => ctx.capture_end().map_err(RuntimeError::from),
+                match self.moe_seg_capture(&ids, &pos) {
+                    Ok(g) => self.moe_seg = Some(g),
                     Err(e) => {
-                        ctx.capture_abort();
-                        Err(e)
-                    }
-                };
-                match (fin, rec) {
-                    (Ok(last), Some((mut graphs, steps))) if graphs.len() == steps.len() => {
-                        graphs.push(last);
-                        self.moe_seg = Some(MoeSegGraph { graphs, steps });
-                    }
-                    (r, _) => {
-                        self.graph_error = Some(format!("MoE segment graphs: {}",
-                                                        r.err().map_or("unbalanced capture".to_string(), |e| e.to_string())));
+                        self.graph_error = Some(format!("MoE segment graphs: {e}"));
                         self.moe_seg_graphs = false;
                     }
                 }
             }
             match &self.moe_seg {
-                Some(sg) => {
-                    for (i, g) in sg.graphs.iter().enumerate() {
-                        g.launch()?;
-                        if let Some(st) = sg.steps.get(i) {
-                            let m = self.layers[st.li].moe.as_ref()
-                                .ok_or_else(|| RuntimeError::Unsupported("MoE segment step without MoE".into()))?;
-                            self.moe_host_step(m, st.xn, st.o, st.t)?;
-                        }
-                    }
-                }
+                Some(sg) => self.moe_seg_replay(sg)?,
                 None => self.enqueue(&ids, &pos, scoring, None)?,
             }
             self.mtp_post(t)?;
@@ -7132,12 +7119,66 @@ impl Engine {
         self.config.vocab
     }
 
+    /// 1c: capture one split step (decode or verify) as segment graphs between the per-layer host steps. Nothing runs
+    /// while capturing; on an error the caller runs the step eagerly.
+    fn moe_seg_capture(&self, ids: &[i32], pos: &[i32]) -> std::result::Result<MoeSegGraph, String> {
+        let ctx = self.ctx.clone();
+        *self.moe_seg_rec.borrow_mut() = Some((Vec::new(), Vec::new()));
+        let r = ctx.capture_begin().map_err(RuntimeError::from).and_then(|_| self.enqueue(ids, pos, None, Some(self.kv_cap)));
+        let rec = self.moe_seg_rec.borrow_mut().take();
+        let fin = match r {
+            Ok(()) => ctx.capture_end().map_err(RuntimeError::from),
+            Err(e) => {
+                ctx.capture_abort();
+                Err(e)
+            }
+        };
+        match (fin, rec) {
+            (Ok(last), Some((mut graphs, steps))) if graphs.len() == steps.len() => {
+                graphs.push(last);
+                Ok(MoeSegGraph { graphs, steps })
+            }
+            (r, _) => Err(r.err().map_or("unbalanced capture".to_string(), |e| e.to_string())),
+        }
+    }
+
+    /// 1c: replay a split step: each segment graph, then its layer's host step (CPU experts).
+    fn moe_seg_replay(&self, sg: &MoeSegGraph) -> Result<()> {
+        for (i, g) in sg.graphs.iter().enumerate() {
+            g.launch()?;
+            if let Some(st) = sg.steps.get(i) {
+                let m = self.layers[st.li].moe.as_ref()
+                    .ok_or_else(|| RuntimeError::Unsupported("MoE segment step without MoE".into()))?;
+                self.moe_host_step(m, st.xn, st.o, st.t)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Track 2: enqueue (or replay the captured graph of) a verify step; `self.verify` is set by the caller.
     // A7: attention launches are bounded by the active sequence's cache (paged KV), not max_tokens
     fn verify_run(&mut self, ids: &[i32], pos: &[i32], t: usize) -> Result<()> {
         let graphable = self.opts.cuda_graphs && self.prof.is_none();
         // S2: steps writing the per-token state snapshots are captured apart (their launches differ)
         let key = t | (usize::from(self.tok_snap_on.get()) << 8);
+        // S6 (2026-12-15): split file (experts in RAM): segment graphs per verify key, as single-token decode
+        if self.moe_seg_graphs && self.prof.is_none() {
+            if !self.moe_seg_verify_off && !self.moe_seg_verify.contains_key(&key) {
+                match self.moe_seg_capture(ids, pos) {
+                    Ok(g) => {
+                        self.moe_seg_verify.insert(key, g);
+                    }
+                    Err(e) => {
+                        self.graph_error = Some(format!("MoE verify segment graphs: {e}"));
+                        self.moe_seg_verify_off = true;
+                    }
+                }
+            }
+            if let Some(sg) = self.moe_seg_verify.get(&key) {
+                return self.moe_seg_replay(sg);
+            }
+            return self.enqueue(ids, pos, None, Some(self.kv_cap));
+        }
         if graphable && !self.verify_graphs.contains_key(&key) {
             let ctx = self.ctx.clone();
             let captured = ctx.capture(|| {
