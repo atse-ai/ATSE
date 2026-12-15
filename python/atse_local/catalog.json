@@ -379,12 +379,18 @@
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",
      "file": "qwen3.6-35b-a3b-quality.atse",
      "sha256": null,
-     "bytes": null,
-     "approx_mib": 18321,
-     "gpu_mib": 18400,
+     "bytes": 22294146453,
+     "approx_mib": 21261,
+     "gpu_mib": 21341,
      "min_vram_mib": 4608,
      "split": true,
-     "desc": "4-bit experts (imatrix-calibrated), 6-bit rest, 8-bit head: the best answers (WikiText-2 ppl 6.172). All on a 24 GB GPU; on smaller GPUs part of the experts run on the CPU (needs ~18 GB VRAM + RAM free)"
+     "desc": "5-bit experts for the most-used and every down matrix, 4-bit (imatrix-calibrated) for the rest, 8-bit rest and head: the closest to the original model (KL 0.022 vs bf16, top-token match 96.1%). On a 16 GB GPU the least-used experts run on the CPU; needs ~21.3 GB VRAM + RAM free",
+     "route": {
+      "file": "qwen3.6-35b-a3b-quality.route.json",
+      "sha256": "1065694f9f04f8b1d825e8d2421ece2be713fb5f46058c013087e614c4fe2c97",
+      "bytes": 137066
+     },
+     "min_atse": "0.1.4"
     },
     "balanced": {
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",

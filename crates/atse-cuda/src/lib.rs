@@ -497,6 +497,15 @@ impl PinnedBuffer {
         Ok(PinnedBuffer { cuda: cuda.clone(), ptr: p.cast(), len, pending: None })
     }
 
+    /// Start of the buffer (X5c: host experts live in pinned blocks and are read in place).
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     fn wait(&mut self) -> Result<()> {
         if let Some(ctx) = self.pending.take() {
             ctx.synchronize()?;
@@ -573,6 +582,41 @@ impl Context {
     pub fn upload_into(&self, dst: DView, src: &[u8]) -> Result<()> {
         dst.need(src.len() as u64, "upload_into")?;
         self.h2d(dst.ptr, src)
+    }
+
+    /// X5c: page-locked host memory of `len` bytes.
+    pub fn pinned(&self, len: usize) -> Result<PinnedBuffer> {
+        PinnedBuffer::new(&self.0.cuda, len)
+    }
+
+    /// X5c: the DLL has the side copy stream (side_h2d / side_join).
+    pub fn has_side_copy(&self) -> bool {
+        self.api().side_h2d.is_some() && self.api().side_join.is_some()
+    }
+
+    /// X5c: copy `bytes` host bytes from `src` to `dst` on the side stream, after the work enqueued so far.
+    ///
+    /// # Safety
+    /// `src` must be readable for `bytes` bytes, stay unchanged until the copy completes and be page-locked for overlap.
+    pub unsafe fn side_h2d(&self, dst: DView, src: *const u8, bytes: u64) -> Result<()> {
+        dst.need(bytes, "side_h2d")?;
+        let f = self.api().side_h2d.ok_or_else(|| bad("side_h2d: not in this DLL"))?;
+        self.check(unsafe { f(self.raw(), dst.ptr, src.cast(), bytes) })
+    }
+
+    /// X5c: work enqueued after this waits for the side stream's copies.
+    pub fn side_join(&self) -> Result<()> {
+        let f = self.api().side_join.ok_or_else(|| bad("side_join: not in this DLL"))?;
+        self.check(unsafe { f(self.raw()) })
+    }
+
+    /// X5c: copy host bytes into a device view in stream order, without waiting for the copy.
+    ///
+    /// # Safety
+    /// `src` must stay alive and unchanged until the stream reaches the copy (e.g. weights owned by the engine).
+    pub unsafe fn upload_into_nowait(&self, dst: DView, src: &[u8]) -> Result<()> {
+        dst.need(src.len() as u64, "upload_into_nowait")?;
+        self.check(unsafe { (self.api().memcpy_h2d)(self.raw(), dst.ptr, src.as_ptr().cast(), src.len() as u64) })
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<DeviceBuffer> {

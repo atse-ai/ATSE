@@ -100,6 +100,10 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_pool_stats_get(atse_cuda_ctx* ctx, atse
 ATSE_CUDA_API atse_cuda_status atse_cuda_mem_info(atse_cuda_ctx* ctx, uint64_t* free_bytes, uint64_t* total_bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_host_alloc_pinned(uint64_t bytes, void** out);
 ATSE_CUDA_API atse_cuda_status atse_cuda_host_free_pinned(void* ptr);
+/* X5c: host-to-device copy on the context's side stream, ordered after the context stream's work enqueued so far;
+ * atse_cuda_side_join: the context stream waits for the side stream's copies. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes);
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_join(atse_cuda_ctx* ctx);
 
 ATSE_CUDA_API atse_cuda_status atse_cuda_memcpy_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_memcpy_d2h(atse_cuda_ctx* ctx, void* dst, uint64_t src, uint64_t bytes);

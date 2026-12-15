@@ -12,10 +12,41 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+/// X5c: host storage of an expert part: its own Vec, or a slice of the layer's page-locked block (moved there by
+/// `HostExpert::pin_into`, so prompt chunks copy the layer to the GPU at full speed; the block outlives the expert).
+pub enum HBuf<T: Copy> {
+    Own(Vec<T>),
+    Pin(*const T, usize),
+}
+
+// SAFETY: Pin points at page-locked memory owned by the MoE layer next to the expert and never written after pinning
+unsafe impl<T: Copy + Send> Send for HBuf<T> {}
+unsafe impl<T: Copy + Sync> Sync for HBuf<T> {}
+
+impl<T: Copy> std::ops::Deref for HBuf<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            HBuf::Own(v) => v,
+            // SAFETY: see the Send / Sync note
+            HBuf::Pin(p, n) => unsafe { std::slice::from_raw_parts(*p, *n) },
+        }
+    }
+}
+
+impl<T: Copy> HBuf<T> {
+    /// Copy into `dst` (aligned for T, room for the slice) and read from there from now on.
+    unsafe fn pin_to(&mut self, dst: *mut u8) {
+        let n = self.len();
+        unsafe { std::ptr::copy_nonoverlapping(self.as_ptr(), dst.cast::<T>(), n) };
+        *self = HBuf::Pin(dst.cast::<T>(), n);
+    }
+}
+
 /// One matrix of a host expert.
 pub struct HostNra {
-    words: Vec<u32>,
-    aux: Vec<f32>,
+    words: HBuf<u32>,
+    aux: HBuf<f32>,
     pub n: usize,
     pub k: usize,
     pub bits: u8,
@@ -52,6 +83,7 @@ impl HostNra {
         }
         keep_resident(words.as_ptr().cast(), words.len() * 4);
         keep_resident(aux.as_ptr().cast(), aux.len() * 4);
+        let (words, aux) = (HBuf::Own(words), HBuf::Own(aux));
         Ok(HostNra { words, aux, n, k, bits, ssfg: kind == 2, group, wpr, mpr, lv8, tphi, kind })
     }
 
@@ -152,12 +184,42 @@ pub struct HostExpert {
 }
 
 impl HostExpert {
+    /// X5c: move the six device parts to `base` (page-locked), laid out as the GPU staging slot: each part 256-byte
+    /// aligned in the order g, u, d (words / codes, then aux / scales). 6-bit codes are read up to 32 bytes past their
+    /// end (AVX2 unpack): the next part follows within the block.
+    ///
+    /// # Safety
+    /// `base` must be 256-byte aligned with room for the slot and outlive the expert.
+    pub unsafe fn pin_into(&mut self, base: *mut u8) {
+        let al = |b: usize| (b + 255) & !255;
+        let mut p = base;
+        for m in [&mut self.g, &mut self.u, &mut self.d] {
+            let [a, b] = m.dev_parts();
+            unsafe {
+                match m {
+                    HostMat::Nra(x) => {
+                        x.words.pin_to(p);
+                        x.aux.pin_to(p.add(al(a)));
+                    }
+                    HostMat::Q6(x) => {
+                        // codes without the host padding (the slot's next part is readable)
+                        let mut c = HBuf::Own(x.codes[..a].to_vec());
+                        c.pin_to(p);
+                        x.codes = c;
+                        x.scales16.pin_to(p.add(al(a)));
+                    }
+                }
+                p = p.add(al(a) + al(b));
+            }
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.g.bytes() + self.u.bytes() + self.d.bytes()
     }
 }
 
-/// Q6d (2026-12-14): an expert matrix: NRA or symmetric 6-bit, groups of 128.
+/// Q6d (2026-12-14): an expert matrix: NRA or symmetric 6-bit, groups of 128 (Q3, 2026-12-15: or 5-bit).
 pub enum HostMat {
     Nra(HostNra),
     Q6(HostQ6),
@@ -180,6 +242,27 @@ impl HostMat {
         match self { HostMat::Nra(m) => Some(m), HostMat::Q6(_) => None }
     }
 
+    /// X5c: byte sizes of the two device parts (NRA: words, aux; 6-bit: codes, f16 scales).
+    pub fn dev_parts(&self) -> [usize; 2] {
+        match self {
+            HostMat::Nra(m) => [m.words_bytes().len(), m.aux_bytes().len()],
+            HostMat::Q6(m) => [m.code_bytes(), m.n * (m.k / 128) * 2],
+        }
+    }
+
+    /// X5c: format bits as the device expert table stores them (3 / 4 NRA, 5 / 6 = symmetric 5- / 6-bit g128).
+    pub fn dev_bits(&self) -> u8 {
+        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => m.bits }
+    }
+
+    /// X5c: the two device parts' bytes (see dev_parts).
+    pub fn dev_bytes(&self) -> [&[u8]; 2] {
+        match self {
+            HostMat::Nra(m) => [m.words_bytes(), m.aux_bytes()],
+            HostMat::Q6(m) => [m.dev_codes(), m.dev_scales()],
+        }
+    }
+
     /// The input a (k values) quantized for this matrix: NRA with its column scale and code order, 6-bit in natural
     /// order.
     fn quant_act(&self, a: &[f32], q: &mut [i8], s: &mut [f32]) {
@@ -194,22 +277,27 @@ impl HostMat {
     }
 }
 
-/// Symmetric 6-bit matrix, groups of 128 (FORMAT_SPEC 4.5.1: codes q + 32 packed 4 per 3 bytes little-endian, code e
-/// of a 16-code unit at bit 6e; then f16 scales [n][k / 128]).
+/// Symmetric 6-bit matrix, groups of 128 (FORMAT_SPEC 4.5.2: codes q + 32 packed 4 per 3 bytes little-endian, code e
+/// of a 16-code unit at bit 6e; then f16 scales [n][k / 128]). Q3 (2026-12-15): or 5-bit (bits = 5: per 32-block
+/// 16 bytes of low nibbles, codes j and j + 16 in byte j, then a little-endian u32 of high bits; codes q + 16).
 pub struct HostQ6 {
-    /// n * k * 3 / 4 bytes + 32 bytes of padding (the AVX2 unpack reads 16 bytes from byte 12 of each block)
-    codes: Vec<u8>,
+    /// n * k * bits / 8 bytes + 32 bytes of padding (the 6-bit AVX2 unpack reads 16 bytes from byte 12 of each block)
+    codes: HBuf<u8>,
     scales: Vec<f32>,
+    /// X5c: the file's f16 scales, for staging the matrix to the GPU
+    scales16: HBuf<u8>,
     pub n: usize,
     pub k: usize,
+    /// 5 or 6
+    pub bits: u8,
 }
 
 impl HostQ6 {
-    pub fn new(payload: &[u8], n: usize, k: usize) -> Result<HostQ6, String> {
-        let cb = n * k / 4 * 3;
+    pub fn new(payload: &[u8], n: usize, k: usize, bits: u8) -> Result<HostQ6, String> {
+        let cb = n * k * bits as usize / 8;
         let ng = n * (k / 128);
-        if k % 128 != 0 || payload.len() != cb + ng * 2 {
-            return Err(format!("host 6-bit matrix: [{n}, {k}] needs k % 128 == 0 and {} payload bytes, got {}",
+        if !(bits == 5 || bits == 6) || k % 128 != 0 || payload.len() != cb + ng * 2 {
+            return Err(format!("host {bits}-bit matrix: [{n}, {k}] needs k % 128 == 0 and {} payload bytes, got {}",
                                cb + ng * 2, payload.len()));
         }
         let mut codes = Vec::with_capacity(cb + 32);
@@ -218,13 +306,37 @@ impl HostQ6 {
         let scales: Vec<f32> = payload[cb..].chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
         keep_resident(codes.as_ptr(), codes.len());
         keep_resident(scales.as_ptr().cast(), scales.len() * 4);
-        Ok(HostQ6 { codes, scales, n, k })
+        Ok(HostQ6 { codes: HBuf::Own(codes), scales, scales16: HBuf::Own(payload[cb..].to_vec()), n, k, bits })
     }
 
-    /// The 32 codes (q - 32) of block b of row i.
+    /// Code bytes of the matrix (n * k * bits / 8).
+    pub fn code_bytes(&self) -> usize {
+        self.n * self.k * self.bits as usize / 8
+    }
+
+    /// X5c: the device layout's codes (code_bytes, without the host padding).
+    pub fn dev_codes(&self) -> &[u8] {
+        &self.codes[..self.code_bytes()]
+    }
+
+    /// X5c: the device layout's scales (f16, one per row and 128 columns, as in the file).
+    pub fn dev_scales(&self) -> &[u8] {
+        &self.scales16
+    }
+
+    /// The 32 codes (q - 32, 5-bit: q - 16) of block b of row i.
     fn block_scalar(&self, i: usize, b: usize) -> [i8; 32] {
-        let base = (i * self.k + b * 32) / 4 * 3;
         let mut out = [0i8; 32];
+        if self.bits == 5 {
+            let p = (i * self.k + b * 32) / 32 * 20;
+            let c = &self.codes[p..p + 20];
+            let hi = u32::from_le_bytes([c[16], c[17], c[18], c[19]]);
+            for (j, d) in out.iter_mut().enumerate() {
+                *d = (((c[j % 16] >> (4 * (j / 16))) & 15) | (((hi >> j) & 1) as u8) << 4) as i8 - 16;
+            }
+            return out;
+        }
+        let base = (i * self.k + b * 32) / 4 * 3;
         for (m, o) in out.chunks_exact_mut(4).enumerate() {
             let p = base + 3 * m;
             let v = u32::from(self.codes[p]) | u32::from(self.codes[p + 1]) << 8 | u32::from(self.codes[p + 2]) << 16;
@@ -239,7 +351,9 @@ impl HostQ6 {
         #[cfg(target_arch = "x86_64")]
         if simd() {
             // SAFETY: AVX2 checked at run time (simd()); codes are padded for the 16-byte loads
-            unsafe { q6_rows_tile_avx2(self, r0, r1, xs, y) };
+            unsafe {
+                if self.bits == 5 { q5_rows_tile_avx2(self, r0, r1, xs, y) } else { q6_rows_tile_avx2(self, r0, r1, xs, y) }
+            };
             return;
         }
         let (w, kb, gpr) = (r1 - r0, self.k / 32, self.k / 128);
@@ -281,6 +395,44 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
                 _mm256_or_si256(_mm256_and_si256(d, m0), _mm256_and_si256(_mm256_slli_epi32::<2>(d), m1)),
                 _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32::<4>(d), m2), _mm256_and_si256(_mm256_slli_epi32::<6>(d), m3)));
             let wv = _mm256_sub_epi8(c, c32);
+            let wa = _mm256_sign_epi8(wv, wv);
+            let ws = *m.scales.get_unchecked(i * gpr + b / 4);
+            for (j, (q, s)) in xs.iter().enumerate() {
+                let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
+                let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
+                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
+                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
+                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+            }
+        }
+        for j in 0..xs.len() {
+            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        }
+    }
+}
+
+/// Q3: 5-bit rows (bits == 5), as q6_rows_tile_avx2: low nibbles from 16 bytes, high bits from the block's u32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / 128);
+    let nib = _mm_set1_epi8(15);
+    // high bit j -> byte j: broadcast the u32, byte j takes byte j / 8 of it, then test bit j % 8
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let (c16, ones) = (_mm256_set1_epi8(16), _mm256_set1_epi16(1));
+    for i in r0..r1 {
+        let mut acc = [0f32; TILE];
+        for b in 0..kb {
+            let p = m.codes.as_ptr().add((i * m.k + b * 32) / 32 * 20);
+            let v = _mm_loadu_si128(p.cast());
+            let lo = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(v), nib), _mm_and_si128(v, nib));
+            let hb = (p.add(16) as *const u32).read_unaligned();
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(hb as i32), spread);
+            let hi = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bytes, bitm), bitm), c16);
+            let wv = _mm256_sub_epi8(_mm256_or_si256(lo, hi), c16);
             let wa = _mm256_sign_epi8(wv, wv);
             let ws = *m.scales.get_unchecked(i * gpr + b / 4);
             for (j, (q, s)) in xs.iter().enumerate() {
@@ -341,7 +493,7 @@ struct MemStatus {
 }
 
 /// Bytes of physical memory available now (None when unknown).
-fn avail_phys() -> Option<u64> {
+pub fn avail_phys() -> Option<u64> {
     #[cfg(windows)]
     {
         let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0,
@@ -1203,6 +1355,32 @@ mod tests {
     }
 
     /// Symmetric 6-bit g128 payload of w [n][k] (as the file format) and its dequantized values.
+    fn q5_payload(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let mut codes = vec![0u8; n * k / 8 * 5];
+        let mut scales = Vec::new();
+        let mut deq = vec![0f32; n * k];
+        for i in 0..n {
+            for g in 0..k / 128 {
+                let v = &w[i * k + g * 128..i * k + g * 128 + 128];
+                let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
+                let sh = half::f16::from_f32(amax / 15.0);
+                let s = sh.to_f32();
+                scales.extend_from_slice(&sh.to_le_bytes());
+                for (j, &a) in v.iter().enumerate() {
+                    let q = if s > 0.0 { (a / s).round().clamp(-16.0, 15.0) as i32 } else { 0 };
+                    let idx = i * k + g * 128 + j;
+                    deq[idx] = q as f32 * s;
+                    let (blk, e) = (idx / 32 * 20, idx % 32);
+                    let c = (q + 16) as u8;
+                    codes[blk + e % 16] |= (c & 15) << (4 * (e / 16));
+                    codes[blk + 16 + e / 8] |= (c >> 4) << (e % 8);
+                }
+            }
+        }
+        codes.extend_from_slice(&scales);
+        (codes, deq)
+    }
+
     fn q6_payload(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
         let mut codes = vec![0u8; n * k / 4 * 3];
         let mut scales = Vec::new();
@@ -1234,10 +1412,19 @@ mod tests {
 
     #[test]
     fn q6_rows_match_dense() {
+        q_rows_match_dense(6);
+    }
+
+    #[test]
+    fn q5_rows_match_dense() {
+        q_rows_match_dense(5);
+    }
+
+    fn q_rows_match_dense(bits: u8) {
         let (n, k) = (40, 384);
         let w = matrix(n, k, 5);
-        let (payload, deq) = q6_payload(&w, n, k);
-        let m = HostQ6::new(&payload, n, k).unwrap();
+        let (payload, deq) = if bits == 5 { q5_payload(&w, n, k) } else { q6_payload(&w, n, k) };
+        let m = HostQ6::new(&payload, n, k, bits).unwrap();
         for i in [0, 7, 39] {
             for b in [0, 5, 11] {
                 let c = m.block_scalar(i, b);
@@ -1255,7 +1442,22 @@ mod tests {
         }
         let xs: Vec<(&[i8], &[f32])> = (0..3).map(|t| (&q[t * k..(t + 1) * k], &sc[t * k / 32..(t + 1) * k / 32])).collect();
         let mut y = vec![0f32; 3 * n];
+        // the scalar path gives the same sums as the SIMD one
+        let mut y0 = vec![0f32; 3 * n];
+        for i in 0..n {
+            for b in 0..k / 32 {
+                let c = m.block_scalar(i, b);
+                let ws = m.scales[i * (k / 128) + b / 4];
+                for (t, (qq, ss)) in xs.iter().enumerate() {
+                    let isum: i32 = c.iter().zip(&qq[b * 32..b * 32 + 32]).map(|(&a, &v)| i32::from(a) * i32::from(v)).sum();
+                    y0[t * n + i] += ws * ss[b] * isum as f32;
+                }
+            }
+        }
         HostMat::Q6(m).rows_tile(0, n, &xs, &mut y);
+        for (a, b) in y.iter().zip(&y0) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "simd {a} vs scalar {b}");
+        }
         for t in 0..3 {
             for i in 0..n {
                 let r: f32 = (0..k).map(|j| deq[i * k + j] * x[t * k + j]).sum();

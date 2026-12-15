@@ -48,7 +48,7 @@ impl QuantParams {
         if b[0] != QUANT_PARAMS_VERSION {
             return Err(bad(format!("unknown params version {}", b[0])));
         }
-        if b[1] != 4 && b[1] != 6 && b[1] != 8 {
+        if b[1] != 4 && b[1] != 5 && b[1] != 6 && b[1] != 8 {
             return Err(bad(format!("unsupported bit width {}", b[1])));
         }
         if b[2] > 1 {
@@ -80,9 +80,13 @@ impl QuantParams {
         if self.bits == 6 && (!self.symmetric || group % 16 != 0) {
             return Err(bad(format!("6-bit quantization is symmetric with groups of a multiple of 16, got {group}")));
         }
+        // Q3 (2026-12-15): 5-bit symmetric, 20 bytes per 32 codes (low nibbles, then a u32 of high bits)
+        if self.bits == 5 && (!self.symmetric || group % 32 != 0) {
+            return Err(bad(format!("5-bit quantization is symmetric with groups of a multiple of 32, got {group}")));
+        }
         let groups_per_row = cols / group;
         let numel = rows.checked_mul(cols).ok_or_else(|| bad("shape overflow".into()))?;
-        let q_bytes = match self.bits { 8 => numel, 6 => numel / 4 * 3, _ => numel / 2 };
+        let q_bytes = match self.bits { 8 => numel, 6 => numel / 4 * 3, 5 => numel / 8 * 5, _ => numel / 2 };
         let n_groups = rows * groups_per_row;
         let scale_bytes = n_groups * 2;
         let min_bytes = if self.symmetric { 0 } else { n_groups * 2 };

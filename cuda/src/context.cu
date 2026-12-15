@@ -51,6 +51,12 @@ void atse_cuda_ctx_destroy(atse_cuda_ctx* ctx) {
     atse::cuda::DeviceLock dl(atse::cuda::device_mutex());
     cudaSetDevice(ctx->device);
     cudaStreamSynchronize(ctx->stream);
+    if (ctx->side) {
+        cudaStreamSynchronize(ctx->side);
+        cudaEventDestroy(ctx->side_ev_main);
+        cudaEventDestroy(ctx->side_ev_done);
+        cudaStreamDestroy(ctx->side);
+    }
     delete ctx->pool;
     cublasDestroy(ctx->cublas);
     if (ctx->cublas_ws) cudaFree(ctx->cublas_ws);
@@ -131,6 +137,28 @@ atse_cuda_status atse_cuda_host_free_pinned(void* ptr) {
 atse_cuda_status atse_cuda_memcpy_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes) {
     ATSE_ENTER(ctx);
     ATSE_CUDA_TRY(cudaMemcpyAsync(dptr<void>(dst), src, bytes, cudaMemcpyHostToDevice, ctx->stream));
+    return ATSE_CUDA_OK;
+}
+
+// X5c: copy on the side stream after the context stream's work enqueued so far (the destination may still be read by
+// it); atse_cuda_side_join makes the context stream wait for the copies. `src` should be pinned (else no overlap).
+atse_cuda_status atse_cuda_side_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes) {
+    ATSE_ENTER(ctx);
+    if (!ctx->side) {
+        ATSE_CUDA_TRY(cudaStreamCreateWithFlags(&ctx->side, cudaStreamNonBlocking));
+        ATSE_CUDA_TRY(cudaEventCreateWithFlags(&ctx->side_ev_main, cudaEventDisableTiming));
+        ATSE_CUDA_TRY(cudaEventCreateWithFlags(&ctx->side_ev_done, cudaEventDisableTiming));
+    }
+    ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_main, ctx->stream));
+    ATSE_CUDA_TRY(cudaStreamWaitEvent(ctx->side, ctx->side_ev_main, 0));
+    ATSE_CUDA_TRY(cudaMemcpyAsync(dptr<void>(dst), src, bytes, cudaMemcpyHostToDevice, ctx->side));
+    ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_done, ctx->side));
+    return ATSE_CUDA_OK;
+}
+
+atse_cuda_status atse_cuda_side_join(atse_cuda_ctx* ctx) {
+    ATSE_ENTER(ctx);
+    if (ctx->side) ATSE_CUDA_TRY(cudaStreamWaitEvent(ctx->stream, ctx->side_ev_done, 0));
     return ATSE_CUDA_OK;
 }
 

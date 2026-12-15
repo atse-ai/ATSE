@@ -3670,17 +3670,43 @@ __device__ __forceinline__ int q6_dot32(const uint32_t* __restrict__ c6, int4 xa
     return __dp4a(q6_four(b2 >> 8), xb.w, isum);
 }
 
+// Q3 (2026-12-15): 5-bit codes (FORMAT_SPEC 4.5.2): per 32-block 5 words, words 0-3 low nibbles (byte j of the 16:
+// codes j and j + 16), word 4 the high bits (bit j = code j's). 4 codes as int8 (code - 16): nibbles | high bit << 4
+__device__ __forceinline__ int q5_four(uint32_t nib, uint32_t h4) {
+    const uint32_t hb = ((h4 & 1u) << 4) | ((h4 & 2u) << 11) | ((h4 & 4u) << 18) | ((h4 & 8u) << 25);
+    return (int)__vsub4((nib & 0x0F0F0F0Fu) | hb, 0x10101010u);
+}
+
+// the 8 int8x4 words of one 5-bit 32-block (codes 0-15 in w[0..3], 16-31 in w[4..7])
+__device__ __forceinline__ void q5_w32(const uint32_t* __restrict__ c5, int w[8]) {
+    const uint32_t a0 = __ldg(c5), a1 = __ldg(c5 + 1), a2 = __ldg(c5 + 2), a3 = __ldg(c5 + 3), h = __ldg(c5 + 4);
+    w[0] = q5_four(a0, h); w[1] = q5_four(a1, h >> 4); w[2] = q5_four(a2, h >> 8); w[3] = q5_four(a3, h >> 12);
+    w[4] = q5_four(a0 >> 4, h >> 16); w[5] = q5_four(a1 >> 4, h >> 20); w[6] = q5_four(a2 >> 4, h >> 24);
+    w[7] = q5_four(a3 >> 4, h >> 28);
+}
+
+__device__ __forceinline__ int q5_dot32(const uint32_t* __restrict__ c5, int4 xa, int4 xb) {
+    int w[8];
+    q5_w32(c5, w);
+    int isum = __dp4a(w[0], xa.x, 0);
+    isum = __dp4a(w[1], xa.y, isum); isum = __dp4a(w[2], xa.z, isum); isum = __dp4a(w[3], xa.w, isum);
+    isum = __dp4a(w[4], xb.x, isum); isum = __dp4a(w[5], xb.y, isum); isum = __dp4a(w[6], xb.z, isum);
+    return __dp4a(w[7], xb.w, isum);
+}
+
 // rows [0, rows) of a 6-bit g128 matrix [rows][K] times the int8 input (xq, sx per 32-block); one warp per row
 __device__ __forceinline__ void q6_rows_body(const uint32_t* __restrict__ codes, const __half* __restrict__ sc,
                                              int rows, int K, const int8_t* __restrict__ xq,
-                                             const float* __restrict__ sx, float* __restrict__ y, int blk) {
+                                             const float* __restrict__ sx, float* __restrict__ y, int blk,
+                                             bool five = false) {
     const int lane = threadIdx.x & 31, i = blk * (blockDim.x / 32) + threadIdx.x / 32;
     if (i >= rows) return;
     float acc = 0.f;
     for (int b = lane; b < K / 32; b += 32) {
         const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32));
         const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + (size_t)b * 32 + 16));
-        const int isum = q6_dot32(codes + ((size_t)i * K + b * 32) * 3 / 16, xa, xb);
+        const int isum = five ? q5_dot32(codes + ((size_t)i * K + b * 32) * 5 / 32, xa, xb)
+                              : q6_dot32(codes + ((size_t)i * K + b * 32) * 3 / 16, xa, xb);
         acc += __half2float(sc[(size_t)i * (K / 128) + (b >> 2)]) * __ldg(sx + b) * (float)isum;
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
@@ -3835,7 +3861,7 @@ __global__ void __launch_bounds__(128) k_moe_xq(const float* __restrict__ x, con
     if (ex.bits == 0) return;                               // X5: cold expert (system RAM, run by the CPU)
     const float* cg = reinterpret_cast<const float*>(ex.ga) + I;   // aux = r[rows = I], c[cols = H], ...
     const float* cu = reinterpret_cast<const float*>(ex.ua) + I;
-    const bool q6 = moe_gu_bits(ex.bits) == 6;              // Q6d: no column scale
+    const bool q6 = moe_gu_bits(ex.bits) >= 5;              // Q6d / Q3: 6- or 5-bit, no column scale
     const float* xr = x + (size_t)tok * H;
     const size_t P = (size_t)H + H / 8;
     int8_t* base = xq + (size_t)slot * 2 * P;
@@ -3863,10 +3889,10 @@ __global__ void __launch_bounds__(128) k_moe_gu(const MoeExp* __restrict__ tab, 
     const size_t P = (size_t)H + H / 8;
     const int8_t* q = xq + (size_t)slot * 2 * P + part * P;
     float* yo = gu + (size_t)slot * 2 * I + part * I;
-    if (bits == 6) {                                        // Q6d: 6-bit gate / up
+    if (bits >= 5) {                                        // Q6d / Q3: 6- or 5-bit gate / up
         q6_rows_body(reinterpret_cast<const uint32_t*>(part ? ex.uw : ex.gw),
                      reinterpret_cast<const __half*>(part ? ex.ua : ex.ga), I, H, q,
-                     reinterpret_cast<const float*>(q + H), yo, blk);
+                     reinterpret_cast<const float*>(q + H), yo, blk, bits == 5);
         return;
     }
     const NraView v = nra_view_d(part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, bits, group);
@@ -3881,7 +3907,7 @@ __global__ void __launch_bounds__(128) k_moe_act(const float* __restrict__ gu, c
     const int slot = blockIdx.x;
     if (tab[idx[slot]].bits == 0) return;                   // X5: cold expert
     // down aux: r[H], c[I], ... (NRA); a 6-bit down matrix has no column scale
-    const bool q6 = moe_down_bits(tab[idx[slot]].bits) == 6;
+    const bool q6 = moe_down_bits(tab[idx[slot]].bits) >= 5;
     const float* cd = reinterpret_cast<const float*>(tab[idx[slot]].da) + H;
     const float wt = __ldg(w + slot);
     const float* g = gu + (size_t)slot * 2 * I;
@@ -3920,8 +3946,8 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
             continue;
         }
         const int dbits = moe_down_bits(ex.bits);
-        if (dbits == 6) {                                   // Q6d: no level / mod tables
-            if (lane == 0) { s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = 6; }
+        if (dbits >= 5) {                                   // Q6d / Q3: no level / mod tables
+            if (lane == 0) { s_dw[j] = ex.dw; s_da[j] = ex.da; s_bits[j] = dbits; }
             continue;
         }
         const float* atbl = reinterpret_cast<const float*>(ex.da) + H + I;
@@ -3953,8 +3979,10 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
         const int4 xa = __ldg(reinterpret_cast<const int4*>(hb + bb * 32));
         const int4 xb = __ldg(reinterpret_cast<const int4*>(hb + bb * 32 + 16));
         const float s = __ldg(reinterpret_cast<const float*>(hb + I) + bb);
-        if (s_bits[j] == 6) {                               // Q6d: 6-bit down row, 24 bytes per 32-block
-            const int isum = q6_dot32(reinterpret_cast<const uint32_t*>(s_dw[j]) + ((size_t)i * I + bb * 32) * 3 / 16, xa, xb);
+        if (s_bits[j] >= 5) {                               // Q6d / Q3: 6-bit (24 bytes) or 5-bit (20) per 32-block
+            const uint32_t* cw = reinterpret_cast<const uint32_t*>(s_dw[j]);
+            const int isum = s_bits[j] == 5 ? q5_dot32(cw + ((size_t)i * I + bb * 32) * 5 / 32, xa, xb)
+                                            : q6_dot32(cw + ((size_t)i * I + bb * 32) * 3 / 16, xa, xb);
             const __half* sc6 = reinterpret_cast<const __half*>(s_da[j]);
             acc += __half2float(sc6[(size_t)i * (I / 128) + (bb >> 2)]) * s * (float)isum;
             continue;
@@ -3998,6 +4026,214 @@ __global__ void __launch_bounds__(128) k_moe_down(const MoeExp* __restrict__ tab
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// X3 (2026-12-14): prompt chunks. Slots (token x top-k pick) are grouped by expert (counting sort) into tiles of up
+// to MOE_TILE slots of one expert; the tiled kernels decode each 32-weight block once per tile and use it for every
+// slot of the tile (the per-slot kernels above re-read the expert's weights for every slot). Down outputs go per slot
+// to ys (the xq / gu scratch, free by then) and are summed per token in slot order: deterministic.
+constexpr int MOE_TILE = 8;
+// X6: steps of at least this many tokens take the tiled kernels (ATSE_MOE_TILED_MIN_T, default 17: prompt chunks)
+static int moe_tiled_min_t() {
+    static const int v = [] { const char* e = getenv("ATSE_MOE_TILED_MIN_T"); int x = e ? atoi(e) : 0; return x > 0 ? x : 17; }();
+    return v;
+}
+constexpr int MOE_SORT_MAX_E = 1024;   // expert ids < 1024 (as k_moe_route)
+
+// ATSE_MOE_TILED=0: prompt chunks take the per-slot kernels (A/B checks)
+static bool moe_tiled_off() {
+    static const bool off = [] { const char* e = getenv("ATSE_MOE_TILED"); return e && e[0] == '0'; }();
+    return off;
+}
+
+// tiles[q] = (expert, first index into perm, slots); cold experts (bits 0) are left out
+__global__ void __launch_bounds__(1024) k_moe_sort(const int* __restrict__ idx, const MoeExp* __restrict__ tab,
+                                                   int s, int E, int* __restrict__ perm, int4* __restrict__ tiles,
+                                                   int* __restrict__ ntiles) {
+    __shared__ int cnt[MOE_SORT_MAX_E], off[MOE_SORT_MAX_E], toff[MOE_SORT_MAX_E];
+    for (int e = threadIdx.x; e < E; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < s; i += blockDim.x) {
+        const int e = idx[i];
+        if (tab[e].bits != 0) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int o = 0, q = 0;
+        for (int e = 0; e < E; ++e) {
+            off[e] = o; toff[e] = q;
+            o += cnt[e];
+            q += (cnt[e] + MOE_TILE - 1) / MOE_TILE;
+        }
+        *ntiles = q;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const int n = cnt[e];
+        for (int q = 0; q * MOE_TILE < n; ++q)
+            tiles[toff[e] + q] = make_int4(e, off[e] + q * MOE_TILE, min(MOE_TILE, n - q * MOE_TILE), 0);
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < E; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < s; i += blockDim.x) {
+        const int e = idx[i];
+        if (tab[e].bits != 0) perm[off[e] + atomicAdd(&cnt[e], 1)] = i;
+    }
+}
+
+// The level table of an NRA matrix (aux = r[rows], c[cols], levels, modifiers), as in q8_body_b4 / q8_body_b3:
+// int8 levels packed in t[0..3] (b3: t[0..1]), t_phi, the 16 group modifiers in mt (shared).
+__device__ __forceinline__ void moe_tables(const float* atbl, int bits, bool ssfg, uint32_t t[4], float& tphi,
+                                           float* mt) {
+    const int tl = threadIdx.x & 31, nlev = 1 << bits;
+    const float lv = tl < nlev ? __ldg(atbl + tl) : 0.f;
+    float tmax = fabsf(lv);
+    for (int o = 16; o > 0; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
+    tphi = tmax / 127.f;
+    const int q8l = tl < nlev && tphi > 0.f ? __float2int_rn(lv / tphi) : 0;
+    uint32_t pk = (uint32_t)(uint8_t)(int8_t)q8l << (8 * (tl & 3));
+    pk |= __shfl_xor_sync(0xffffffff, pk, 1);
+    pk |= __shfl_xor_sync(0xffffffff, pk, 2);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) t[w] = __shfl_sync(0xffffffff, pk, 4 * w);
+    if (threadIdx.x < 16) mt[threadIdx.x] = ssfg ? __ldg(atbl + nlev + threadIdx.x) : 1.f;
+}
+
+// 32 weights of block b of a row as 8 int8x4 words: NRA b4 / b3 through the level table, or 6-bit codes
+__device__ __forceinline__ void moe_w32(int bits, const uint32_t* __restrict__ row, int b, const uint32_t t[4],
+                                        int w[8]) {
+    if (bits == 4) {
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(row + b * 4));
+        w[0] = lut16(q.x, t[0], t[1], t[2], t[3]); w[1] = lut16(q.x >> 16, t[0], t[1], t[2], t[3]);
+        w[2] = lut16(q.y, t[0], t[1], t[2], t[3]); w[3] = lut16(q.y >> 16, t[0], t[1], t[2], t[3]);
+        w[4] = lut16(q.z, t[0], t[1], t[2], t[3]); w[5] = lut16(q.z >> 16, t[0], t[1], t[2], t[3]);
+        w[6] = lut16(q.w, t[0], t[1], t[2], t[3]); w[7] = lut16(q.w >> 16, t[0], t[1], t[2], t[3]);
+    } else if (bits == 3) {
+        const uint32_t ww[3] = {__ldg(row + 3 * b), __ldg(row + 3 * b + 1), __ldg(row + 3 * b + 2)};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {                      // as b3_dot32: 8 codes = 24 bits at bit 24 e
+            const int bit = 24 * e, wi = bit >> 5, off = bit & 31;
+            const uint64_t win = ((uint64_t)ww[wi] | (wi + 1 < 3 ? (uint64_t)ww[wi + 1 < 3 ? wi + 1 : 2] << 32 : 0ull)) >> off;
+            const uint32_t c = (uint32_t)win;
+            w[2 * e] = (int)__byte_perm(t[0], t[1], b3_spread(c & 0xFFFu));
+            w[2 * e + 1] = (int)__byte_perm(t[0], t[1], b3_spread((c >> 12) & 0xFFFu));
+        }
+    } else if (bits == 5) {                                // Q3: 5-bit, 5 words per 32-block
+        q5_w32(row + b * 5, w);
+    } else {                                               // 6-bit: 6 words per 32-block
+        const uint32_t* c6 = row + b * 6;
+        const uint32_t a0 = __ldg(c6), a1 = __ldg(c6 + 1), a2 = __ldg(c6 + 2);
+        const uint32_t b0 = __ldg(c6 + 3), b1 = __ldg(c6 + 4), b2 = __ldg(c6 + 5);
+        w[0] = q6_four(a0); w[1] = q6_four((a0 >> 24) | (a1 << 8)); w[2] = q6_four((a1 >> 16) | (a2 << 16));
+        w[3] = q6_four(a2 >> 8);
+        w[4] = q6_four(b0); w[5] = q6_four((b0 >> 24) | (b1 << 8)); w[6] = q6_four((b1 >> 16) | (b2 << 16));
+        w[7] = q6_four(b2 >> 8);
+    }
+}
+
+__device__ __forceinline__ int moe_dot32(const int w[8], int4 xa, int4 xb) {
+    int i = __dp4a(w[0], xa.x, 0);
+    i = __dp4a(w[1], xa.y, i); i = __dp4a(w[2], xa.z, i); i = __dp4a(w[3], xa.w, i);
+    i = __dp4a(w[4], xb.x, i); i = __dp4a(w[5], xb.y, i); i = __dp4a(w[6], xb.z, i);
+    return __dp4a(w[7], xb.w, i);
+}
+
+// rows [blk * 4, +4) (one per warp) of one matrix [rows][K] of expert tile `td` times its slots' int8 inputs
+// (xin + slot * xstride: K int8 | K/32 f32 scales) -> y[slot * ystride + row]
+__device__ __forceinline__ void moe_tile_rows(int bits, uint64_t wptr, uint64_t aptr, int rows, int K, int kind,
+                                              int group, int gshift, const int* __restrict__ perm, int4 td,
+                                              const int8_t* __restrict__ xin, size_t xstride,
+                                              float* __restrict__ y, size_t ystride, int blk) {
+    __shared__ float mt[16];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool q6 = bits >= 5, ssfg = kind == NRA_SSFG;    // q6: 6- or 5-bit codes + f16 scales
+    uint32_t t[4] = {0, 0, 0, 0};
+    float tphi = 1.f;
+    const float* aux = reinterpret_cast<const float*>(aptr);
+    if (!q6) moe_tables(aux + rows + K, bits, ssfg, t, tphi, mt);
+    __syncthreads();
+    const int i = blk * 4 + warp;
+    if (i >= rows) return;
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(wptr);
+    const int wpr = bits == 6 ? K * 3 / 16 : bits == 5 ? K * 5 / 32 : (bits == 4 ? K / 8 : K * 3 / 32);
+    const uint32_t* row = words + (size_t)i * wpr;
+    const int mpr = ssfg ? ((K / group) * 4 + 31) / 32 : 0;
+    const uint32_t* modp = words + (size_t)rows * wpr + (size_t)i * mpr;
+    const __half* sc6 = reinterpret_cast<const __half*>(aptr);
+    const int n = td.z;
+    int sl[MOE_TILE];
+#pragma unroll
+    for (int j = 0; j < MOE_TILE; ++j) sl[j] = j < n ? __ldg(perm + td.y + j) : 0;
+    float acc[MOE_TILE];
+#pragma unroll
+    for (int j = 0; j < MOE_TILE; ++j) acc[j] = 0.f;
+    for (int b = lane; b < K / 32; b += 32) {
+        int w[8];
+        moe_w32(bits, row, b, t, w);
+        float f;
+        if (q6) f = __half2float(sc6[(size_t)i * (K / 128) + (b >> 2)]);
+        else f = ssfg ? mt[getbits(modp, gshift >= 0 ? (b >> gshift) : (b * 32) / group, 4)] : 1.f;
+#pragma unroll
+        for (int j = 0; j < MOE_TILE; ++j) {
+            if (j < n) {
+                const int8_t* xq = xin + (size_t)sl[j] * xstride;
+                const int4 xa = __ldg(reinterpret_cast<const int4*>(xq + b * 32));
+                const int4 xb = __ldg(reinterpret_cast<const int4*>(xq + b * 32 + 16));
+                acc[j] += f * __ldg(reinterpret_cast<const float*>(xq + K) + b) * (float)moe_dot32(w, xa, xb);
+            }
+        }
+    }
+    const float rf = q6 ? 1.f : __ldg(aux + i) * tphi;
+#pragma unroll
+    for (int j = 0; j < MOE_TILE; ++j) {
+        float a = acc[j];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+        if (lane == 0 && j < n) y[(size_t)sl[j] * ystride + i] = rf * a;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_gu_tiled(const MoeExp* __restrict__ tab, const int* __restrict__ perm,
+                                                      const int4* __restrict__ tiles, const int* __restrict__ ntiles,
+                                                      const int8_t* __restrict__ xq, float* __restrict__ gu, int H,
+                                                      int I, int kind, int group, int gshift) {
+    if ((int)blockIdx.y >= *ntiles) return;
+    const int4 td = tiles[blockIdx.y];
+    const int nb = (I + 3) / 4, part = (int)blockIdx.x >= nb, blk = blockIdx.x - part * nb;
+    const MoeExp ex = tab[td.x];
+    const size_t P = (size_t)H + H / 8;
+    // xq per slot: [gate input | up input], each P bytes; gu per slot: [gate I | up I]
+    moe_tile_rows(moe_gu_bits(ex.bits), part ? ex.uw : ex.gw, part ? ex.ua : ex.ga, I, H, kind, group, gshift, perm,
+                  td, xq + part * P, 2 * P, gu + part * I, 2 * (size_t)I, blk);
+}
+
+__global__ void __launch_bounds__(128) k_moe_down_tiled(const MoeExp* __restrict__ tab, const int* __restrict__ perm,
+                                                        const int4* __restrict__ tiles, const int* __restrict__ ntiles,
+                                                        const int8_t* __restrict__ hq, float* __restrict__ ys, int H,
+                                                        int I, int kind, int group, int gshift) {
+    if ((int)blockIdx.y >= *ntiles) return;
+    const int4 td = tiles[blockIdx.y];
+    const MoeExp ex = tab[td.x];
+    moe_tile_rows(moe_down_bits(ex.bits), ex.dw, ex.da, H, I, kind, group, gshift, perm, td, hq,
+                  (size_t)I + I / 8, ys, (size_t)H, blockIdx.x);
+}
+
+// out[tok] = shared (x gate) + the token's expert outputs in pick order; cold picks (CPU) are left out
+__global__ void __launch_bounds__(256) k_moe_sum(const MoeExp* __restrict__ tab, const int* __restrict__ idx,
+                                                 const float* __restrict__ ys, int k, int H,
+                                                 const float* __restrict__ shared, const float* __restrict__ sg,
+                                                 float* __restrict__ out) {
+    const int tok = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    float acc = 0.f;
+    for (int j = 0; j < k; ++j) {
+        const int sl = tok * k + j;
+        if (tab[idx[sl]].bits != 0) acc += ys[(size_t)sl * H + i];
+    }
+    const size_t oi = (size_t)tok * H + i;
+    if (shared) acc += (sg ? __ldg(sg + tok) : 1.f) * __ldg(shared + oi);
+    out[oi] = acc;
+}
+
 size_t moe_al16(size_t x) { return (x + 15) & ~(size_t)15; }
 
 }  // namespace
@@ -4012,7 +4248,10 @@ int32_t atse_cuda_moe_cold_skip(void) { return 1; }
 int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, int32_t I) {
     if (t <= 0 || k <= 0 || H <= 0 || I <= 0) return -1;
     const size_t s = (size_t)t * k;
-    return (int64_t)(moe_al16(s * 2 * ((size_t)H + H / 8)) + moe_al16(s * 2 * I * 4) + moe_al16(s * ((size_t)I + I / 8)));
+    const size_t base = moe_al16(s * 2 * ((size_t)H + H / 8)) + moe_al16(s * 2 * I * 4) + moe_al16(s * ((size_t)I + I / 8));
+    // X3: prompt chunks also need the sort (perm, tiles, tile count)
+    const size_t sort = t >= moe_tiled_min_t() ? moe_al16(s * 4) + moe_al16((s / MOE_TILE + MOE_SORT_MAX_E) * 16) + 16 : 0;
+    return (int64_t)(base + sort);
 }
 
 atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t, int32_t E,
@@ -4047,6 +4286,25 @@ atse_cuda_status atse_cuda_moe_b4_decode(atse_cuda_ctx* ctx, uint64_t x, uint64_
     int8_t* hq = reinterpret_cast<int8_t*>(gu) + moe_al16(s * 2 * I * 4);
     const MoeExp* tb = dptr<MoeExp>(tab);
     const int* ix = dptr<int>(idx);
+    const size_t xg = moe_al16(s * 2 * ((size_t)H + H / 8)) + moe_al16(s * 2 * I * 4);
+    if (t >= moe_tiled_min_t() && s * H * 4 <= xg && !moe_tiled_off()) {
+        // X3: prompt chunk: slots grouped by expert, tiled kernels, per-token sum
+        int* perm = reinterpret_cast<int*>(hq + moe_al16(s * ((size_t)I + I / 8)));
+        int4* tiles = reinterpret_cast<int4*>(reinterpret_cast<int8_t*>(perm) + moe_al16(s * 4));
+        int* ntiles = reinterpret_cast<int*>(reinterpret_cast<int8_t*>(tiles) + moe_al16((s / MOE_TILE + MOE_SORT_MAX_E) * 16));
+        const unsigned maxt = (unsigned)std::min(s, s / MOE_TILE + MOE_SORT_MAX_E);   // every tile holds >= 1 slot
+        float* ys = reinterpret_cast<float*>(xq);          // xq / gu are free once hq is made
+        k_moe_xq<<<(unsigned)s, 128, 0, ctx->stream>>>(dptr<float>(x), tb, ix, k, H, I, xq);
+        k_moe_sort<<<1, 1024, 0, ctx->stream>>>(ix, tb, (int)s, MOE_SORT_MAX_E, perm, tiles, ntiles);
+        k_moe_gu_tiled<<<dim3((unsigned)(2 * ((I + 3) / 4)), maxt), 128, 0, ctx->stream>>>(tb, perm, tiles, ntiles, xq,
+                                                                                            gu, H, I, kind, group, gshift);
+        k_moe_act<<<(unsigned)s, 128, 0, ctx->stream>>>(gu, tb, ix, dptr<float>(w), H, I, hq);
+        k_moe_down_tiled<<<dim3((unsigned)((H + 3) / 4), maxt), 128, 0, ctx->stream>>>(tb, perm, tiles, ntiles, hq, ys,
+                                                                                       H, I, kind, group, gshift);
+        k_moe_sum<<<dim3((unsigned)((H + 255) / 256), (unsigned)t), 256, 0, ctx->stream>>>(
+            tb, ix, ys, k, H, shared ? dptr<float>(shared) : nullptr, sg ? dptr<float>(sg) : nullptr, dptr<float>(out));
+        return launch_status("moe_b4_decode (tiled)");
+    }
     k_moe_xq<<<(unsigned)s, 128, 0, ctx->stream>>>(dptr<float>(x), tb, ix, k, H, I, xq);
     k_moe_gu<<<dim3((unsigned)(2 * ((I + 3) / 4)), (unsigned)s), 128, 0, ctx->stream>>>(tb, ix, xq, gu, H, I, kind,
                                                                                          group, gshift);

@@ -132,10 +132,17 @@ def cmd_pull(a) -> int:
     m, quant, e = K.find(cat, name, quant)
     if not m.get("published", True):
         raise SystemExit(f"{name}:{quant} is not published yet")
+    need = e.get("min_atse")                           # 0.1.4: files in a newer format (5-bit experts) name the engine
+    if need and K.version_tuple(__version__) < K.version_tuple(need):
+        raise SystemExit(f"{name}:{quant} needs atse {need} or newer (installed: {__version__}); update atse first")
     dst = store.model_path(name, quant)
     print(f"{m['title']} {quant}: {_mib((e.get('bytes') or 0) >> 20)} from huggingface.co/{e['repo']}")
     download.fetch(download.hf_url(e["repo"], e["file"], e.get("revision", "main")), dst, e.get("sha256"),
                    e.get("bytes"))
+    r = e.get("route")                                 # MoE: routing statistics, so the GPU keeps the most-used experts
+    if r:
+        download.fetch(download.hf_url(e["repo"], r["file"], e.get("revision", "main")),
+                       os.path.join(os.path.dirname(dst), "route.json"), r.get("sha256"), r.get("bytes"))
     store.write_meta(name, quant, {"kind": "catalog", "repo": e["repo"], "file": e["file"], "sha256": e.get("sha256"),
                                    "license": m.get("license"), "title": m["title"]})
     print(f"ready: atse-local run {name}:{quant}")

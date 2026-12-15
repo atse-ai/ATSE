@@ -57,6 +57,12 @@ RAM_MARGIN_MIB = 2048     # the OS and the app keep this much system RAM
 VRAM_MARGIN_MIB = 768     # CUDA context, engine workspace and the desktop
 
 
+def version_tuple(v: str) -> tuple:
+    """'0.1.4' -> (0, 1, 4); a suffix after the numbers is ignored ('0.2.0rc1' -> (0, 2, 0))."""
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", v.split("+")[0])[:3])
+
+
 def size_mib(e: dict) -> int:
     return (e.get("bytes") or 0) >> 20 or int(e.get("approx_mib") or 0)
 

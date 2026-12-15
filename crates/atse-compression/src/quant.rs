@@ -90,13 +90,13 @@ fn quant_group(x: &[f32], bits: u8, symmetric: bool, codes: &mut [u8]) -> (f16, 
     let qmax_u = ((1u32 << bits) - 1) as f32; // 255 or 15
     if symmetric {
         let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let levels = match bits { 8 => 127.0, 6 => 31.0, _ => 7.0 };
+        let levels = match bits { 8 => 127.0, 6 => 31.0, 5 => 15.0, _ => 7.0 };
         let s16 = f16::from_f32(amax / levels);
         let s = s16.to_f32();
         let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
         for (c, &v) in codes.iter_mut().zip(x) {
             let q = (v * inv).round().clamp(-levels, levels);
-            *c = match bits { 8 => (q as i8) as u8, 6 => (q as i32 + 32) as u8, _ => (q as i32 + 8) as u8 };
+            *c = match bits { 8 => (q as i8) as u8, 6 => (q as i32 + 32) as u8, 5 => (q as i32 + 16) as u8, _ => (q as i32 + 8) as u8 };
         }
         (s16, f16::ZERO)
     } else {
@@ -120,6 +120,7 @@ fn dequant_code(c: u8, bits: u8, symmetric: bool, s: f32, m: f32) -> f32 {
         (8, true) => (c as i8) as f32 * s,
         (4, true) => (c as i32 - 8) as f32 * s,
         (6, true) => (c as i32 - 32) as f32 * s,
+        (5, true) => (c as i32 - 16) as f32 * s,
         _ => c as f32 * s + m,
     }
 }
@@ -152,7 +153,7 @@ pub fn quantize(dtype: DType, shape: &[u64], raw: &[u8], params: QuantParams) ->
     let (rows, cols, g, gpr) = (layout.rows as usize, layout.cols as usize, layout.group as usize, layout.groups_per_row as usize);
     let bits = params.bits;
     let sym = params.symmetric;
-    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, _ => cols / 2 };
+    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, 5 => cols / 8 * 5, _ => cols / 2 };
     let mut q = vec![0u8; layout.q_bytes as usize];
     let mut scales = vec![f16::ZERO; rows * gpr];
     let mut mins = vec![f16::ZERO; rows * gpr];
@@ -186,6 +187,18 @@ pub fn quantize(dtype: DType, shape: &[u64], raw: &[u8], params: QuantParams) ->
                                 let v = c4[0] as u32 | (c4[1] as u32) << 6 | (c4[2] as u32) << 12 | (c4[3] as u32) << 18;
                                 qrow[(gi * g / 4 + j) * 3..(gi * g / 4 + j) * 3 + 3].copy_from_slice(&v.to_le_bytes()[..3]);
                             }
+                        } else if bits == 5 {
+                            for (j, c32) in codes.as_chunks::<32>().0.iter().enumerate() {
+                                let o = (gi * g / 32 + j) * 20;
+                                let mut hi = 0u32;
+                                for i in 0..16 {
+                                    qrow[o + i] = (c32[i] & 15) | (c32[i + 16] & 15) << 4;
+                                }
+                                for (i, c) in c32.iter().enumerate() {
+                                    hi |= ((*c as u32) >> 4) << i;
+                                }
+                                qrow[o + 16..o + 20].copy_from_slice(&hi.to_le_bytes());
+                            }
                         } else {
                             for (j, pair) in codes.as_chunks::<2>().0.iter().enumerate() {
                                 qrow[gi * g / 2 + j] = pair[0] | (pair[1] << 4);
@@ -217,7 +230,7 @@ pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Res
     }
     let (rows, cols, g, gpr) = (layout.rows as usize, layout.cols as usize, layout.group as usize, layout.groups_per_row as usize);
     let (bits, sym) = (params.bits, params.symmetric);
-    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, _ => cols / 2 };
+    let q_row = match bits { 8 => cols, 6 => cols / 4 * 3, 5 => cols / 8 * 5, _ => cols / 2 };
     let q = &payload[..layout.q_bytes as usize];
     let read_f16 = |b: &[u8], i: usize| f16::from_le_bytes([b[2 * i], b[2 * i + 1]]).to_f32();
     let sbytes = &payload[layout.q_bytes as usize..(layout.q_bytes + layout.scale_bytes) as usize];
@@ -241,6 +254,12 @@ pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Res
                                 6 => {
                                     let b = &qrow[(j / 4) * 3..(j / 4) * 3 + 3];
                                     (((b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16) >> (6 * (j % 4))) & 63) as u8
+                                }
+                                5 => {
+                                    let b = &qrow[(j / 32) * 20..(j / 32) * 20 + 20];
+                                    let i = j % 32;
+                                    let hi = u32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+                                    ((b[i % 16] >> (4 * (i / 16))) & 15) | (((hi >> i) & 1) as u8) << 4
                                 }
                                 _ => (qrow[j / 2] >> ((j & 1) * 4)) & 0x0F,
                             };
@@ -323,6 +342,30 @@ mod tests {
         assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap(), w);
         assert_eq!(qz.error.mse, 0.0);
         assert_eq!(qz.error.cosine, 1.0);
+    }
+
+    #[test]
+    fn five_bit_layout_and_error() {
+        // Q3 (2026-12-15): every code 0..31 at every position of a 32-block reconstructs exactly
+        let shape = [1u64, 128];
+        let w: Vec<f32> = (0..128).map(|i| ((i * 7 + i / 32) % 31) as f32 - 15.0).collect();
+        let p = QuantParams { bits: 5, symmetric: true, group_size: 128 };
+        let qz = quantize(DType::F32, &shape, &from_f32(DType::F32, &w).unwrap(), p).unwrap();
+        assert_eq!(qz.payload.len(), 128 * 5 / 8 + 2);
+        assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap(), w);
+        // error between 4-bit and 6-bit
+        let shape = [64u64, 256];
+        let raw = bf16_bytes(&weights(64 * 256, 3));
+        let rel = |bits| {
+            let p = QuantParams { bits, symmetric: true, group_size: 128 };
+            let qz = quantize(DType::BF16, &shape, &raw, p).unwrap();
+            assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap().len(), 64 * 256);
+            qz.error.rel_l2
+        };
+        let (r4, r5, r6) = (rel(4), rel(5), rel(6));
+        assert!(r6 < r5 && r5 < r4, "{r4} {r5} {r6}");
+        assert!(QuantParams { bits: 5, symmetric: true, group_size: 16 }.layout(&[1, 64]).is_err());
+        assert!(QuantParams { bits: 5, symmetric: false, group_size: 32 }.layout(&[1, 64]).is_err());
     }
 
     #[test]

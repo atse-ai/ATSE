@@ -165,6 +165,11 @@ struct atse_cuda_ctx {
     const float* rope_inv_freq = nullptr;
     int rope_half = 0;
     float rope_mscale = 1.0f;
+    // X5c (2026-12-14): side stream for host-to-device copies that overlap the context stream's work, and its
+    // events (created on first use by atse_cuda_side_h2d)
+    cudaStream_t side = nullptr;
+    cudaEvent_t side_ev_main = nullptr;
+    cudaEvent_t side_ev_done = nullptr;
 };
 
 // Bytes of the per-context cuBLAS workspace.

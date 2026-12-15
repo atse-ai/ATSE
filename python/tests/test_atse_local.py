@@ -240,7 +240,7 @@ def test_plan_recommend_orders_best_first():
     from atse_local import catalog as K
     from atse_local import plan as P
     recs = P.recommend(K.load(), _rep(15500))
-    order = {"gpu": 0, "split": 1, "none": 2}
+    order = {"gpu": 0, "split": 1, "none": 2, "unknown": 3}   # 0.1.3: unknown size last
     assert [order[r["where"]] for r in recs] == sorted(order[r["where"]] for r in recs)
     big = next(r for r in recs if r["model"] == "qwen3.6-35b-a3b")
     assert big["quant"] == "balanced"
@@ -252,3 +252,11 @@ def test_atse_no_args_opens_shell(monkeypatch):
     seen = {}
     monkeypatch.setattr(atse_local.cli, "cmd_shell", lambda a: seen.setdefault("shell", True) and 0)
     assert atse.cli.main([]) == 0 and seen.get("shell")
+
+
+def test_version_tuple_and_min_atse():
+    from atse_local import catalog as K
+    assert K.version_tuple("0.1.4") == (0, 1, 4) and K.version_tuple("0.2.0rc1") == (0, 2, 0)
+    assert K.version_tuple("0.1.10") > K.version_tuple("0.1.9")
+    m, _, e = K.find(K.load(), "qwen3.6-35b-a3b", "quality")
+    assert e.get("min_atse") and K.version_tuple(e["min_atse"]) >= (0, 1, 4)    # 5-bit experts need 0.1.4

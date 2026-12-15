@@ -1229,6 +1229,19 @@ impl Engine {
         .map_err(runtime_err)
     }
 
+    /// KLD check (2026-12-14): append tokens to the current sequence (no reset); returns the last token's logits
+    /// (f32 bytes, vocab values).
+    fn feed_logits<'py>(&self, py: Python<'py>, tokens: Vec<u32>) -> PyResult<Bound<'py, PyBytes>> {
+        let logits = py
+            .detach(|| {
+                let mut e = self.inner.lock().map_err(|_| atse_runtime::RuntimeError::Input("engine lock poisoned".into()))?;
+                e.prefill(&tokens)
+            })
+            .map_err(runtime_err)?;
+        let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Ok(PyBytes::new(py, &bytes))
+    }
+
     /// Track 2: drop the sequence back to `len` tokens (hybrid: 0, the whole sequence, or a snapshot position).
     fn truncate(&self, len: usize) -> PyResult<()> {
         let mut e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
