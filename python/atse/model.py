@@ -252,45 +252,6 @@ def load(path: str | os.PathLike) -> Model:
     return Model(path)
 
 
-def convert(src: str | os.PathLike, dst: str | os.PathLike, *, alignment: int = 4096,
-            block_size: int = 16 << 20, block_hashes: bool = True, include_aux_files: bool = True,
-            max_shard_bytes: int | None = None, codec: str = "raw", zstd_level: int = 3,
-            quant: str | None = None, quant_skip: list[str] | None = None,
-            quant_min_numel: int | None = None, quant_plan: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Convert a ``.safetensors`` file or Hugging Face model directory to ATSE.
-
-    Streams tensor by tensor; embeds config/tokenizer files; records the
-    original SafeTensors headers so :func:`export_safetensors` can reproduce
-    the source byte for byte. With ``max_shard_bytes`` the output is split and
-    a ``<stem>.atse.index.json`` manifest is written next to ``dst``.
-
-    ``codec`` (lossless): ``raw`` (default, zero-copy reads), ``zstd``, ``lz4``,
-    ``shuffle-zstd``, ``auto`` (shuffle-zstd per block when it saves >= 5%),
-    ``exp-rans`` (ATSE-NF Exact: float exponents entropy-coded; best ratio on
-    float weights) or ``auto-exact`` (exp-rans when it saves >= 2%).
-
-    ``quant`` (**lossy**, opt-in): e.g. ``"int8"`` (symmetric, groups of 128),
-    ``"int4"`` (asymmetric, groups of 128), ``"int4-g64"``, ``"int8-channel"``.
-    Only 2-D float weights are quantized; names containing any ``quant_skip``
-    substring (default: embed, lm_head, norm, bias) stay dense, as do tensors
-    with fewer than ``quant_min_numel`` elements (default 65536). Per-tensor
-    error is returned in the report and stored in the file.
-
-    ``quant_plan`` maps tensor names to schemes (e.g. from
-    :func:`atse.optimize.plan_mixed_precision`); when given, exactly those
-    tensors are quantized and ``quant`` is ignored.
-    """
-    return _atse.convert_safetensors(os.fspath(src), os.fspath(dst), alignment, block_size,
-                                     block_hashes, include_aux_files, max_shard_bytes, codec,
-                                     zstd_level, quant, quant_skip, quant_min_numel,
-                                     dict(quant_plan) if quant_plan is not None else None)
-
-
-def export_safetensors(src: str | os.PathLike, out_dir: str | os.PathLike) -> list[str]:
-    """Write an ATSE model back to SafeTensors plus its embedded files."""
-    return _atse.export_safetensors(os.fspath(src), os.fspath(out_dir))
-
-
 class Writer:
     """Context-manager wrapper over the native streaming writer.
 

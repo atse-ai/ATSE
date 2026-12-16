@@ -108,7 +108,8 @@ and the default models folder) override the settings.
   instead of silently spilling to system RAM.
 - **Portable engine (`portable/`):** the same files on AMD, Intel, NVIDIA and Apple GPUs through wgpu (Vulkan, DX12,
   Metal).
-- **Interoperability:** SafeTensors and Hugging Face folders in, byte-identical SafeTensors out; GGUF import / export.
+- **Ready-made models only:** ATSE runs ATSE model files downloaded from the
+  [atse-ai Hugging Face page](https://huggingface.co/atse-ai); there is no converter in this package.
 
 ## Build from source
 
@@ -144,7 +145,6 @@ engine is found.
 |---|---|
 | `crates/atse-core`, `atse-format` | Types; encode / decode / validate of the format |
 | `crates/atse-storage`, `atse-shards` | Writer, memory-mapped reader, verification; multi-file models |
-| `crates/atse-convert` | SafeTensors / Hugging Face folders to and from ATSE |
 | `crates/atse-compression`, `atse-nf` | Lossless codecs, group quantization, exponent-rANS |
 | `crates/atse-nra` | NRA payloads: parse, validate, reconstruct, CPU arithmetic |
 | `crates/atse-memory`, `atse-optimizer` | Memory budgets, VRAM planner, mixed-precision planning |

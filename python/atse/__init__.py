@@ -43,14 +43,12 @@ def _use_bundled_cuda() -> None:
 _use_bundled_cuda()
 
 from . import _atse  # noqa: E402
-from .model import (AtseError, CorruptFileError, Model, ModelInfo, Writer, convert, export_safetensors,
-                    load, save)
+from .model import (AtseError, CorruptFileError, Model, ModelInfo, Writer, load, save)
 
 __version__ = _atse.__version__
 FORMAT_VERSION = _atse.FORMAT_VERSION
 
 __all__ = [
-    "AtseError", "CorruptFileError", "Model", "ModelInfo", "Writer", "convert", "export_safetensors",
-    "load", "save",
+    "AtseError", "CorruptFileError", "Model", "ModelInfo", "Writer", "load", "save",
     "FORMAT_VERSION", "__version__",
 ]

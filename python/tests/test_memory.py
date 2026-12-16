@@ -5,6 +5,7 @@ import pytest
 
 import atse
 from atse import memory
+from tiny_model import write_atse
 
 torch = pytest.importorskip("torch")
 st_torch = pytest.importorskip("safetensors.torch")
@@ -30,7 +31,7 @@ def _toy(tmp_path, layers=4, hidden=64, inter=128, vocab=1000):
     (d / "config.json").write_text(json.dumps({
         "num_attention_heads": 4, "num_key_value_heads": 2, "hidden_size": hidden, "intermediate_size": inter,
         "num_hidden_layers": layers, "vocab_size": vocab, "tie_word_embeddings": True}))
-    atse.convert(d, tmp_path / "m.atse")
+    write_atse(d, tmp_path / "m.atse")
     return atse.load(tmp_path / "m.atse")
 
 

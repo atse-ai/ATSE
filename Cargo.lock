@@ -22,21 +22,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atse-convert"
-version = "0.1.5"
-dependencies = [
- "atse-compression",
- "atse-core",
- "atse-format",
- "atse-shards",
- "atse-storage",
- "memmap2",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "atse-core"
 version = "0.1.5"
 
@@ -111,7 +96,6 @@ name = "atse-python"
 version = "0.1.5"
 dependencies = [
  "atse-compression",
- "atse-convert",
  "atse-core",
  "atse-cuda",
  "atse-format",

@@ -1,7 +1,7 @@
 //! Vector-codebook (VQ) reconstruction on the CPU (FORMAT_SPEC §4.5.3).
 //!
-//! Codes are produced by `atse.quantize_model` (GPTQ-style error feedback
-//! with learned codebooks). This module only decodes
+//! Codes are produced by quantizers outside this repository (GPTQ-style error feedback
+//! with learned codebooks; the ATSE model builds). This module only decodes
 //! them: `x = (Σ_s codebook_s[idx_s][j]) · scale[group]` (one stage for plain VQ).
 
 use atse_core::DType;

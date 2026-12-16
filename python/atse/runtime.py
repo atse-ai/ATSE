@@ -323,7 +323,7 @@ class Generator:
 
         model = load(path)
         if "tokenizer.json" not in model.files():
-            raise ValueError("model has no embedded tokenizer.json (convert from a HF directory)")
+            raise ValueError("model file has no embedded tokenizer.json")
         self.tokenizer = Tokenizer.from_str(model.read_file("tokenizer.json").decode("utf-8"))
         self.engine = best_engine(path, backend=backend, **engine_options)
 

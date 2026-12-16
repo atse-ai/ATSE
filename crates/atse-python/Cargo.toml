@@ -14,7 +14,6 @@ atse-core.workspace = true
 atse-format.workspace = true
 atse-storage.workspace = true
 atse-shards.workspace = true
-atse-convert.workspace = true
 atse-compression.workspace = true
 atse-memory.workspace = true
 atse-runtime.workspace = true

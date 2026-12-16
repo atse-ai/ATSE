@@ -30,11 +30,10 @@ above it, and a thin Python surface on top.
 | 2 | Storage Engine | `crates/atse-storage` | **Implemented & tested**: streaming writer, mmap reader, partial reads, verify. No async I/O or prefetch yet. |
 | 3 | Compression Engine | `crates/atse-compression` | **Implemented & tested**: zstd / lz4 / shuffle-zstd block codecs, adaptive policy, RTN INT8/INT4 group quantization + error metrics |
 | 4 | Shard Manager | `crates/atse-shards` | **Implemented & tested**: JSON manifest, path resolution, unified tensor lookup across shards |
-| – | Converters | `crates/atse-convert` | **Implemented & tested**: SafeTensors / HF directory → ATSE (streaming, sharded output, embedded config/tokenizer), ATSE → SafeTensors byte-identical |
 | 5 | Memory Engine | `crates/atse-memory` | **Implemented & tested**: budgets, LRU/SLRU block cache, loader + prefetch, double-buffered streaming, VRAM placement planner, RAM monitoring |
 | 6 | GPU Backend | `cuda/` + `crates/atse-cuda` | **Implemented & tested**: C ABI v2 (contexts, VRAM pool, pinned memory, cuBLAS BF16 GEMM, transformer ops, INT8/INT4 dequant + fused qgemv); runtime-loaded safe Rust bindings; tested on sm_120 and sm_75 |
 | 7 | Runtime | `crates/atse-runtime` | **Implemented & tested**: native Llama/Mistral/Qwen3 engine on CUDA (BF16/INT8/INT4 weights as stored), sampling, scoring; validated token-for-token against transformers |
-| 8 | Optimizer | `crates/atse-optimizer` + `python/atse/optimize.py` | **Implemented & tested**: budgeted per-tensor scheme selection from measured error (multiple-choice knapsack); measured on Qwen3-0.6B |
+| 8 | Optimizer | `crates/atse-optimizer` | **Implemented & tested**: budgeted per-tensor scheme selection from measured error (multiple-choice knapsack); measured on Qwen3-0.6B |
 | 9 | Python API | `crates/atse-python` (PyO3) + `python/atse` | **Implemented & tested**: load/info/verify/benchmark, zero-copy NumPy/PyTorch views via the buffer protocol, streaming writer, CLI |
 | – | Core types | `crates/atse-core` | Implemented |
 
@@ -46,8 +45,8 @@ each contains only a doc comment stating its phase.
 - `atse-core` depends on nothing.
 - `atse-format` depends only on `atse-core`; it performs **no I/O**. That keeps
   it fuzzable and reusable (e.g. by a future reader over HTTP ranges).
-- Conversion (`atse-convert`) is a separate crate on top of storage + shards;
-  the core engine knows nothing about SafeTensors or Hugging Face.
+- The core engine knows nothing about SafeTensors or Hugging Face: models are built into ATSE files
+  outside this repository and downloaded ready to run.
 - `atse-storage` owns all file I/O. It depends on format, never on
   compression *implementations* (it will call them through a codec trait), and
   never on CUDA.
@@ -82,7 +81,6 @@ See `docs/decisions/` (ADR format). Summary:
 | Location | Why | Invariant |
 |----------|-----|-----------|
 | `atse-storage/src/reader.rs` `map_file` | `memmap2::Mmap::map` | `.atse` files are immutable while open (FORMAT_SPEC §7). Mapping is read-only. |
-| `atse-convert/src/safetensors.rs` `StFile::open` | `Mmap::map` of the *source* SafeTensors file | Source must not be modified during conversion (same contract as the `safetensors` library's mmap loader). Read-only. |
 | `atse-memory/src/sys.rs` `imp::query` (Windows) | `GlobalMemoryStatusEx` FFI | Struct zero-initialized with `dwLength` set as required; the call only writes into it. |
 | `atse-cuda/src/ffi.rs` `Api::load`, `open` | Loading the DLL and resolving C symbols | Symbols declared with the exact C signatures of `atse_cuda.h`; ABI version checked before use. |
 | `atse-cuda/src/lib.rs` (FFI calls, `PinnedBuffer`, `bytemuck_f32`) | Calling the C ABI; pinned host memory | Every launch is preceded by size checks of all device views against the shapes; host buffers outlive synchronous copies; pinned buffers block writes until in-flight copies finish. |

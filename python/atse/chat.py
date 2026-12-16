@@ -20,7 +20,7 @@ How the three controls work:
   cap. When the budget runs out, the engine appends the profile's closing text (``force_close``, ending with
   ``</think>``) inside the same generate call, and the model writes its answer.
 
-The settings come from ``atse_chat.json`` embedded in the model file (``atse convert --chat-profile``) or, without
+The settings come from ``atse_chat.json`` embedded in the model file (written when the model is built) or, without
 one, from :func:`default_profile` (Qwen3 values from the model card for templates with ``enable_thinking``).
 """
 from __future__ import annotations
@@ -232,7 +232,7 @@ class Chat:
         m = load(model)
         files = m.files()
         if "tokenizer.json" not in files:
-            raise ValueError("model has no embedded tokenizer.json (convert from a HF directory)")
+            raise ValueError("model file has no embedded tokenizer.json")
         self.config = _flat_config(m.config())
         self.tokenizer = Tokenizer.from_str(m.read_file("tokenizer.json").decode("utf-8"))
         tcfg = json.loads(m.read_file("tokenizer_config.json")) if "tokenizer_config.json" in files else {}
@@ -567,7 +567,7 @@ class Chat:
 
 def write_profile_dir(src_dir: str | os.PathLike, profile: dict | str | os.PathLike, out_dir: str | os.PathLike) -> str:
     """A staging copy of a HF model directory with ``atse_chat.json`` added (hard links where possible), for
-    :func:`atse.convert` to embed."""
+    the model build to embed."""
     import shutil
 
     if not isinstance(profile, dict):

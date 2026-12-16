@@ -467,96 +467,10 @@ impl Writer {
     }
 }
 
-fn convert_err(e: atse_convert::ConvertError) -> PyErr {
-    use atse_convert::ConvertError as C;
-    match e {
-        C::Storage(s) => to_py(s),
-        C::Io { .. } => PyIOError::new_err(e.to_string()),
-        C::Source { .. } => PyValueError::new_err(e.to_string()),
-        _ => AtseError::new_err(e.to_string()),
-    }
-}
-
-/// Convert a .safetensors file or Hugging Face model directory to ATSE.
-#[pyfunction]
-#[pyo3(signature = (src, dst, alignment = 4096, block_size = 16 << 20, block_hashes = true,
-                    include_aux_files = true, max_shard_bytes = None, codec = "raw", zstd_level = 3,
-                    quant = None, quant_skip = None, quant_min_numel = None, quant_plan = None))]
-#[allow(clippy::too_many_arguments)]
-fn convert_safetensors<'py>(
-    py: Python<'py>, src: std::path::PathBuf, dst: std::path::PathBuf, alignment: u32, block_size: u64,
-    block_hashes: bool, include_aux_files: bool, max_shard_bytes: Option<u64>, codec: &str, zstd_level: i32,
-    quant: Option<&str>, quant_skip: Option<Vec<String>>, quant_min_numel: Option<u64>,
-    quant_plan: Option<std::collections::HashMap<String, String>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let quant_plan = match quant_plan {
-        None => None,
-        Some(m) => Some(
-            m.into_iter()
-                .map(|(k, v)| atse_convert::QuantPolicy::parse_scheme(&v).map(|p| (k, p)))
-                .collect::<Result<std::collections::HashMap<_, _>, _>>()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-        ),
-    };
-    let quant = match quant {
-        None => None,
-        Some(s) => {
-            let params = atse_convert::QuantPolicy::parse_scheme(s).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let mut p = atse_convert::QuantPolicy::new(params);
-            if let Some(skip) = quant_skip {
-                p.skip = skip;
-            }
-            if let Some(n) = quant_min_numel {
-                p.min_numel = n;
-            }
-            Some(p)
-        }
-    };
-    let opts = atse_convert::ImportOptions {
-        writer: writer_options(alignment, block_size, block_hashes, codec, zstd_level)?,
-        include_aux_files,
-        max_shard_bytes,
-        quant,
-        quant_plan,
-    };
-    let rep = py.detach(|| atse_convert::import_safetensors(&src, &dst, &opts)).map_err(convert_err)?;
-    let d = PyDict::new(py);
-    d.set_item("tensors", rep.tensors)?;
-    d.set_item("tensor_bytes", rep.tensor_bytes)?;
-    d.set_item("source_files", rep.source_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>())?;
-    d.set_item("aux_files", rep.aux_files)?;
-    d.set_item("skipped_files", rep.skipped_files)?;
-    d.set_item("output", rep.output.display().to_string())?;
-    d.set_item("shard_files", rep.shard_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>())?;
-    d.set_item("seconds", rep.seconds)?;
-    d.set_item("stored_bytes", rep.stored_bytes)?;
-    let q = PyList::empty(py);
-    for t in &rep.quantized {
-        let e = PyDict::new(py);
-        e.set_item("name", &t.name)?;
-        e.set_item("bits_per_element", t.bits_per_element)?;
-        e.set_item("rel_l2", t.error.rel_l2)?;
-        e.set_item("cosine", t.error.cosine)?;
-        e.set_item("max_abs", t.error.max_abs)?;
-        e.set_item("mse", t.error.mse)?;
-        q.append(e)?;
-    }
-    d.set_item("quantized", q)?;
-    d.set_item("quant_skipped", rep.quant_skipped.clone())?;
-    Ok(d)
-}
-
 /// A7 (2026-12-12): per-round timing of MTP speculative decoding (ATSE_MTP_TIME=1), then reset.
 #[pyfunction]
 fn mtp_time_report() -> String {
     atse_runtime::mtp_time_report()
-}
-
-/// Export an ATSE model back to SafeTensors (+ embedded aux files) in `out_dir`.
-#[pyfunction]
-fn export_safetensors(py: Python<'_>, src: std::path::PathBuf, out_dir: std::path::PathBuf) -> PyResult<Vec<String>> {
-    let files = py.detach(|| atse_convert::export_safetensors(&src, &out_dir)).map_err(convert_err)?;
-    Ok(files.iter().map(|p| p.display().to_string()).collect())
 }
 
 /// Resolve a model path (file, shard manifest, or directory) to its .atse files.
@@ -607,36 +521,6 @@ fn plan_placement<'py>(
     Ok(out)
 }
 
-/// Try each quantization scheme on every eligible tensor; returns
-/// [(name, source_bytes, numel, [(bytes, rel_l2, cosine) | None per scheme])].
-#[pyfunction]
-#[pyo3(signature = (src, schemes, skip = None, min_numel = None))]
-#[allow(clippy::type_complexity)]
-fn quant_candidates(
-    py: Python<'_>, src: std::path::PathBuf, schemes: Vec<String>, skip: Option<Vec<String>>, min_numel: Option<u64>,
-) -> PyResult<Vec<(String, u64, u64, Vec<Option<(u64, f64, f64)>>)>> {
-    let params = schemes
-        .iter()
-        .map(|s| atse_convert::QuantPolicy::parse_scheme(s))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let mut policy = atse_convert::QuantPolicy::new(params[0]);
-    if let Some(s) = skip {
-        policy.skip = s;
-    }
-    if let Some(n) = min_numel {
-        policy.min_numel = n;
-    }
-    let rows = py.detach(|| atse_convert::quant_candidates(&src, &policy, &params)).map_err(convert_err)?;
-    Ok(rows
-        .into_iter()
-        .map(|(name, bytes, res)| {
-            let numel = res.iter().flatten().next().map_or(0, |r| r.error.numel);
-            (name, bytes, numel, res.into_iter().map(|r| r.map(|r| (r.bytes, r.error.rel_l2, r.error.cosine))).collect())
-        })
-        .collect())
-}
-
 /// Multiple-choice knapsack: pick one (bytes, error) candidate per tensor
 /// minimizing total error with total bytes <= budget. Returns indices.
 #[pyfunction]
@@ -650,7 +534,7 @@ fn allocate(tensors: Vec<Vec<(u64, f64)>>, budget: u64) -> PyResult<Vec<usize>> 
 
 #[pyfunction]
 fn is_reserved_tensor(name: &str) -> bool {
-    atse_convert::is_reserved_tensor(name)
+    name.starts_with("atse.")
 }
 
 fn runtime_err(e: atse_runtime::RuntimeError) -> PyErr {
@@ -1448,17 +1332,14 @@ fn _atse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cuda_devices, m)?)?;
     m.add_function(wrap_pyfunction!(cpu_features, m)?)?;
     m.add_function(wrap_pyfunction!(dtype_size, m)?)?;
-    m.add_function(wrap_pyfunction!(convert_safetensors, m)?)?;
-    m.add_function(wrap_pyfunction!(export_safetensors, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_shards, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_tensor, m)?)?;
-    m.add_function(wrap_pyfunction!(quant_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(allocate, m)?)?;
     m.add_function(wrap_pyfunction!(system_memory, m)?)?;
     m.add_function(wrap_pyfunction!(plan_placement, m)?)?;
     m.add_function(wrap_pyfunction!(nra_decode, m)?)?;
     m.add_function(wrap_pyfunction!(mtp_time_report, m)?)?;
-    m.add("FILE_TENSOR_PREFIX", atse_convert::FILE_TENSOR_PREFIX)?;
+    m.add("FILE_TENSOR_PREFIX", "atse.file/")?;
     m.add("AtseError", m.py().get_type::<AtseError>())?;
     m.add("CorruptFileError", m.py().get_type::<CorruptFileError>())?;
     m.add("FORMAT_VERSION", (atse_format::VERSION_MAJOR, atse_format::VERSION_MINOR))?;
