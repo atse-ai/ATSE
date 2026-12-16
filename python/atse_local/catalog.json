@@ -373,7 +373,7 @@
     "moe",
     "big"
    ],
-   "published": false,
+   "published": true,
    "quants": {
     "quality": {
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",
@@ -391,28 +391,6 @@
       "bytes": 137066
      },
      "min_atse": "0.1.4"
-    },
-    "balanced": {
-     "repo": "atse-ai/qwen3.6-35b-a3b-atse",
-     "file": "qwen3.6-35b-a3b-balanced.atse",
-     "sha256": null,
-     "bytes": null,
-     "approx_mib": 15180,
-     "gpu_mib": 15041,
-     "min_vram_mib": 4608,
-     "split": true,
-     "desc": "the 1,866 most-used experts 4-bit, the rest 3-bit (imatrix-calibrated), 6-bit rest, 8-bit head: ppl 6.274, all on a 16 GB GPU at full speed"
-    },
-    "small": {
-     "repo": "atse-ai/qwen3.6-35b-a3b-atse",
-     "file": "qwen3.6-35b-a3b-small.atse",
-     "sha256": null,
-     "bytes": null,
-     "approx_mib": 14481,
-     "gpu_mib": 14343,
-     "min_vram_mib": 4608,
-     "split": true,
-     "desc": "3-bit experts (imatrix-calibrated), 6-bit rest, 8-bit head: ppl 6.323; a 16 GB GPU with room to spare, or a 6 GB GPU + 16 GB RAM"
     }
    }
   },

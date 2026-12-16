@@ -79,7 +79,8 @@ def test_catalog_pick_by_vram_and_ram():
     assert K.pick(d, 8000, 0) == ("b4", True) and K.pick(d, 4000, 99999) == ("b4", False)
     cat = K.load()
     q = next(x for x in cat["models"] if x["name"] == "qwen3.6-35b-a3b")
-    assert list(q["quants"]) == ["quality", "balanced", "small"] and all(e["split"] for e in q["quants"].values())
+    # 0.1.4: only the Quality file is published (balanced / small were never built for release)
+    assert q.get("published") and list(q["quants"]) == ["quality"] and q["quants"]["quality"]["split"]
 
 
 def test_quant_sizes_and_recommend():
@@ -306,7 +307,7 @@ def test_plan_recommend_orders_best_first():
     order = {"gpu": 0, "split": 1, "none": 2, "unknown": 3}   # 0.1.3: unknown size last
     assert [order[r["where"]] for r in recs] == sorted(order[r["where"]] for r in recs)
     big = next(r for r in recs if r["model"] == "qwen3.6-35b-a3b")
-    assert big["quant"] == "balanced"
+    assert big["quant"] == "quality" and big["where"] == "split"     # 16 GB GPU: split across VRAM + RAM
 
 
 def test_atse_no_args_opens_shell(monkeypatch):
