@@ -277,7 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # `atse-local` commands also answer to `atse` (one name for users): models, downloads, chat, API, app
-LOCAL_COMMANDS = ("doctor", "models", "pull", "quants", "list", "rm", "run", "serve", "app", "shell")
+LOCAL_COMMANDS = ("doctor", "models", "pull", "list", "rm", "run", "serve", "app", "shell", "config",
+                  "move-models")
 
 
 def main(argv: list[str] | None = None) -> int:

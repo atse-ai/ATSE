@@ -15,12 +15,13 @@ import pytest
 from atse_local import store
 from atse_local.app import server as S
 
-from test_atse_local import _Range, _tiny_hf, server  # noqa: F401 - fixtures
+from test_atse_local import _Range, server  # noqa: F401 - fixtures
 
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("ATSE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ATSE_MODELS_DIR", raising=False)     # 0.1.5 folders: the user's own settings stay out
 
 
 @pytest.fixture()
@@ -69,9 +70,10 @@ def test_page_and_auth(app):
     st, d = call(port, "GET", "/api/doctor", token=a.token)
     assert st == 200 and "run_on" in d and "models_dir" in d
     st, c = call(port, "GET", "/api/catalog", token=a.token)
-    assert any(m["ref"] == "qwen3-8b:b4" for m in c["models"]) and "int4-g64" in c["quants"]
+    assert any(m["ref"] == "qwen3-8b:b4" for m in c["models"]) and "quants" not in c
     assert call(port, "POST", "/api/pull", {"ref": "qwen3-8b:b4"}, token=a.token)[0] == 400      # not published
-    assert call(port, "POST", "/api/convert", {"model": "x", "quant": "nope"}, token=a.token)[0] == 400
+    assert call(port, "POST", "/api/convert", {"model": "x", "quant": "int4"}, token=a.token)[0] == 404  # 0.1.5: no convert
+    assert call(port, "POST", "/api/quants", {"model": "x"}, token=a.token)[0] == 404
     assert call(port, "POST", "/api/chat", {"messages": []}, token=a.token)[0] == 409        # nothing loaded
 
 
@@ -91,19 +93,51 @@ def test_pull_job(app, server, tmp_path, monkeypatch):  # noqa: F811
     assert call(port, "POST", "/api/rm", {"ref": "tiny"}, token=a.token)[1]["removed"] == ["tiny:q4"]
 
 
-def test_quants_and_convert_job(app, tmp_path):
+def test_pull_job_route_and_version(app, server, tmp_path, monkeypatch):  # noqa: F811
+    """0.1.5: the desktop app downloads like `atse pull`: the MoE routing statistics too, and a file that needs a
+    newer engine is refused before anything is downloaded."""
     a, port = app
-    src = _tiny_hf(tmp_path / "hf")
-    st, q = call(port, "POST", "/api/quants", {"model": src}, token=a.token)
-    assert st == 200 and q["recommended"] in [r["quant"] for r in q["rows"]]
-    st, j = call(port, "POST", "/api/convert", {"model": src, "quant": "int4-g64", "name": "tiny"}, token=a.token)
-    j = wait_job(port, a.token, j["id"])
-    assert j["status"] == "done", j
-    assert store.resolve("tiny:int4-g64")
+    url, data = server
+    monkeypatch.setenv("HF_ENDPOINT", url)
+    sha = hashlib.sha256(data).hexdigest()
+    cp = tmp_path / "cat.json"
+    cp.write_text(json.dumps({"models": [{"name": "moe", "title": "MoE", "quants": {
+        "q": {"repo": "o/m", "file": "m.atse", "sha256": sha, "bytes": len(data),
+              "route": {"file": "m.route.json", "sha256": sha, "bytes": len(data)}},
+        "new": {"repo": "o/m", "file": "n.atse", "sha256": sha, "bytes": len(data), "min_atse": "99.0.0"}}}]}))
+    a.catalog_source = str(cp)
+    st, j = call(port, "POST", "/api/pull", {"ref": "moe:q"}, token=a.token)
+    assert st == 200
+    assert wait_job(port, a.token, j["id"])["status"] == "done"
+    path = store.resolve("moe:q")
+    assert open(os.path.join(os.path.dirname(path), "route.json"), "rb").read() == data
+    st, err = call(port, "POST", "/api/pull", {"ref": "moe:new"}, token=a.token)
+    assert st == 400 and "99.0.0" in json.dumps(err)
+    assert not any(m["quant"] == "new" for m in store.installed())
+
+
+def test_settings_api(app, tmp_path):
+    """0.1.5: the desktop app's Storage settings: show and change the models folder, move the models."""
+    a, port = app
+    st, j = call(port, "GET", "/api/settings", token=a.token)
+    assert st == 200 and j["models_dir"] == store.default_models_dir()
+    st, j = call(port, "POST", "/api/settings", {"models_dir": str(tmp_path / "m")}, token=a.token)
+    assert st == 200 and j["models_dir"] == str(tmp_path / "m") and any(r[0] == "models folder" for r in j["rows"])
+    st, j = call(port, "POST", "/api/settings", {"models_dir": ""}, token=a.token)       # empty = the default
+    assert st == 200 and j["models_dir"] == store.default_models_dir()
+    st, j = call(port, "POST", "/api/move-models", {"folder": ""}, token=a.token)
+    assert st == 400
+    st, j = call(port, "POST", "/api/move-models", {"folder": str(tmp_path / "moved")}, token=a.token)
+    assert st == 200 and wait_job(port, a.token, j["id"])["status"] == "done"
+    assert call(port, "GET", "/api/settings", token=a.token)[1]["models_dir"] == str(tmp_path / "moved")
 
 
 FAKE = textwrap.dedent('''
-    import http.server, json, sys
+    import http.server, json, socketserver, sys
+    class S(http.server.HTTPServer):
+        def server_bind(self):          # no reverse-DNS lookup at start (socket.getfqdn: slow on macOS)
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def do_GET(self):
@@ -116,7 +150,8 @@ FAKE = textwrap.dedent('''
                 d = {"choices": [{"delta": {"content": piece}}]}
                 self.wfile.write(("data: " + json.dumps(d) + "\\n\\n").encode()); self.wfile.flush()
             self.wfile.write(b"data: [DONE]\\n\\n")
-    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+    print("fake model server on", sys.argv[1], flush=True)
+    S(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 ''')
 
 
@@ -130,9 +165,14 @@ def test_serve_and_chat_stream(app, tmp_path):
     fake.write_text(FAKE)
     st = a.serve("tiny:q4", command=[sys.executable, str(fake), str(a.serve_port)])
     assert st["running"]
-    end = time.time() + 20
-    while not a.serve_status().get("ready"):
-        assert time.time() < end, "fake server did not start"
+    end = time.time() + 60                       # CI machines (macOS runners) can be slow to start Python
+    while True:
+        status = a.serve_status()
+        if status.get("ready"):
+            break
+        # stopped, or still not answering: say why (exit code and the server's own output, from its log)
+        assert status.get("running") and time.time() < end, \
+            f"fake server did not start: {status}\n{S.tail(S.server_log_path())}"
         time.sleep(0.1)
     st, raw = call(port, "POST", "/api/chat", {"messages": [{"role": "user", "content": "hola"}]}, token=a.token,
                    raw=True)

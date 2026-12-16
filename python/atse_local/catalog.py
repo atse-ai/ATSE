@@ -44,8 +44,7 @@ def find(cat: dict, name: str, quant: str | None) -> tuple[dict, str, dict]:
     m = next((m for m in cat["models"] if m["name"] == name), None)
     if m is None:
         names = ", ".join(x["name"] for x in cat["models"])
-        raise SystemExit(f"{name} is not in the catalog ({names}); any Hugging Face model can be converted with "
-                         f"`atse-local convert <org/repo> --quant ...`")
+        raise SystemExit(f"{name} is not in the catalog ({names}): `atse models` lists the ready models")
     if quant is None:
         quant = next(iter(m["quants"]))
     if quant not in m["quants"]:

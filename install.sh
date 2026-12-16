@@ -9,18 +9,21 @@
 # cuBLAS from NVIDIA's PyPI package; macOS: the CPU engine, no CUDA) and links `atse` into ~/.local/bin. Everything lives in one folder (default
 # ~/.local/share/atse; models go to ~/.atse). Uninstall: rm -rf that folder and ~/.local/bin/atse ~/.local/bin/atse-local.
 #
-# Options: --app (desktop app: needs GTK or Qt on the system), --version v0.1.0, --dir <folder>.
+# Options: --app (desktop app: needs GTK or Qt on the system), --version v0.1.0, --dir <folder> (the app),
+# --models-dir <folder> (where models go; big models need tens of GB; change later: atse config).
 set -eu
 
 REPO=atse-ai/ATSE
 VERSION=latest
 APP=0
+MODELS_DIR=
 DIR=${ATSE_INSTALL_DIR:-$HOME/.local/share/atse}
 while [ $# -gt 0 ]; do
     case "$1" in
         --app) APP=1 ;;
         --version) VERSION=$2; shift ;;
         --dir) DIR=$2; shift ;;
+        --models-dir) MODELS_DIR=$2; shift ;;
         *) echo "unknown option $1" >&2; exit 1 ;;
     esac
     shift
@@ -82,6 +85,16 @@ case ":$PATH:" in
     *":$LINKS:"*) ;;
     *) say "add ~/.local/bin to your PATH (e.g. in ~/.bashrc, or ~/.zshrc on macOS: export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
 esac
+
+# the models folder (saved in the settings file, as `atse config models-dir` does)
+if [ -n "$MODELS_DIR" ]; then
+    md=$("$VENV/bin/python" -c "import json,os,sys
+d=os.path.abspath(os.path.expanduser(sys.argv[1])); os.makedirs(d, exist_ok=True)
+h=os.path.abspath(os.environ.get('ATSE_HOME') or os.path.join(os.path.expanduser('~'), '.atse')); os.makedirs(h, exist_ok=True)
+p=os.path.join(h, 'config.json'); c=json.load(open(p)) if os.path.exists(p) else {}; c['models_dir']=d
+json.dump(c, open(p, 'w'), indent=1); print(d)" "$MODELS_DIR") || fail "cannot use $MODELS_DIR as the models folder"
+    say "models folder: $md"
+fi
 
 printf '\n  Done. Type:  atse\n'
 [ "$APP" = 1 ] && printf '  The desktop app:  atse app\n'

@@ -114,8 +114,10 @@ jobs:
           path: dist/*.whl
 
   macos:
-    # Apple Silicon: no NVIDIA GPUs, so no CUDA engine; the wheel carries the CPU engine
-    runs-on: macos-14
+    # Apple Silicon: no NVIDIA GPUs, so no CUDA engine; the wheel carries the CPU engine. macos-latest (arm64), as in
+    # ci.yml: the v0.1.4 release asked for macos-14, got no runner (image retired) and GitHub cancelled the job, so
+    # nothing was published
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout

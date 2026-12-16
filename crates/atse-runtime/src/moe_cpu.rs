@@ -946,10 +946,17 @@ impl Pool {
             spin: std::time::Duration::from_micros(spin_us),
         });
         let workers = threads.saturating_sub(1);
+        let pin = pin_plan(workers);
         let handles = (0..workers)
-            .map(|_| {
+            .map(|i| {
                 let sh = sh.clone();
-                std::thread::Builder::new().name("atse-moe-cpu".into()).spawn(move || worker(sh)).expect("moe cpu worker")
+                let cpu = pin.as_ref().map(|p| p[i]);
+                std::thread::Builder::new().name("atse-moe-cpu".into()).spawn(move || {
+                    if let Some(c) = cpu {
+                        pin_current_thread(c);
+                    }
+                    worker(sh)
+                }).expect("moe cpu worker")
             })
             .collect();
         Pool { sh, workers, handles, call: Mutex::new(0) }
@@ -993,6 +1000,50 @@ impl Pool {
         }
     }
 }
+
+/// 12-17: which logical CPU each worker is pinned to (ATSE_MOE_CPU_PIN=1), or None (the OS places them). Worker i goes
+/// to logical CPU (i + 1) * stride (ATSE_MOE_CPU_PIN_STRIDE, default 2: SMT siblings are adjacent on Windows and Linux),
+/// i.e. one physical core each, core 0 left to the engine thread and the OS. Measured 12-16 (Ryzen 9 7900): unpinned,
+/// the same decode step took 141-176 us of CPU expert time per layer in some server starts and 172-223 in others.
+fn pin_plan(workers: usize) -> Option<Vec<usize>> {
+    if std::env::var("ATSE_MOE_CPU_PIN").map_or(true, |v| v.trim() != "1") || workers == 0 {
+        return None;
+    }
+    let logical = std::thread::available_parallelism().map_or(0, |v| v.get());
+    let stride: usize = std::env::var("ATSE_MOE_CPU_PIN_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1);
+    let plan: Vec<usize> = (0..workers).map(|i| (i + 1) * stride).collect();
+    if plan.last().is_some_and(|&c| c >= logical.min(64)) {
+        eprintln!("[atse] ATSE_MOE_CPU_PIN: {workers} workers x stride {stride} do not fit {logical} logical CPUs: not pinned");
+        return None;
+    }
+    eprintln!("[atse] MoE CPU workers pinned to logical CPUs {plan:?}");
+    Some(plan)
+}
+
+#[cfg(windows)]
+fn pin_current_thread(cpu: usize) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadAffinityMask(h: isize, mask: usize) -> usize;
+    }
+    // SAFETY: plain Win32 calls on the current thread's pseudo handle
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) };
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) {
+    extern "C" {
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    mask[cpu / 64] |= 1u64 << (cpu % 64);
+    // SAFETY: pid 0 = the calling thread; the mask outlives the call
+    unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn pin_current_thread(_cpu: usize) {}  // macOS: no thread affinity API; the OS places the workers
 
 fn take_tasks(sh: &Shared, ep: u64, f: JobPtr) {
     loop {

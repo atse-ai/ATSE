@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ATSE Local</title>
-<meta name="claude:search" content="ATSE Local is a desktop app for running open-weight models on your own computer. You download ready models or convert any Hugging Face model with a chosen quantization, then chat with it. It shows your GPU memory, which models fit, and a local OpenAI-compatible API. Similar to LM Studio, Ollama or Strata.">
+<meta name="claude:search" content="ATSE Local is a desktop app for running open-weight models on your own computer. You download ready ATSE models, then chat with them. It shows your GPU memory, which models fit, and a local OpenAI-compatible API. Similar to LM Studio, Ollama or Strata.">
 <style>
 @font-face{font-family:"Space Grotesk";src:url(/static/sg.woff2) format("woff2");font-weight:500 700;font-display:swap}
 @font-face{font-family:"Inter";src:url(/static/inter.woff2) format("woff2");font-weight:400 600;font-display:swap}
@@ -152,43 +152,6 @@ box-shadow:0 8px 30px light-dark(#1240e014,#0008);padding:10px 10px 10px 16px;di
 .fit.no .lbl span:first-child{color:var(--red)}
 .empty{border:1.5px dashed var(--line);border-radius:14px;padding:26px;text-align:center;color:var(--mute)}
 
-/* convert */
-.src{display:flex;gap:10px;flex-wrap:wrap}
-.src input{flex:1 1 320px;min-height:52px;font-size:17px}
-.src .btn{min-height:52px;padding:0 22px}
-.ex{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
-.ex button{all:unset;cursor:pointer;font:13px var(--mono);border:1px solid var(--line);border-radius:8px;padding:5px 10px;color:var(--mute)}
-.ex button:hover{color:var(--cobalt-ink);border-color:var(--cobalt-ink)}
-.sum{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:32px 0 16px}
-.sum h2{margin:0;font-size:26px}
-.legend{display:flex;gap:16px;font-size:12.5px;color:var(--mute);align-items:center;flex-wrap:wrap}
-.legend i{display:inline-block;width:3px;height:14px;background:var(--red);vertical-align:middle;margin-right:6px}
-.qlist{display:grid;gap:8px}
-.q{all:unset;cursor:pointer;display:grid;grid-template-columns:150px minmax(0,1fr) 100px;gap:18px;align-items:center;
-padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
-.q:hover{border-color:var(--cobalt-ink)}
-.q.sel{border-color:var(--cobalt);background:var(--zone2);box-shadow:0 0 0 3px color-mix(in srgb,var(--cobalt) 16%,transparent)}
-.q .qn{font:600 16px/1.2 var(--disp)}
-.q .tag{font-size:12px;margin-top:3px;color:var(--mute)}
-.q .tag.rec{color:var(--cobalt-ink);font-weight:600}.q .tag.over{color:var(--red);font-weight:600}
-.q .qd{font-size:12.5px;color:var(--mute);margin-top:4px}
-.q .track{position:relative;height:16px;background:var(--zone);border-radius:5px}
-.q .track i{position:absolute;left:0;top:0;bottom:0;border-radius:5px;background:var(--cobalt)}
-.q.over .track i{background:repeating-linear-gradient(135deg,var(--red) 0 6px,color-mix(in srgb,var(--red) 50%,transparent) 6px 12px)}
-.q .track u{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--red);border-radius:2px}
-.q .gb{text-align:right;font:600 17px/1.2 var(--disp)}
-.q .gb span{display:block;font:12px var(--text);color:var(--mute);margin-top:2px}
-.go{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:18px;padding:18px;border-radius:14px;background:var(--zone)}
-.go label{display:flex;align-items:center;gap:10px;font-weight:550}
-.jobs{display:grid;gap:10px}
-.job{border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:grid;gap:10px}
-.job .top{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.job .top b{font:600 15px var(--disp)}
-.prog{height:6px;border-radius:99px;background:var(--zone);overflow:hidden;position:relative}
-.prog i{position:absolute;inset:0 auto 0 0;background:var(--cobalt);border-radius:99px}
-.prog.ind i{width:30%;animation:slide 1.4s ease-in-out infinite}
-@keyframes slide{from{left:-30%}to{left:100%}}
-
 /* computer */
 .readouts{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:16px}
 .big{border-radius:18px;padding:26px;background:var(--rail);color:#fff;display:grid;gap:18px;align-content:start}
@@ -203,11 +166,6 @@ padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var
 .panel .v{font:650 28px/1.1 var(--disp)}
 .panel .meter{background:var(--zone)}.panel .meter i{background:var(--cobalt)}
 .fits{display:grid;gap:12px;max-width:820px}
-.fitrow{display:grid;grid-template-columns:110px minmax(0,1fr) 110px;gap:16px;align-items:center}
-.fitrow b{font:600 15px var(--disp)}
-.fitrow .bar{height:12px;border-radius:99px;background:var(--zone);overflow:hidden}
-.fitrow .bar i{display:block;height:100%;background:var(--cobalt);border-radius:99px}
-.fitrow .chip{justify-self:start}
 .kv{display:grid;grid-template-columns:150px minmax(0,1fr);gap:8px 16px;font-size:14px;max-width:820px}
 .kv dt{color:var(--mute)}.kv dd{margin:0;overflow-wrap:anywhere}
 
@@ -229,7 +187,6 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
  .readouts{grid-template-columns:1fr}.big .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
  .mrow{grid-template-columns:minmax(0,1fr) auto}.mrow .src2,.mrow .sz{display:none}
  .q{grid-template-columns:minmax(0,1fr) 90px}.q .bars{grid-column:1/-1;order:3}
- .fitrow{grid-template-columns:70px minmax(0,1fr) 90px}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
@@ -245,7 +202,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
   <nav>
     <button data-v="chat" class="on"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/></svg><span class="t">Chat</span></button>
     <button data-v="models"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7.5l9 4.5 9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg><span class="t">Models</span><span class="badge" id="nInst" hidden></span></button>
-    <button data-v="convert"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h12l-3-3"/><path d="M20 17H8l3 3"/></svg><span class="t">Convert</span><span class="badge" id="nJobs" hidden></span></button>
+    <button data-v="downloads"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg><span class="t">Downloads</span><span class="badge" id="nJobs" hidden></span></button>
     <button data-v="pc"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><span class="t">This computer</span></button>
   </nav>
   <div class="machine">
@@ -306,27 +263,22 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
     <div class="cards" id="catalog"></div>
   </section>
 
-  <section class="view" id="v-convert">
-    <div class="head"><div><h1>Convert any model</h1><p>Paste a Hugging Face model or a folder with safetensors
-      weights. ATSE Local reads its size, shows what fits your GPU and converts it on this computer.</p></div></div>
-    <div class="src">
-      <input type="text" id="srcModel" placeholder="org/model, e.g. Qwen/Qwen3-8B" aria-label="Model to convert" autocomplete="off" spellcheck="false">
-      <button class="btn pri" id="checkBtn">Check sizes</button>
-    </div>
-    <div class="ex"><span class="muted small">Try</span>
-      <button data-ex="Qwen/Qwen3-8B">Qwen/Qwen3-8B</button><button data-ex="Qwen/Qwen3-4B">Qwen/Qwen3-4B</button>
-      <button data-ex="mistralai/Mistral-7B-Instruct-v0.3">mistralai/Mistral-7B-Instruct-v0.3</button></div>
-    <div id="quantArea"></div>
-    <h2>Jobs</h2>
-    <div class="jobs" id="jobs"><div class="empty">Downloads and conversions show up here.</div></div>
+  <section class="view" id="v-downloads">
+    <div class="head"><div><h1>Downloads</h1><p>Models being downloaded or moved, and the last ones finished.</p></div></div>
+    <div class="jobs" id="jobs"><div class="empty">Downloads show up here.</div></div>
   </section>
 
   <section class="view" id="v-pc">
     <div class="head"><div><h1>This computer</h1><p>What ATSE Local found. Nothing is sent anywhere.</p></div></div>
     <div class="readouts" id="readouts"></div>
-    <h2>What fits your GPU</h2>
-    <p class="muted small" style="margin:-6px 0 16px">Best quant per model size, for 4K context. Estimates; the convert page shows exact numbers for a model.</p>
-    <div class="fits" id="fits"></div>
+    <h2>Storage</h2>
+    <p class="muted small" style="margin:-6px 0 16px">Where models are kept. Big models need tens of GB: pick a drive with room.</p>
+    <dl class="kv" id="storage"></dl>
+    <div class="row" style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 6px;max-width:820px">
+      <input type="text" id="modelsDir" aria-label="Models folder" placeholder="Models folder, e.g. D:\AI\models" autocomplete="off" spellcheck="false" style="flex:1;min-width:260px">
+      <button class="btn" id="useDirBtn" title="New downloads go into this folder">Use this folder</button>
+      <button class="btn pri" id="moveDirBtn" title="Move the models you have into this folder and use it from now on">Move my models here</button>
+    </div>
     <h2>Details</h2>
     <dl class="kv" id="details"></dl>
   </section>
@@ -353,7 +305,7 @@ const el = (tag, props = {}, ...kids) => {
 const gb = mib => mib == null ? "?" : mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MB`;
 const LOGO = '<svg width="16" height="16" viewBox="0 0 34 34" aria-hidden="true"><rect x="5" y="7" width="24" height="5" rx="2.5" fill="#fff"/><rect x="5" y="14.5" width="17" height="5" rx="2.5" fill="#fff" opacity=".75"/><rect x="5" y="22" width="10" height="5" rx="2.5" fill="#fff" opacity=".5"/></svg>';
 let doc = null, installed = [], catalog = [], serve = {running: false}, history = [], busy = false;
-let quantChoice = null, lastQ = null, jobTimer = null, serveTimer = null;
+let jobTimer = null, serveTimer = null;
 const seenDone = new Set(), started = Date.now();
 
 async function api(path, body) {
@@ -382,7 +334,7 @@ function show(v) {
   document.querySelectorAll(".view").forEach(s => s.classList.toggle("on", s.id === "v-" + v));
   if (v === "models") refreshModels();
   if (v === "pc") renderPc();
-  if (v === "convert") pollJobs();
+  if (v === "downloads") pollJobs();
 }
 document.querySelectorAll("aside nav button").forEach(b => b.addEventListener("click", () => show(b.dataset.v)));
 
@@ -449,7 +401,7 @@ function renderModels() {
       el("div", {class: "acts"},
         el("button", {class: "btn pri", onclick: () => { show("chat"); loadModel(ref(m)); }}, "Chat"),
         el("button", {class: "btn icon del", title: "Delete", "aria-label": `Delete ${ref(m)}`, onclick: () => removeModel(ref(m))}, svgTrash())))))
-    : el("div", {class: "empty"}, installed.length ? "No match." : "No models yet. Download one from the library or convert any Hugging Face model."));
+    : el("div", {class: "empty"}, installed.length ? "No match." : "No models yet. Download one from the library."));
   const have = new Set(installed.map(ref));
   const cat = catalog.filter(m => match(m.ref + " " + m.title + " " + m.desc));
   $("#catalog").replaceChildren(...cat.map(m => el("div", {class: "card"},
@@ -466,53 +418,11 @@ function renderModels() {
 }
 $("#search").addEventListener("input", renderModels);
 async function pull(r) {
-  try { await api("/api/pull", {ref: r}); toast(`Downloading ${r}`); show("convert"); } catch (e) { toast(e.message, true); }
+  try { await api("/api/pull", {ref: r}); toast(`Downloading ${r}`); show("downloads"); } catch (e) { toast(e.message, true); }
 }
 async function removeModel(r) {
-  if (!await ask(`Delete ${r}?`, "The model file is removed from this computer. You can download or convert it again later.", "Delete")) return;
+  if (!await ask(`Delete ${r}?`, "The model file is removed from this computer. You can download it again later.", "Delete")) return;
   try { await api("/api/rm", {ref: r}); toast(`Deleted ${r}`); refreshModels(); refreshServe(); } catch (e) { toast(e.message, true); }
-}
-
-// ---------------------------------------------------------------- convert
-document.querySelectorAll("[data-ex]").forEach(b => b.addEventListener("click", () => { $("#srcModel").value = b.dataset.ex; check(); }));
-$("#checkBtn").addEventListener("click", () => check());
-$("#srcModel").addEventListener("keydown", e => { if (e.key === "Enter") check(); });
-async function check() {
-  const model = $("#srcModel").value.trim();
-  if (!model) return;
-  $("#quantArea").replaceChildren(el("div", {class: "sum"}, el("span", {class: "muted"}, `Reading ${model}...`)));
-  try { lastQ = await api("/api/quants", {model}); quantChoice = lastQ.recommended; renderQuants(); }
-  catch (e) { $("#quantArea").replaceChildren(el("div", {class: "sum"}, el("span", {class: "chip red"}, e.message))); }
-}
-function renderQuants() {
-  const q = lastQ, free = q.free_mib, max = Math.max(...q.rows.map(r => r.need_mib), free || 0) * 1.04;
-  const name = (document.querySelector("#convName")?.value) || q.model.replace(/[\\/]+$/, "").split(/[\\/]/).pop().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-  const rows = q.rows.map(r => {
-    const over = free && r.need_mib > free;
-    const tag = r.quant === q.recommended ? ["rec", "Recommended"] : over ? ["over", "Won't fit"] : r.needs_gpu_to_make ? ["", "Made on the GPU"] : ["", ""];
-    return el("button", {class: "q" + (r.quant === quantChoice ? " sel" : "") + (over ? " over" : ""), role: "radio",
-        "aria-checked": String(r.quant === quantChoice), onclick: () => { quantChoice = r.quant; renderQuants(); }},
-      el("div", {}, el("div", {class: "qn"}, r.quant), tag[1] && el("div", {class: "tag " + tag[0]}, tag[1])),
-      el("div", {class: "bars"}, el("div", {class: "track"}, el("i", {style: `width:${100 * r.need_mib / max}%`}),
-          free && el("u", {style: `left:${100 * free / max}%`})), el("div", {class: "qd"}, r.desc)),
-      el("div", {class: "gb"}, gb(r.need_mib), el("span", {}, `${gb(r.weights_mib)} file`)));
-  });
-  $("#quantArea").replaceChildren(
-    el("div", {class: "sum"}, el("h2", {}, q.model), el("span", {class: "chip"}, `${q.params_b}B parameters`),
-       el("span", {class: "sp"}),
-       el("div", {class: "legend"}, el("span", {}, el("i", {}), free ? `Your free GPU memory: ${gb(free)}` : "GPU memory unknown"),
-          el("span", {}, `Bars: memory to run at ${q.context / 1024}K context`))),
-    el("div", {class: "qlist", role: "radiogroup", "aria-label": "Quant type"}, rows),
-    el("div", {class: "go"},
-      el("label", {}, "Save as", el("input", {type: "text", id: "convName", value: name, style: "width:240px", "aria-label": "Local name"})),
-      el("button", {class: "btn pri", style: "min-height:44px;padding:0 22px", onclick: convert}, `Convert to ${quantChoice}`),
-      el("span", {class: "muted small"}, "Gated models need HF_TOKEN set before starting the app.")));
-}
-async function convert() {
-  try {
-    await api("/api/convert", {model: $("#srcModel").value.trim(), quant: quantChoice, name: $("#convName").value.trim()});
-    toast("Conversion started"); pollJobs();
-  } catch (e) { toast(e.message, true); }
 }
 
 // ---------------------------------------------------------------- jobs
@@ -526,7 +436,7 @@ async function pollJobs() {
     const pct = (j.progress.match(/([\d.]+)%/) || [])[1];
     const t = `${Math.floor(j.seconds / 60)}:${String(Math.round(j.seconds % 60)).padStart(2, "0")}`;
     return el("div", {class: "job"},
-      el("div", {class: "top"}, el("b", {}, j.title), el("span", {class: "chip plain"}, j.kind === "pull" ? "Download" : "Convert"),
+      el("div", {class: "top"}, el("b", {}, j.title), el("span", {class: "chip plain"}, j.kind === "move" ? "Move" : "Download"),
         el("span", {class: "chip " + (j.status === "done" ? "ok" : j.status === "failed" ? "red" : "")},
           j.status === "running" ? "Running" : j.status === "done" ? "Done" : "Failed"),
         el("span", {class: "sp"}), el("span", {class: "muted small"}, t)),
@@ -586,12 +496,11 @@ function renderHero() {
   $("#heroTitle").textContent = ready ? `Chat with ${serve.ref}` : serve.running ? `Loading ${serve.ref}...`
     : installed.length ? "Pick a model to start" : "Get your first model";
   $("#heroLead").textContent = ready ? "Running on your GPU. Nothing you type leaves this computer." : installed.length
-    ? "Everything runs on this computer. Nothing you type leaves it." : "Download a ready model from the library or convert any Hugging Face model.";
+    ? "Everything runs on this computer. Nothing you type leaves it." : "Download a ready model from the library.";
   $("#pick").replaceChildren(...(installed.length ? installed.map(m => el("button", {class: ref(m) === serve.ref ? "sel" : "",
       onclick: () => loadModel(ref(m))}, el("b", {}, m.title || m.name),
       el("span", {class: "muted small"}, `${m.quant} · ${gb(m.bytes / 1048576)}`))) :
-    [el("button", {onclick: () => show("models")}, el("b", {}, "Browse the library"), el("span", {class: "muted small"}, "Ready ATSE models")),
-     el("button", {onclick: () => show("convert")}, el("b", {}, "Convert a model"), el("span", {class: "muted small"}, "Any Hugging Face model"))]));
+    [el("button", {onclick: () => show("models")}, el("b", {}, "Browse the library"), el("span", {class: "muted small"}, "Ready ATSE models"))]));
   $("#sugg").replaceChildren(...(ready ? SUGG.map(s => el("button", {onclick: () => { $("#prompt").value = s; send(); }}, s)) : []));
 }
 
@@ -661,13 +570,6 @@ $("#sendBtn").addEventListener("click", send);
 $("#prompt").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
 
 // ---------------------------------------------------------------- this computer
-// typical sizes: bf16 GB of weights (estimate) per model size
-const SIZES = [["1.7B", 3.4], ["4B", 8.0], ["8B", 16.4], ["14B", 29.5], ["32B", 65.5]];
-const QBITS = [["bf16", 16], ["int8", 8.25], ["int4-g64", 4.5], ["int4", 4.25], ["vq2", 2.25]];
-function bestFit(free) {
-  const ok = SIZES.filter(([, bf]) => bf * 4.5 / 16 * 1024 + 900 <= free);
-  return ok.length ? `~${ok[ok.length - 1][0]}` : "under 1.7B";
-}
 function renderPc() {
   if (!doc) return;
   const g = topGpu(), ram = doc.ram;
@@ -677,29 +579,40 @@ function renderPc() {
       g && el("div", {}, el("div", {class: "meter"}, el("i", {style: `width:${100 * (g.vram_mib - g.free_mib) / g.vram_mib}%`})),
         el("div", {class: "row", style: "margin-top:8px"}, el("span", {}, `${gb(g.vram_mib - g.free_mib)} in use`), el("span", {}, `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`))),
       g && el("div", {class: "stats"}, [["Memory", gb(g.vram_mib)], ["Compute", g.compute_cap || "?"],
-        ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"], ["Largest 4-bit model", bestFit(g.free_mib)]]
+        ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"]]]
         .map(([k, v]) => el("div", {}, el("b", {}, v), el("span", {}, k))))),
     el("div", {class: "panel"}, el("div", {class: "k"}, "System memory"), el("div", {class: "v"}, `${gb(ram.free_mib)} free`),
       el("div", {class: "meter"}, el("i", {style: `width:${ram.total_mib ? 100 * (ram.total_mib - ram.free_mib) / ram.total_mib : 0}%`})),
       el("div", {class: "k"}, `of ${gb(ram.total_mib)}`),
       el("div", {style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:4px"}, Object.entries(doc.backends).map(([k, v]) =>
         el("span", {class: "chip " + (v ? "ok" : "plain")}, `${{cuda: "CUDA", portable: "Any-GPU", cpu: "CPU"}[k] || k} ${v ? "ready" : "not installed"}`)))));
-  const free = freeMib();
-  $("#fits").replaceChildren(...SIZES.map(([label, bf]) => {
-    const need = b => bf * b / 16 * 1024 + 900;
-    const fit = free ? QBITS.find(([, b]) => need(b) <= free) : null;
-    const n = need(fit ? fit[1] : 2.25);
-    return el("div", {class: "fitrow"}, el("b", {}, `${label} model`),
-      el("div", {class: "bar"}, el("i", {style: `width:${free ? Math.min(100, 100 * n / free) : 0}%;${fit ? "" : "background:var(--red)"}`})),
-      el("span", {class: fit ? "chip" : "chip red"}, fit ? fit[0] : "Too large"));
-  }));
   const dd = (k, v) => [el("dt", {}, k), el("dd", {}, v)];
   $("#details").replaceChildren(...dd("System", `${doc.os} · ${doc.machine}`), ...dd("Python", doc.python),
     ...doc.gpus.flatMap(x => dd(`GPU ${x.index}`, `${x.name} · ${gb(x.vram_mib)}${x.compute_cap ? " · compute " + x.compute_cap : ""}${x.link_gbs ? ` · PCIe ${x.pcie_gen} x${x.pcie_width} (~${x.link_gbs} GB/s)` : ""}`)),
     ...dd("Models folder", doc.models_dir));
 }
 
-refreshDoctor().then(refreshInstalled).then(refreshServe).then(pollJobs).catch(e => toast(e.message, true));
+async function refreshSettings() {
+  let st;
+  try { st = await api("/api/settings"); } catch { return; }
+  $("#storage").replaceChildren(...st.rows.flatMap(([k, v]) => [el("dt", {}, k.trim()), el("dd", {}, v)]));
+  if (document.activeElement !== $("#modelsDir")) $("#modelsDir").value = st.models_dir;
+}
+$("#useDirBtn").onclick = async () => {
+  try { const st = await api("/api/settings", {models_dir: $("#modelsDir").value}); toast(`Models folder: ${st.models_dir}`); }
+  catch (e) { toast(e.message, true); }
+  refreshSettings(); refreshInstalled();
+};
+$("#moveDirBtn").onclick = async () => {
+  const folder = $("#modelsDir").value.trim();
+  if (!folder) return toast("Type a folder first", true);
+  if (!await ask("Move your models?", `Every model moves to ${folder}, and new ones go there too. A loaded model is unloaded first. On another drive they are copied, checked, and only then deleted here.`, "Move")) return;
+  try { await api("/api/move-models", {folder}); toast("Moving the models: see Downloads for progress"); pollJobs(); }
+  catch (e) { toast(e.message, true); }
+};
+
+refreshDoctor().then(refreshSettings).then(refreshInstalled).then(refreshServe).then(pollJobs).catch(e => toast(e.message, true));
+setInterval(refreshSettings, 15000);
 setInterval(refreshDoctor, 10000);
 }
 </script>

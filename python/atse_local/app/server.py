@@ -3,8 +3,8 @@
   atse-local app [--port 0] [--browser]
 
 The page talks to a small JSON API on 127.0.0.1:
-  GET  /api/doctor | /api/catalog | /api/installed | /api/jobs | /api/serve
-  POST /api/quants {model} | /api/pull {ref} | /api/convert {model, quant, name} | /api/rm {ref}
+  GET  /api/doctor | /api/catalog | /api/installed | /api/jobs | /api/serve | /api/settings
+  POST /api/pull {ref} | /api/rm {ref} | /api/settings {models_dir} | /api/move-models {folder}
        /api/serve {ref, context, gpus, gpu_mode} | /api/serve/stop | /api/chat {messages, ...} (streams from the model server)
 Every request must carry the per-run token (X-ATSE-Token header, put in the page when it is served) and a local
 Host header, so other web sites open in the same browser cannot drive the app.
@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -27,7 +28,22 @@ import uuid
 
 from .. import catalog as K
 from .. import hw, store
-from .. import quants as Q
+
+# Local calls (the model server on 127.0.0.1) never go through a proxy: urllib follows the system proxy settings
+# (macOS network preferences, $HTTP_PROXY), which would send them elsewhere and the model would never look ready.
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class LocalHTTPServer(http.server.ThreadingHTTPServer):
+    """http.server without the reverse-DNS lookup at start: HTTPServer.server_bind calls socket.getfqdn(host), which
+    can take tens of seconds on macOS (and on some networks elsewhere) before the window can open."""
+
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name, self.server_port = str(host), port
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
@@ -99,8 +115,33 @@ class App:
         threading.Thread(target=body, name=f"job-{job.id}", daemon=True).start()
         return job
 
+    def settings(self) -> dict:
+        """The folder settings (0.1.5): where models and downloaded sources go, and the free space there."""
+        from ..cli import show_config
+        md = store.models_dir()
+        return {"rows": show_config(), "models_dir": md, "models_dir_source": store.models_dir_source(),
+                "default_models_dir": store.default_models_dir(), "models_free_bytes": store.free_bytes(md)}
+
+    def set_settings(self, b: dict) -> dict:
+        if "models_dir" in b:
+            v = (b["models_dir"] or "").strip()
+            store.set_models_dir(None if v in ("", "default") else v)
+        return self.settings()
+
+    def move_models(self, folder: str) -> Job:
+        if not (folder or "").strip():
+            raise ValueError("choose a folder")
+        if any(j.status == "running" and j.kind == "pull" for j in self.jobs.values()):
+            raise ValueError("wait for the downloads to finish first")
+
+        def fn(job):
+            self.stop_serve()                          # the model server holds the file open
+            moved = store.move_models(folder, log=lambda *p: setattr(job, "progress", " ".join(map(str, p))))
+            job.progress = f"moved {len(moved)} model(s) to {store.models_dir()}"
+        return self.start_job("move", "move models", fn)
+
     def pull(self, ref: str) -> Job:
-        from .. import download
+        from .. import pull
         cat = K.load(self.catalog_source)
         name, quant = store.parse_ref(ref)
         if quant is None:                              # no quant named: the best file this machine runs (VRAM + RAM)
@@ -111,32 +152,16 @@ class App:
         m, quant, e = K.find(cat, name, quant)
         if not m.get("published", True):
             raise ValueError(f"{name}:{quant} is not published yet")
+        try:                                           # too old an engine: say so now, not after 20 GB
+            pull.check_version(name, quant, e)
+        except SystemExit as x:
+            raise ValueError(str(x)) from None
 
         def fn(job):
-            dst = store.model_path(name, quant)
-            download.fetch(download.hf_url(e["repo"], e["file"], e.get("revision", "main")), dst, e.get("sha256"),
-                           e.get("bytes"), out=_Progress(job))
-            store.write_meta(name, quant, {"kind": "catalog", "repo": e["repo"], "file": e["file"],
-                                           "sha256": e.get("sha256"), "license": m.get("license"),
-                                           "title": m["title"]})
+            # the same download as `atse pull`: the file, the MoE routing statistics (route.json), the store entry
+            pull.fetch(name, quant, m, e, out=_Progress(job))
             job.progress = "ready"
         return self.start_job("pull", f"{name}:{quant}", fn)
-
-    def convert(self, model: str, quant: str, name: str | None) -> Job:
-        from .. import convert as C
-        if quant not in Q.QUANTS:
-            raise ValueError(f"unknown quant {quant}")
-        if quant in Q.NEEDS_GPU and not hw.nvidia_gpus():
-            raise ValueError(f"{quant} needs an NVIDIA GPU to make")
-        name = name or store.slug(model)
-        store.parse_ref(f"{name}:{quant}")
-
-        def fn(job):
-            def log(*parts):
-                job.say(*parts)
-                job.progress = " ".join(str(p) for p in parts)
-            C.run(model, quant, name, log=log)
-        return self.start_job("convert", f"{name}:{quant}", fn)
 
     # ------------------------------------------------------------ model server
     def serve_status(self) -> dict:
@@ -146,10 +171,11 @@ class App:
         code = s["proc"].poll()
         if code is not None:
             self.served = None
-            return {"running": False, "exited": code, "ref": s["ref"]}
+            return {"running": False, "exited": code, "ref": s["ref"], "log": s.get("log"),
+                    "last_lines": tail(s.get("log"))}
         ready = False
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{s['port']}/health", timeout=2) as r:
+            with _LOCAL.open(f"http://127.0.0.1:{s['port']}/health", timeout=2) as r:
                 ready = r.status == 200
         except (urllib.error.URLError, OSError):
             pass
@@ -178,9 +204,15 @@ class App:
                 cmd.append("--host-embed")
             if p.get("peer") is not None:
                 cmd += ["--peer-device", str(p["peer"])]
+            if p.get("mtp"):                              # 12-17: MTP drafts where the plan says they pay
+                cmd += ["--mtp", str(p["mtp"])]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-        self.served = {"ref": ref, "proc": proc, "port": self.serve_port, "started": time.time(), "notes": notes}
+        log = server_log_path()
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "wb") as out:               # the model server's messages: why it stopped, if it does
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, creationflags=flags)
+        self.served = {"ref": ref, "proc": proc, "port": self.serve_port, "started": time.time(), "notes": notes,
+                       "log": log}
         return {**self.serve_status(), "notes": notes}
 
     def stop_serve(self) -> None:
@@ -268,8 +300,7 @@ def make_handler(app: App):
                     return self._json({**rep, "run_on": {"backend": backend, "device": dev, "free_mib": free},
                                        "models_dir": store.models_dir()})
                 if self.path == "/api/catalog":
-                    return self._json({"models": K.rows(K.load(app.catalog_source)), "quants": {
-                        q: {"desc": v["desc"], "needs_gpu": q in Q.NEEDS_GPU} for q, v in Q.QUANTS.items()}})
+                    return self._json({"models": K.rows(K.load(app.catalog_source))})
                 if self.path == "/api/installed":
                     return self._json({"models": [{k: m.get(k) for k in ("name", "quant", "bytes", "kind", "source",
                                                                          "repo", "added", "title", "license")}
@@ -278,6 +309,8 @@ def make_handler(app: App):
                     return self._json({"jobs": [j.view() for j in sorted(app.jobs.values(), key=lambda j: -j.started)]})
                 if self.path == "/api/serve":
                     return self._json(app.serve_status())
+                if self.path == "/api/settings":
+                    return self._json(app.settings())
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": str(e)}, 500)
             self._json({"error": "not found"}, 404)
@@ -287,12 +320,12 @@ def make_handler(app: App):
                 return
             try:
                 b = self._body()
-                if self.path == "/api/quants":
-                    return self._json(quants_for(b["model"], int(b.get("context") or 4096)))
                 if self.path == "/api/pull":
                     return self._json(app.pull(b["ref"]).view())
-                if self.path == "/api/convert":
-                    return self._json(app.convert(b["model"], b["quant"], b.get("name") or None).view())
+                if self.path == "/api/settings":
+                    return self._json(app.set_settings(b))
+                if self.path == "/api/move-models":
+                    return self._json(app.move_models(b.get("folder") or "").view())
                 if self.path == "/api/rm":
                     s = app.served
                     if s and store.parse_ref(s["ref"])[0] == store.parse_ref(b["ref"])[0]:
@@ -328,7 +361,7 @@ def make_handler(app: App):
                 body["temperature"] = float(b["temperature"])
             req = urllib.request.Request(st["url"] + "/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=3600) as r:
+            with _LOCAL.open(req, timeout=3600) as r:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")
@@ -340,24 +373,8 @@ def make_handler(app: App):
     return H
 
 
-def quants_for(model: str, context: int = 4096) -> dict:
-    if os.path.isdir(model):
-        src = model
-    else:
-        try:
-            from huggingface_hub import hf_hub_download
-        except ImportError as e:
-            raise ValueError("needs huggingface_hub: pip install huggingface_hub") from e
-        src = os.path.dirname(hf_hub_download(model, "config.json", token=os.environ.get("HF_TOKEN") or None))
-    shape = Q.model_shape(Q.read_config(src))
-    from ..cli import best_device
-    _, _, free = best_device(hw.report())
-    return {"model": model, "params_b": round(shape["params"] / 1e9, 2), "free_mib": free, "context": context,
-            "recommended": Q.recommend(shape, free, context), "rows": Q.table(shape, context)}
-
-
 def make_server(app: App, port: int = 0) -> http.server.ThreadingHTTPServer:
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    srv = LocalHTTPServer(("127.0.0.1", port), make_handler(app))
     srv.daemon_threads = True
     return srv
 
@@ -394,6 +411,20 @@ def main(argv: list[str] | None = None) -> int:
         app.stop_serve()
         srv.shutdown()
     return 0
+
+
+def server_log_path() -> str:
+    return os.path.join(store.home(), "logs", "model-server.log")
+
+
+def tail(path: str | None, n: int = 20) -> str:
+    """The last lines of a log file ('' if none)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 8192))
+            return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:])
+    except (OSError, TypeError):
+        return ""
 
 
 def free_port() -> int:

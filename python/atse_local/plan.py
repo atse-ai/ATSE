@@ -41,6 +41,7 @@ def model_facts(path: str) -> dict:
         "native_context": int(c.get("max_position_embeddings") or 0) or None,
         "moe": int(c.get("num_experts") or c.get("n_routed_experts") or 0) > 0,
         "experts": int(c.get("num_experts") or c.get("n_routed_experts") or 0),
+        "mtp": any(k.startswith("mtp.") for k in m.keys()),
     }
 
 
@@ -49,6 +50,24 @@ def kv_mib(f: dict, context: int, users: int = 1) -> int:
     per = 2 * f["kv_layers"] * f["kv_heads"] * f["head_dim"]          # K and V values per token
     b = per * (1.07 if context >= 4096 else 2.0) * context * users
     return int(b) >> 20
+
+
+# MTP drafts (2026-12-17): on by default for a model with an MTP head when one user decodes and most of the weights
+# sit on the GPU. Measured 12-16 on the 35B MoE: 16 GB card (~63% of the weights in VRAM) 1.35-1.4x decode, exact;
+# 6 GB card (~13%) no decode gain (35-46 vs 37.5 tok/s) and the head's memory costs GPU experts (prompt 110 vs 139).
+MTP_DRAFTS = 3
+MTP_MIN_GPU_SHARE = 0.4
+
+
+def mtp_choice(f: dict, p: dict) -> int:
+    """Drafts per verify step for plan `p` of model facts `f`: MTP_DRAFTS or 0 (off)."""
+    if not f.get("mtp") or p.get("users", 1) != 1 or p.get("placement") not in ("gpu", "split"):
+        return 0
+    if p["placement"] == "split":
+        share = p["gpu_mib"] / max(1, p["gpu_mib"] + p["ram_mib"])
+        if share < MTP_MIN_GPU_SHARE:
+            return 0
+    return MTP_DRAFTS
 
 
 def _place(f: dict, vram_free: int | None, ram_free: int | None, context: int, users: int) -> dict:
@@ -118,6 +137,7 @@ def fit(f: dict, rep: dict, *, purpose: str = "chat", context: int | None = None
     out["kv"] = "8-bit" if out["context"] >= 4096 else "16-bit"
     out["cpu_threads"] = threads if out["placement"] == "split" else None
     out["fits"] = out["placement"] != "none"
+    out["mtp"] = mtp_choice(f, out)
     out["notes"] = notes(f, out, rep)
     return out
 
@@ -139,6 +159,10 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
         out.append(f"input embedding ({gb(f.get('embed_mib', 0))}) kept in system RAM to fit the GPU (same speed)")
     out.append(f"context {p['context']:,} tokens ({p['kv']} KV cache, {gb(max(p['kv_mib'], 1))})"
                + (f" x {p['users']} users" if p["users"] > 1 else ""))
+    if f.get("mtp") and p.get("fits", p["placement"] != "none"):
+        out.append(f"MTP drafts on ({p['mtp']} per step): same output, ~1.4x faster decoding" if p.get("mtp") else
+                   "MTP drafts off: " + ("more than one user" if p.get("users", 1) > 1 else
+                                         "few experts fit the GPU, so drafts would not pay (the head's memory goes to experts)"))
     others = [g for g in rep.get("gpus") or [] if g["index"] not in (p.get("device"), p.get("peer"))]
     if p.get("peer") is not None:
         out.append(f"GPU {p['peer']} holds experts that would otherwise run on the CPU (multi-GPU overflow)")

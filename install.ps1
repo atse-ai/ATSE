@@ -9,11 +9,13 @@
 # (default %LOCALAPPDATA%\atse; models go to %USERPROFILE%\.atse). Uninstall: delete that folder (and the Start menu
 # shortcut with -App).
 #
-# Options: -App (desktop app + Start menu shortcut), -Version v0.1.0 (a given release), -Dir <folder>.
+# Options: -App (desktop app + Start menu shortcut), -Version v0.1.0 (a given release), -Dir <folder> (the app),
+# -ModelsDir <folder> (where models go, e.g. D:\AI\models; big models need tens of GB; change later: atse config).
 param(
     [switch]$App,
     [string]$Version = "latest",
     [string]$Dir = "",
+    [string]$ModelsDir = "",
     [string]$Wheel = ""                              # a local wheel instead of the release (testing)
 )
 $ErrorActionPreference = "Stop"
@@ -99,6 +101,19 @@ if ($App) {
     $s.Description = "ATSE Local: run models on this PC"
     $s.Save()
     Say "Start menu: ATSE Local"
+}
+
+# ---- the models folder (saved in the settings file, as `atse config models-dir` does)
+if ($ModelsDir) {
+    $py = Join-Path $Venv "Scripts\python.exe"
+    $code = "import json,os,sys;d=os.path.abspath(os.path.expanduser(sys.argv[1]));os.makedirs(d,exist_ok=True);" +
+            "h=os.path.abspath(os.environ.get('ATSE_HOME') or os.path.join(os.path.expanduser('~'),'.atse'));" +
+            "os.makedirs(h,exist_ok=True);p=os.path.join(h,'config.json');" +
+            "c=json.load(open(p,encoding='utf-8')) if os.path.exists(p) else {};c['models_dir']=d;" +
+            "json.dump(c,open(p,'w',encoding='utf-8'),indent=1);print(d)"
+    $md = & $py -c $code $ModelsDir
+    if ($LASTEXITCODE -ne 0) { Fail "cannot use $ModelsDir as the models folder" }
+    Say "models folder: $md"
 }
 
 Write-Host ""

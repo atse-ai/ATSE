@@ -104,9 +104,9 @@ srv = S.make_server(app, 0)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 URL = f"http://127.0.0.1:{srv.server_address[1]}/"
 
-# a demo convert job in progress (Jobs list)
-job = S.Job("convert", "mistral-7b-instruct:int4-g64")
-job.progress = "converting: 182 / 291 tensors, 2.6 GiB written"
+# a demo download in progress (Downloads page)
+job = S.Job("pull", "qwen3-32b:b4")
+job.progress = "41.3% 7.6 / 18.4 GB  48.2 MB/s  3:44 left"
 job.started = time.time() - 74
 app.jobs[job.id] = job
 
@@ -133,7 +133,6 @@ def cli(*args):
 CLI = [
     ("cli_doctor", "atse-local doctor", cli("doctor")),
     ("cli_models", "atse-local models", cli("models", "--catalog", cat_path)),
-    ("cli_quants", "atse-local quants Qwen/Qwen3-8B", cli("quants", qdir).replace(qdir, "Qwen/Qwen3-8B")),
     ("cli_list", "atse-local list", cli("list")),
     ("cli_help", "atse-local --help", cli("--help")),
 ]
@@ -228,13 +227,9 @@ async def main():
             await js("document.querySelector('aside nav button[data-v=models]').click()")
             await asyncio.sleep(1.2)
             await shot("app_models")
-            await js("document.querySelector('aside nav button[data-v=convert]').click();"
-                     f"document.querySelector('#srcModel').value={json.dumps(qdir)};"
-                     "document.querySelector('#checkBtn').click()")
-            await asyncio.sleep(2)
-            await js("document.querySelector('#srcModel').value='Qwen/Qwen3-8B';"
-                     "document.querySelector('.sum h2').textContent='Qwen/Qwen3-8B'")
-            await shot("app_convert", h=1180)
+            await js("document.querySelector('aside nav button[data-v=downloads]').click()")
+            await asyncio.sleep(1.2)
+            await shot("app_downloads")
             await js("document.querySelector('aside nav button[data-v=pc]').click()")
             await asyncio.sleep(1)
             await js("document.querySelectorAll('#details dd').forEach(d => { if (d.textContent.includes('.atse')) d.textContent = 'C:\\\\Users\\\\you\\\\.atse\\\\models'; })")

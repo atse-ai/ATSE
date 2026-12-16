@@ -1,4 +1,4 @@
-"""atse-local CLI: store, catalog, quant menu, downloads (local HTTP server), convert of a tiny model.
+"""atse-local CLI: store, catalog, downloads (local HTTP server), model folders, plans.
 CPU only: no model is loaded on a GPU."""
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import pytest
 
 from atse_local import catalog as K
 from atse_local import cli, download, hw, store
-from atse_local import quants as Q
 
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("ATSE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ATSE_MODELS_DIR", raising=False)     # 0.1.5 folders: the user's own settings stay out
     return tmp_path / "home"
 
 
@@ -27,7 +27,6 @@ def test_refs_and_store(tmp_path):
     for bad in ("../x", "a/b:c", "x:..", ""):
         with pytest.raises(ValueError):
             store.parse_ref(bad)
-    assert store.slug("Qwen/Qwen4-8B-Instruct") == "qwen4-8b-instruct"
     for q in ("b4", "int8"):
         p = store.model_path("m", q)
         os.makedirs(os.path.dirname(p))
@@ -56,7 +55,6 @@ def test_catalog():
     assert q == "b4" and e["file"].endswith(".atse")
 
 
-CFG8B = cli.EXAMPLES["~8B"]
 
 
 def test_catalog_pick_by_vram_and_ram():
@@ -81,19 +79,6 @@ def test_catalog_pick_by_vram_and_ram():
     q = next(x for x in cat["models"] if x["name"] == "qwen3.6-35b-a3b")
     # 0.1.4: only the Quality file is published (balanced / small were never built for release)
     assert q.get("published") and list(q["quants"]) == ["quality"] and q["quants"]["quality"]["split"]
-
-
-def test_quant_sizes_and_recommend():
-    s = Q.model_shape(CFG8B)
-    assert 7e9 < s["params"] < 9e9
-    sizes = {r["quant"]: r["weights_mib"] for r in Q.table(s)}
-    assert sizes["bf16"] > sizes["int8"] > sizes["int4-g64"] > sizes["int4"] > sizes["vq2"]
-    assert 14_000 < sizes["bf16"] < 17_500
-    assert Q.recommend(s, 16_000) == "int8"
-    assert Q.recommend(s, 8_000) in ("int4-g64", "mixed-4.5", "int4-g32", "int4")
-    assert Q.recommend(s, 2_000) == "int4"                     # nothing fits: smallest it can make
-    assert Q.recommend(s, 2_000, can_calibrate=True) == "vq2"
-    assert Q.recommend(Q.model_shape(cli.EXAMPLES["~1.7B"]), 16_000) == "bf16"
 
 
 def test_nvidia_smi_parse_and_device():
@@ -173,6 +158,28 @@ def test_multi_gpu_plan():
     assert a.gpus == "0,1" and a.gpu_mode == "overflow"
 
 
+def test_mtp_choice():
+    """12-17: MTP drafts on when the model has a head, one user decodes and most weights are on the GPU."""
+    from atse_local import plan as P
+    rep16 = _two_gpu_rep()
+    f = dict(_moe_facts(23300), mtp=True)
+    p = P.fit_gpus(f, rep16, gpus="0")
+    assert p["placement"] == "split" and p["mtp"] == P.MTP_DRAFTS
+    assert any("MTP drafts on" in n for n in p["notes"])
+    # a 6 GB card: few experts on the GPU -> off, with the reason
+    p = P.fit_gpus(f, rep16, gpus="1")
+    assert p["device"] == 1 and p["placement"] == "split" and p["mtp"] == 0
+    assert any("MTP drafts off" in n for n in p["notes"])
+    # no head: off and no note; several users: off
+    p = P.fit_gpus(_moe_facts(23300), rep16, gpus="0")
+    assert p["mtp"] == 0 and not any("MTP" in n for n in p["notes"])
+    assert P.mtp_choice(f, {"placement": "gpu", "users": 4}) == 0
+    assert P.mtp_choice(f, {"placement": "gpu", "users": 1}) == P.MTP_DRAFTS
+    # the CLI: no --mtp = the plan decides (None); --mtp 0 = off
+    assert cli.build_parser().parse_args(["serve", "x.atse"]).mtp is None
+    assert cli.build_parser().parse_args(["serve", "x.atse", "--mtp", "0"]).mtp == 0
+
+
 class _Range(http.server.BaseHTTPRequestHandler):
     data = b""
 
@@ -202,7 +209,8 @@ class _Range(http.server.BaseHTTPRequestHandler):
 @pytest.fixture()
 def server():
     _Range.data = os.urandom(3 * download.CHUNK + 123)
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Range)
+    from atse_local.app.server import LocalHTTPServer       # no reverse-DNS lookup at start (slow on macOS)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _Range)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}", _Range.data
     srv.shutdown()
@@ -238,29 +246,67 @@ def test_pull_from_catalog(tmp_path, server, monkeypatch, capsys):
     assert cli.main(["list"]) == 0 and "tiny:q4" in capsys.readouterr().out
 
 
-def _tiny_hf(d):
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    torch.manual_seed(0)
-    cfg = transformers.Qwen3Config(hidden_size=64, intermediate_size=160, num_hidden_layers=2, num_attention_heads=4,
-                                   num_key_value_heads=2, vocab_size=512, head_dim=16, tie_word_embeddings=True,
-                                   max_position_embeddings=512)
-    transformers.Qwen3ForCausalLM(cfg).to(torch.bfloat16).save_pretrained(d)
-    return str(d)
+def _tiny_catalog(tmp_path, data) -> str:
+    cp = tmp_path / "cat.json"
+    cp.write_text(json.dumps({"models": [{"name": "tiny", "title": "Tiny", "license": "apache-2.0", "quants": {
+        "q4": {"repo": "org/tiny", "file": "tiny.atse", "sha256": hashlib.sha256(data).hexdigest(),
+               "bytes": len(data)}}}]}))
+    return str(cp)
 
 
-@pytest.mark.parametrize("quant", ["bf16", "int4-g64", "mixed-4.5"])
-def test_convert_tiny(tmp_path, quant):
-    from atse_local import convert as C
-    src = _tiny_hf(tmp_path / "hf")
-    # the tiny tensors are below the converter's quantization size floor, so this checks the path, not the codes
-    dst = C.run(src, quant, "tiny", log=lambda *a: None)
-    assert os.path.isfile(dst) and store.installed()[0]["quant"] == quant
-    with pytest.raises(SystemExit, match="already installed"):
-        C.run(src, quant, "tiny", log=lambda *a: None)
-    with pytest.raises(SystemExit, match="no .safetensors"):
-        os.makedirs(tmp_path / "empty")
-        C.check_source(str(tmp_path / "empty"))
+def test_models_folder_setting(tmp_path, server, monkeypatch, capsys):
+    """0.1.5: the models folder is a saved setting; downloads go there; $ATSE_MODELS_DIR overrides it."""
+    url, data = server
+    monkeypatch.setenv("HF_ENDPOINT", url)
+    assert store.models_dir() == store.default_models_dir() and store.models_dir_source() == "default"
+    big = tmp_path / "big drive" / "models"                     # a space in the path, as on many PCs
+    assert cli.main(["config", "models-dir", str(big)]) == 0
+    assert store.models_dir() == str(big) and store.models_dir_source() == "config"
+    assert json.load(open(store.config_path()))["models_dir"] == str(big)
+    assert cli.main(["pull", "tiny:q4", "--catalog", _tiny_catalog(tmp_path, data)]) == 0
+    assert store.resolve("tiny:q4").startswith(str(big))
+    assert cli.main(["config"]) == 0 and str(big) in capsys.readouterr().out
+    monkeypatch.setenv("ATSE_MODELS_DIR", str(tmp_path / "env"))
+    assert store.models_dir() == str(tmp_path / "env") and store.models_dir_source() == "env"
+    monkeypatch.delenv("ATSE_MODELS_DIR")
+    assert cli.main(["config", "models-dir", "default"]) == 0
+    assert store.models_dir() == store.default_models_dir() and "models_dir" not in store.load_config()
+    with pytest.raises(SystemExit):                             # argparse: not one of the settings
+        cli.main(["config", "colour", "blue"])
+
+
+def test_free_space_checked_before_download(tmp_path, server, monkeypatch):
+    url, data = server
+    monkeypatch.setenv("HF_ENDPOINT", url)
+    monkeypatch.setattr(store, "free_bytes", lambda path: 10 << 20)          # 10 MB free: under the 1 GB margin
+    with pytest.raises(SystemExit, match="not enough disk space"):
+        cli.main(["pull", "tiny:q4", "--catalog", _tiny_catalog(tmp_path, data)])
+    assert not store.installed()
+    assert not any(f.endswith(".part") for _, _, fs in os.walk(store.home()) for f in fs)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_move_models(tmp_path, server, monkeypatch, copy):
+    """Same drive: renamed; another drive (forced here): copied, size + sha256 checked, then the original deleted.
+    The folder setting follows; moving into the same folder or a folder inside it is refused."""
+    url, data = server
+    monkeypatch.setenv("HF_ENDPOINT", url)
+    assert cli.main(["pull", "tiny:q4", "--catalog", _tiny_catalog(tmp_path, data)]) == 0
+    old = os.path.dirname(store.resolve("tiny:q4"))
+    with pytest.raises(SystemExit, match="already in"):
+        store.move_models(store.models_dir())
+    with pytest.raises(SystemExit, match="inside"):
+        store.move_models(os.path.join(store.models_dir(), "sub"))
+    new = tmp_path / "other"
+    moved = store.move_models(str(new), log=lambda *a: None, force_copy=copy)
+    assert moved == ["tiny:q4"] and store.models_dir() == str(new)
+    p = store.resolve("tiny:q4")
+    assert p.startswith(str(new)) and open(p, "rb").read() == data and not os.path.exists(old)
+    if copy:                                                    # a bad copy is refused, the original kept
+        monkeypatch.setattr(store, "_sha256", lambda path: "0" * 64)
+        with pytest.raises(SystemExit, match="sha256"):
+            store.move_models(str(tmp_path / "third"), log=lambda *a: None, force_copy=True)
+        assert store.resolve("tiny:q4") == p and store.models_dir() == str(new)
 
 
 def _rep(vram_free, ram_free=24000, gpus=1, cuda=True):

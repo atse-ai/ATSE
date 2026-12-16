@@ -17,8 +17,8 @@ ATSE stores and runs large language models on the GPU you already have. It is th
   model's config, tokenizer and license files embedded.
 - **Engines that run models in that format directly**: a native CUDA engine for NVIDIA, a portable engine for AMD,
   Intel, NVIDIA and Apple GPUs, a Rust core and a Python API.
-- **ATSE Local**: a desktop app and a CLI to download ready models, convert any Hugging Face model with the quant
-  type you pick, chat with it, and serve it as a local OpenAI-compatible API.
+- **ATSE Local**: a desktop app and a CLI to download ready ATSE models, chat with them, and serve them as a local
+  OpenAI-compatible API.
 
 Most stacks expand a model into another representation when they load it. ATSE keeps each weight matrix in the form
 it was stored in and executes it in that form, so what is on disk is what is in GPU memory.
@@ -59,39 +59,36 @@ context that keeps that placement, and as many API users as fit.
 One-off commands work too:
 
 ```
-atse app                                       # the desktop app: models, convert, chat
+atse app                                       # the desktop app: models, downloads, chat
 atse doctor                                    # your GPU, memory, and which models suit this PC
-atse quants Qwen/Qwen3-8B                      # the size of each quant for any Hugging Face model
-atse-local convert Qwen/Qwen3-8B --quant int4-g64
-atse run qwen3-8b:int4-g64                     # the terminal app with this model open
-atse serve qwen3-8b:int4-g64                   # OpenAI-compatible API at http://127.0.0.1:8080/v1
+atse models                                    # the ready ATSE models
+atse pull qwen3.6-35b-a3b:quality              # download one (resumes, checks the SHA-256)
+atse run qwen3.6-35b-a3b:quality               # the terminal app with this model open
+atse serve qwen3.6-35b-a3b:quality             # OpenAI-compatible API at http://127.0.0.1:8080/v1
 ```
 
-No account and no cloud: models are stored in `~/.atse/models/` (set `ATSE_HOME` to move it). Ready-made ATSE models
-on Hugging Face (`/models`, `/pull`) are being prepared.
+No account and no cloud. Ready-made ATSE models come from [huggingface.co/atse-ai](https://huggingface.co/atse-ai)
+(`/models`, `/pull`); downloads resume when interrupted and are checked (SHA-256) before use.
+
+**Where models go.** By default `~/.atse/models/`. Big models need tens of GB, so you can pick another drive:
+
+```
+atse config                              # the folders in use and the free space on each
+atse config models-dir D:\AI\models    # new downloads go here
+atse move-models D:\AI\models          # move the models you have (copied, checked, then deleted) and use the folder
+```
+
+Inside `atse`: `/folders`, `/set models-dir <folder>`, `/move-models <folder>`; in the desktop app: This computer >
+Storage. At install time: `-ModelsDir D:\AI\models` (Windows) or `--models-dir <folder>` (Linux, macOS). Every
+download checks the free space first. `ATSE_MODELS_DIR` (the models folder) and `ATSE_HOME` (settings
+and the default models folder) override the settings.
 
 > **Status: early.** Developers can also build from source (below); `pip install "atse[local,app]"` from a source
 > checkout gives the same commands.
 
-| Models | Convert | This computer |
-|---|---|---|
-| <img src="docs/images/atse_local/app_models.png" alt="Models" width="270"> | <img src="docs/images/atse_local/app_convert.png" alt="Convert" width="270"> | <img src="docs/images/atse_local/app_this_computer.png" alt="This computer" width="270"> |
-
-## Quant types
-
-Smaller quants use less memory and run faster; larger ones answer better. `convert` without `--quant` picks the best
-one that fits your GPU.
-
-| Quant | Bits / weight | Notes |
-|---|---|---|
-| `bf16` | 16 | original weights, lossless |
-| `int8` | ~8.3 | close to lossless |
-| `int4-g32` | ~5 | best plain 4-bit |
-| `int4-g64` | ~4.5 | good default |
-| `mixed-4.5` | ~4.5 | 4/8-bit per tensor, chosen by measured error |
-| `gptq-int4` | ~4.25 | calibrated 4-bit (GPTQ; made on an NVIDIA GPU) |
-| `int4` | ~4.25 | smallest plain 4-bit |
-| `vq2` | ~2.25 | 2-bit vector quantization for low memory (made on an NVIDIA GPU) |
+| Models | This computer |
+|---|---|
+| <img src="docs/images/atse_local/app_models.png" alt="Models" width="270"> | <img src="docs/images/atse_local/app_this_computer.png" alt="This computer" width="270"> |
 
 ## What the engine does
 

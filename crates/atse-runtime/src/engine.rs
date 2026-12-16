@@ -1728,6 +1728,10 @@ pub struct Engine {
     moe_arena: Option<(DeviceBuffer, u64, bool)>,
     /// M1 (2026-12-16): the overflow GPU running some cold experts in decode steps (see moe_peer_build)
     moe_peer: Option<MoePeer>,
+    /// 12-17: page-locked buffers for a split MoE layer's per-step copies (routing + input down, the CPU experts' sum
+    /// up) and the most tokens they hold. Copies from pageable memory went through the driver's staging and took
+    /// 15-146 us per layer depending on the server start (the suspected cause of slow starts); opt-in with ATSE_MOE_HOST_PINNED=1 until tested on the GPU (12-17).
+    moe_hio: Option<(atse_cuda::PinnedBuffer, atse_cuda::PinnedBuffer, usize)>,
     /// X5c: the MoE layer whose page-locked block was last copied into each arena (copies are in flight or done)
     moe_arena_copy: std::cell::Cell<[usize; 2]>,
     /// X5c: prompt chunks of at least this many tokens stage their cold experts (usize::MAX: never)
@@ -2024,6 +2028,9 @@ struct MoeSegGraph {
     graphs: Vec<Graph>,
     steps: Vec<MoeHostStep>,
 }
+
+/// 12-17: tokens per step that moe_hio's page-locked copies cover (decode and verify steps, short prompt chunks).
+const MOE_HIO_T: usize = 256;
 
 fn moe_trace_add(v: [f64; 3], slots: usize) {
     static S: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
@@ -3433,6 +3440,17 @@ impl Engine {
             && ctx.has_moe_dev() && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()))
             && layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.n_host > 0))
             && std::env::var("ATSE_MOE_SEG_GRAPHS").map_or(true, |v| v.trim() != "0");
+        let moe_hio = match c.moe.as_ref() {
+            Some(mc) if layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.n_host > 0))
+                && std::env::var("ATSE_MOE_HOST_PINNED").is_ok_and(|v| v.trim() == "1") => {
+                let cap = MOE_HIO_T;
+                match (ctx.pinned(cap * (c.hidden + 2 * mc.top_k) * 4), ctx.pinned(cap * c.hidden * 4)) {
+                    (Ok(a), Ok(b)) => Some((a, b, cap)),
+                    _ => None,       // no page-locked memory: the pageable copies as before
+                }
+            }
+            _ => None,
+        };
         let mut engine = Engine {
             moe_dev_all,
             moe_seg_graphs,
@@ -3443,6 +3461,7 @@ impl Engine {
             moe_stage: RefCell::new(None),
             moe_arena,
             moe_peer,
+            moe_hio,
             moe_stage_t: stage_min_t.unwrap_or(usize::MAX),
             moe_arena_held: RefCell::new((usize::MAX, Vec::new())),
             moe_arena_copy: std::cell::Cell::new([usize::MAX; 2]),
@@ -5257,8 +5276,17 @@ impl Engine {
         let (iv, wv) = (v(&mw.idx, t * k * 4)?, v(&mw.w, t * k * 4)?);
         let td0 = std::time::Instant::now();
         let pk = t * h + 2 * t * k;
+        let hio = self.moe_hio.as_ref().filter(|io| t <= io.2);
         let (ix, wt, xh) = if mw.logits.bytes() >= (pk * 4) as u64 {
-            let mut all = ctx.download_f32(mw.logits.view(), pk)?;
+            let mut all = if let Some((hin, _, _)) = hio {
+                // SAFETY: hin holds MOE_HIO_T * (h + 2k) f32 >= pk; nothing else reads or writes it, and the copy is
+                // complete after the synchronize (which also waits for the previous step's upload out of hout)
+                unsafe { ctx.download_into_nowait(hin.as_mut_ptr(), mw.logits.view(), (pk * 4) as u64)? };
+                ctx.synchronize()?;
+                unsafe { std::slice::from_raw_parts(hin.as_ptr().cast::<f32>(), pk) }.to_vec()
+            } else {
+                ctx.download_f32(mw.logits.view(), pk)?
+            };
             let ix: Vec<i32> = all[t * h + t * k..].iter().map(|f| f.to_bits() as i32).collect();
             let wt = all[t * h..t * h + t * k].to_vec();
             all.truncate(t * h);
@@ -5336,8 +5364,17 @@ impl Engine {
         }
         let td2 = std::time::Instant::now();
         let cb = v(&mw.mx, t * h * 4)?;
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), t * h * 4) };
-        ctx.upload_into(cb, bytes)?;
+        if let Some((_, hout, _)) = hio {
+            // SAFETY: hout holds MOE_HIO_T * h f32 >= t * h; the copy reads it on the context stream before the next
+            // host step writes it again (that step synchronizes first, see above)
+            unsafe {
+                std::ptr::copy_nonoverlapping(out.as_ptr(), hout.as_mut_ptr().cast::<f32>(), t * h);
+                ctx.upload_into_nowait(cb, std::slice::from_raw_parts(hout.as_ptr(), t * h * 4))?;
+            }
+        } else {
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), t * h * 4) };
+            ctx.upload_into(cb, bytes)?;
+        }
         if moe_trace() {
             moe_trace_add([(td1 - td0).as_secs_f64(), (td2 - td1).as_secs_f64(), td2.elapsed().as_secs_f64()], slots.len());
         }

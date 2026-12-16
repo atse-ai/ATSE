@@ -1,15 +1,14 @@
-"""`atse-local` (also `atse`): download, convert and run open models with the ATSE engine.
+"""`atse-local` (also `atse`): download and run ready ATSE models with the ATSE engine.
 
   atse                                       the interactive terminal app (chat, models, settings; /help)
   atse-local doctor                          what this machine has and what it can run
   atse-local models                          ready ATSE models in the catalog
   atse-local pull qwen3-8b:b4                download a ready model (resumes, checks sha256)
-  atse-local quants Qwen/Qwen4-8B            size and memory of each quant for a Hugging Face model
-  atse-local convert Qwen/Qwen4-8B --quant int4-g64   convert any Hugging Face model (default quant: fits your GPU)
   atse-local list | rm <model>               local models
+  atse-local config | move-models <folder>   where models go (and move the ones you have)
   atse-local run <model>                     chat in the terminal
   atse-local serve <model> --port 8080       OpenAI-compatible API on localhost
-  atse-local app                             the desktop app (models, convert, chat) in a window or the browser
+  atse-local app                             the desktop app (models, downloads, chat) in a window or the browser
 """
 from __future__ import annotations
 
@@ -24,7 +23,6 @@ from . import __version__
 from . import catalog as K
 from . import hw
 from . import plan as P
-from . import quants as Q
 from . import store
 
 
@@ -87,29 +85,7 @@ def cmd_doctor(a) -> int:
         print("\nready models for this machine, best first:")
         print(_table([[f"{r['model']}:{r['quant']}", _mib(r["size_mib"]) if r["size_mib"] else "-", mark[r["where"]],
                        "" if r["published"] else "coming soon"] for r in recs], ["model", "size", "runs", ""]))
-    if free:
-        print("\nwhat fits (weights + 4K context), for typical model sizes:")
-        rows = []
-        for label, cfg in EXAMPLES.items():
-            shape = Q.model_shape(cfg)
-            rows.append([label, Q.recommend(shape, free, can_calibrate=backend == "cuda")])
-        print(_table(rows, ["model size", "recommended quant"]))
     return 0
-
-
-# typical shapes for the doctor's table (only sizes matter)
-EXAMPLES = {
-    "~1.7B": {"hidden_size": 2048, "num_hidden_layers": 28, "vocab_size": 151936, "intermediate_size": 6144,
-              "num_attention_heads": 16, "num_key_value_heads": 8, "head_dim": 128, "tie_word_embeddings": True},
-    "~4B": {"hidden_size": 2560, "num_hidden_layers": 36, "vocab_size": 151936, "intermediate_size": 9728,
-            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "tie_word_embeddings": True},
-    "~8B": {"hidden_size": 4096, "num_hidden_layers": 36, "vocab_size": 151936, "intermediate_size": 12288,
-            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128},
-    "~14B": {"hidden_size": 5120, "num_hidden_layers": 40, "vocab_size": 151936, "intermediate_size": 17408,
-             "num_attention_heads": 40, "num_key_value_heads": 8, "head_dim": 128},
-    "~32B": {"hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 151936, "intermediate_size": 25600,
-             "num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 128},
-}
 
 
 def cmd_models(a) -> int:
@@ -119,12 +95,11 @@ def cmd_models(a) -> int:
              r["license"] or "?", "yes" if r["available"] else f"needs {r['requires']}" if r["requires"] else "soon"]
             for r in K.rows(cat)]
     print(_table(rows, ["model", "name", "size", "min VRAM", "license", "available"]))
-    print("\nany Hugging Face model: atse-local convert <org/repo> --quant <" + "|".join(Q.QUANTS) + ">")
     return 0
 
 
 def cmd_pull(a) -> int:
-    from . import download
+    from . import pull
     cat = K.load(a.catalog)
     name, quant = store.parse_ref(a.model)
     if quant is None:                                  # no quant named: the best file this machine runs
@@ -136,71 +111,23 @@ def cmd_pull(a) -> int:
     m, quant, e = K.find(cat, name, quant)
     if not m.get("published", True):
         raise SystemExit(f"{name}:{quant} is not published yet")
-    need = e.get("min_atse")                           # 0.1.4: files in a newer format (5-bit experts) name the engine
-    if need and K.version_tuple(__version__) < K.version_tuple(need):
-        raise SystemExit(f"{name}:{quant} needs atse {need} or newer (installed: {__version__}); update atse first")
-    dst = store.model_path(name, quant)
+    pull.check_version(name, quant, e)                 # before the size line: nothing to download on an old engine
     print(f"{m['title']} {quant}: {_mib((e.get('bytes') or 0) >> 20)} from huggingface.co/{e['repo']}")
-    download.fetch(download.hf_url(e["repo"], e["file"], e.get("revision", "main")), dst, e.get("sha256"),
-                   e.get("bytes"))
-    r = e.get("route")                                 # MoE: routing statistics, so the GPU keeps the most-used experts
-    if r:
-        download.fetch(download.hf_url(e["repo"], r["file"], e.get("revision", "main")),
-                       os.path.join(os.path.dirname(dst), "route.json"), r.get("sha256"), r.get("bytes"))
-    store.write_meta(name, quant, {"kind": "catalog", "repo": e["repo"], "file": e["file"], "sha256": e.get("sha256"),
-                                   "license": m.get("license"), "title": m["title"]})
-    print(f"ready: atse-local run {name}:{quant}")
-    return 0
-
-
-def cmd_quants(a) -> int:
-    from .convert import fetch_source
-    src = a.model if os.path.isdir(a.model) else None
-    if src is None:
-        try:
-            from huggingface_hub import hf_hub_download
-        except ImportError as e:
-            raise SystemExit("needs huggingface_hub: pip install huggingface_hub") from e
-        cfg_path = hf_hub_download(a.model, "config.json", token=os.environ.get("HF_TOKEN") or None)
-        src = os.path.dirname(cfg_path)
-    else:
-        src = fetch_source(src)
-    shape = Q.model_shape(Q.read_config(src))
-    _, _, free = best_device(hw.report())
-    rec = Q.recommend(shape, free, a.context)
-    rows = [[r["quant"] + (" *" if r["quant"] == rec else ""), _mib(r["weights_mib"]), _mib(r["need_mib"]),
-             "GPU" if r["needs_gpu_to_make"] else "CPU", r["desc"]] for r in Q.table(shape, a.context)]
-    print(f"{a.model}: ~{shape['params'] / 1e9:.1f}B parameters; memory at {a.context:,} context"
-          + (f"; free on this machine: {_mib(free)}" if free else ""))
-    print(_table(rows, ["quant", "weights", "to run", "made on", "what it is"]))
-    print("* recommended for this machine")
-    return 0
-
-
-def cmd_convert(a) -> int:
-    from . import convert as C
-    quant = a.quant
-    if quant is None:
-        src = C.fetch_source(a.model)
-        backend, _, free = best_device(hw.report())
-        quant = Q.recommend(Q.model_shape(Q.read_config(src)), free, can_calibrate=False)
-        print(f"no --quant given: {quant} fits this machine ({_mib(free)} free)")
-    if quant in Q.NEEDS_GPU and not hw.nvidia_gpus():
-        raise SystemExit(f"{quant} needs an NVIDIA GPU to make; pick int4-g64, int4 or mixed-4.5")
-    dst = C.run(a.model, quant, a.name, revision=a.revision, force=a.force)
-    name = os.path.basename(os.path.dirname(os.path.dirname(dst)))
-    print(f"ready: atse-local run {name}:{quant}")
+    pull.fetch(name, quant, m, e)
+    print(f"ready: atse run {name}:{quant}")
     return 0
 
 
 def cmd_list(a) -> int:
     have = store.installed()
     if not have:
-        print(f"no models in {store.models_dir()}: atse-local models / pull / convert")
+        print(f"no models in {store.models_dir()}: atse models / pull (another folder: atse config)")
         return 0
     rows = [[f"{m['name']}:{m['quant']}", _mib(m["bytes"] >> 20), m.get("kind", "?"), m.get("source") or m.get("repo")
              or "", m.get("added", "")] for m in have]
     print(_table(rows, ["model", "size", "from", "source", "added"]))
+    md = store.models_dir()
+    print(f"\nin {md} ({store.fmt_gb(store.free_bytes(md))} free); another folder: atse config models-dir <folder>")
     return 0
 
 
@@ -290,8 +217,9 @@ def cmd_serve(a) -> int:
         cmd += ["--parallel", str(p["users"])]
         if a.prefix_cache is not None:
             cmd += ["--prefix-cache", str(a.prefix_cache)]
-    if getattr(a, "mtp", 0):
-        cmd += ["--mtp", str(a.mtp)]
+    mtp = a.mtp if getattr(a, "mtp", None) is not None else p.get("mtp", 0)   # 12-17: the plan decides unless given
+    if mtp:
+        cmd += ["--mtp", str(mtp)]
     if getattr(a, "draft_vocab", None):
         cmd += ["--draft-vocab", a.draft_vocab]
     if a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -305,6 +233,49 @@ def cmd_app(a) -> int:
     argv = ["--serve-port", str(a.serve_port)] + (["--browser"] if a.browser else []) + \
         (["--catalog", a.catalog] if a.catalog else []) + (["--port", str(a.port)] if a.port else [])
     return app_main(argv)
+
+
+def show_config() -> list[tuple[str, str]]:
+    """The folder settings as (label, value) rows, for `atse config`, the terminal app and the desktop app."""
+    md = store.models_dir()
+    src = {"env": " (from $ATSE_MODELS_DIR)", "config": "", "default": " (default)"}[store.models_dir_source()]
+    have = store.installed()
+    return [("models folder", f"{md}{src}"),
+            ("  models there", f"{len(have)}, {store.fmt_gb(sum(m['bytes'] for m in have))}"),
+            ("  free on that drive", store.fmt_gb(store.free_bytes(md))),
+            ("settings file", store.config_path())]
+
+
+def cmd_config(a) -> int:
+    key, value = a.key, a.value
+    if key is None:
+        for k, v in show_config():
+            print(f"{k:28s} {v}")
+        print("\nchange: atse config models-dir <folder> (`default` resets it); move the models you have: "
+              "atse move-models <folder>")
+        return 0
+    if value is None:
+        raise SystemExit(f"usage: atse config {key} <value>")
+    if key == "models-dir":
+        old = store.models_dir()
+        new = store.set_models_dir(None if value == "default" else value)
+        print(f"models folder: {new}")
+        if store.models_dir_source() == "env":
+            print("note: $ATSE_MODELS_DIR is set and overrides this setting")
+        left = [d for d in (os.listdir(old) if os.path.isdir(old) else []) if os.path.isdir(os.path.join(old, d))]
+        if left and os.path.normcase(old) != os.path.normcase(new):
+            print(f"the models in {old} stay there and are not listed now; to bring them: "
+                  f"atse config models-dir {old} && atse move-models {new}")
+    else:
+        raise SystemExit(f"unknown setting {key!r}: models-dir")
+    return 0
+
+
+def cmd_move_models(a) -> int:
+    moved = store.move_models(a.folder)
+    print(f"moved {len(moved)} model(s); models folder: {store.models_dir()}" if moved else
+          f"no models to move; models folder: {store.models_dir()}")
+    return 0
 
 
 def cmd_shell(a) -> int:
@@ -330,23 +301,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("model")
     s.add_argument("--catalog", default=None)
     s.set_defaults(fn=cmd_pull)
-    s = sub.add_parser("quants", help="size and memory of each quant for a Hugging Face model or local folder")
-    s.add_argument("model")
-    s.add_argument("--context", type=int, default=4096)
-    s.set_defaults(fn=cmd_quants)
-    s = sub.add_parser("convert", help="convert a Hugging Face model (org/repo or a local folder) to ATSE")
-    s.add_argument("model")
-    s.add_argument("--quant", choices=list(Q.QUANTS), default=None, help="default: the best that fits this machine")
-    s.add_argument("--name", default=None, help="local name (default from the repo name)")
-    s.add_argument("--revision", default=None)
-    s.add_argument("--force", action="store_true")
-    s.set_defaults(fn=cmd_convert)
-    s = sub.add_parser("app", help="the desktop app: models, convert and chat in one window")
+    s = sub.add_parser("app", help="the desktop app: models, downloads and chat in one window")
     s.add_argument("--browser", action="store_true", help="open in the web browser instead of an app window")
     s.add_argument("--port", type=int, default=0)
     s.add_argument("--serve-port", type=int, default=8080)
     s.add_argument("--catalog", default=None)
     s.set_defaults(fn=cmd_app)
+    s = sub.add_parser("config", help="where models go (no args: show the folder and its free space)")
+    s.add_argument("key", nargs="?", choices=["models-dir"], default=None)
+    s.add_argument("value", nargs="?", default=None, help="a folder, or `default`")
+    s.set_defaults(fn=cmd_config)
+    s = sub.add_parser("move-models", help="move your models to another folder (and use it from now on)")
+    s.add_argument("folder")
+    s.set_defaults(fn=cmd_move_models)
     s = sub.add_parser("list", help="local models")
     s.set_defaults(fn=cmd_list)
     s = sub.add_parser("rm", help="delete a local model: name[:quant]")
@@ -374,9 +341,10 @@ def build_parser() -> argparse.ArgumentParser:
                                 "needs its own KV cache of --context tokens")
             s.add_argument("--prefix-cache", type=int, default=None,
                            help="with --parallel: prompt states kept for reuse by later requests (default 8, 0 = off)")
-            s.add_argument("--mtp", type=int, default=0,
+            s.add_argument("--mtp", type=int, default=None,
                            help="speculative decoding with the model's MTP head (models that have one): drafts per round "
-                                "while one request generates (1-3, e.g. 2; 0 = off); same output, faster for one user")
+                                "while one request generates (1-3; 0 = off); same output, faster for one user. "
+                                "Default: on (3) when most of the model fits the GPU, off on small cards")
             s.add_argument("--draft-vocab", default=None,
                            help="with --mtp: frequency-ranked token ids (scripts/draft_vocab.py) for cheaper drafts")
         s.set_defaults(fn=fn)

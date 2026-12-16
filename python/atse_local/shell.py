@@ -29,7 +29,9 @@ COMMANDS = {
     "use": "<model>  open a model for chat",
     "setup": "the settings fitted to this PC for the open model, and why",
     "set": "context <n> | device <n> | gpus auto|0,1 | gpu-mode auto|single|overflow | users <n> | thinking on|off | "
-           "system <text> | auto  change a setting",
+           "system <text> | models-dir <folder> | auto  change a setting",
+    "folders": "where models go, and the free space there",
+    "move-models": "<folder>  move your models to another folder (and use it from now on)",
     "doctor": "this PC's GPUs, RAM, CPU and engines",
     "new": "start a new conversation",
     "undo": "remove the last exchange",
@@ -227,6 +229,12 @@ class Shell:
         if p.get("peer") is not None:
             opts["peer_device"] = p["peer"]
             print(dim(p["gpu_why"]))
+        if self.facts and self.facts.get("mtp"):
+            # 12-17: the head (and its verify buffers) is loaded only when the plan drafts with it
+            if p.get("mtp"):
+                os.environ.pop("ATSE_MTP", None)
+            else:
+                os.environ["ATSE_MTP"] = "0"
         try:
             self.chat = Chat(path, context=p["context"], device=p["device"] or 0, system=self.over.get("system"),
                              thinking=None if th is None else th == "on", **opts)
@@ -268,6 +276,14 @@ class Shell:
     def set(self, arg: str) -> None:
         k, _, v = arg.partition(" ")
         v = v.strip()
+        if k == "models-dir":                                       # saved for every front end (config.json)
+            from .cli import cmd_config
+            import argparse
+            if not v:
+                print(bad("usage: /set models-dir <folder> | default"))
+                return
+            cmd_config(argparse.Namespace(key=k, value=v))
+            return
         if k == "auto":
             self.over = {}
         elif k in ("context", "device", "users") and v.isdigit():
@@ -392,6 +408,8 @@ class Shell:
             cmd.append("--host-embed")
         if p.get("peer") is not None:
             cmd += ["--peer-device", str(p["peer"])]
+        if p.get("mtp"):
+            cmd += ["--mtp", str(p["mtp"])]
         log = open(os.path.join(store.home(), "serve.log"), "w", encoding="utf-8")
         self.server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         print(good(f"API starting: http://127.0.0.1:{port}/v1") + dim(f"  (model id {ref.split(':')[0]!r}, "
@@ -438,6 +456,19 @@ class Shell:
                     print(dim("last exchange removed"))
             elif cmd == "stats":
                 self.stats()
+            elif cmd == "folders":
+                from .cli import show_config
+                for k, v in show_config():
+                    print(f"  {k:28s} {v}")
+                print(dim("  change: /set models-dir <folder>; /move-models <folder> moves the models you have"))
+            elif cmd == "move-models" and arg:
+                if self.server is not None and self.server.poll() is None:
+                    self.stop_server()           # the API holds the model file open (Windows cannot move it)
+                if self.ref:                     # the open model's file moves: close it first
+                    self.close()
+                    self.ref = None
+                moved = store.move_models(arg)
+                print(f"moved {len(moved)} model(s); models folder: {store.models_dir()}")
             elif cmd == "pull" and arg:
                 from .cli import cmd_pull
                 import argparse
