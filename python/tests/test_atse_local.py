@@ -109,6 +109,69 @@ def test_nvidia_smi_parse_and_device():
                                       "ram": {"free_mib": 1}})
 
 
+def _two_gpu_rep(link1: float | None = 1.0, free1: int = 5900) -> dict:
+    g = hw.parse_nvidia_smi(f"0, NVIDIA GeForce RTX 5070 Ti, 16303, 15000, 12.0, 5, 16\n"
+                            f"1, GTX 1660 Ti, 6144, {free1}, 7.5, 3, 1\n")
+    if link1 is None:
+        g[1]["link_gbs"] = None
+    elif link1 != 1.0:
+        g[1]["link_gbs"] = link1
+    return {"gpus": g, "backends": {"cuda": True, "portable": False, "cpu": True},
+            "ram": {"free_mib": 24000}, "cpu": {"expert_threads": 11}}
+
+
+def _moe_facts(size_mib: int = 21675) -> dict:
+    return {"embed_mib": 970, "path": "x.atse", "size_mib": size_mib, "layers": 40, "kv_layers": 10, "kv_heads": 2,
+            "head_dim": 256, "native_context": 262144, "moe": True, "experts": 256}
+
+
+def test_multi_gpu_plan():
+    from atse_local import plan as P
+    # the PCIe link from nvidia-smi: gen 3 x1 ~1 GB/s, gen 5 x16 ~63 GB/s
+    rep = _two_gpu_rep()
+    assert rep["gpus"][1]["link_gbs"] == 1.0 and rep["gpus"][0]["link_gbs"] == 63.0
+    assert P.parse_gpus(None) is None and P.parse_gpus("auto") is None and P.parse_gpus("1,0") == [1, 0]
+    for bad in ("0,0", "x", "-1"):
+        with pytest.raises(ValueError):
+            P.parse_gpus(bad)
+    # a MoE split between GPU 0 and RAM: auto puts a second GPU on a fast link to work as the overflow for experts
+    p = P.fit_gpus(_moe_facts(), _two_gpu_rep(link1=15.8))
+    assert p["placement"] == "split" and p["device"] == 0
+    assert p["gpu_mode"] == "overflow" and p["peer"] == 1
+    assert "GPU 1" in p["gpu_why"] and any("overflow" in n for n in p["notes"])
+    # PCIe 3 x1 (measured 12-16: slower than the CPU): auto leaves it out and says why; an explicit overflow uses it
+    p = P.fit_gpus(_moe_facts(), rep)
+    assert p["gpu_mode"] == "single" and p["peer"] is None
+    assert any("too slow for automatic use" in n for n in p["notes"])
+    p = P.fit_gpus(_moe_facts(), rep, mode="overflow")
+    assert p["gpu_mode"] == "overflow" and p["peer"] == 1
+    assert any("slow PCIe link" in n for n in p["notes"])
+    # single: the user's choice wins
+    p = P.fit_gpus(_moe_facts(), rep, mode="single")
+    assert p["gpu_mode"] == "single" and p["peer"] is None
+    # a model that fits GPU 0: no overflow (auto), and an explicit overflow is refused with a reason
+    small = _moe_facts(size_mib=9000)
+    assert P.fit_gpus(small, rep)["peer"] is None
+    with pytest.raises(ValueError, match="overflow"):
+        P.fit_gpus(small, rep, mode="overflow")
+    # a second GPU without room or on a too-slow link is left out (auto), refused when asked for
+    for r in (_two_gpu_rep(free1=900), _two_gpu_rep(link1=0.4)):
+        assert P.fit_gpus(_moe_facts(), r)["peer"] is None
+        with pytest.raises(ValueError):
+            P.fit_gpus(_moe_facts(), r, mode="overflow")
+    # only GPU 0 allowed: single
+    assert P.fit_gpus(_moe_facts(), rep, gpus="0")["peer"] is None
+    # planned modes are named but refused for now; unknown GPUs refused
+    for m in ("split", "replicas"):
+        with pytest.raises(ValueError, match="not available yet"):
+            P.fit_gpus(_moe_facts(), rep, mode=m)
+    with pytest.raises(ValueError):
+        P.fit_gpus(_moe_facts(), rep, gpus="0,3")
+    # the CLI takes the options
+    a = cli.build_parser().parse_args(["serve", "x.atse", "--gpus", "0,1", "--gpu-mode", "overflow"])
+    assert a.gpus == "0,1" and a.gpu_mode == "overflow"
+
+
 class _Range(http.server.BaseHTTPRequestHandler):
     data = b""
 
@@ -260,3 +323,35 @@ def test_version_tuple_and_min_atse():
     assert K.version_tuple("0.1.10") > K.version_tuple("0.1.9")
     m, _, e = K.find(K.load(), "qwen3.6-35b-a3b", "quality")
     assert e.get("min_atse") and K.version_tuple(e["min_atse"]) >= (0, 1, 4)    # 5-bit experts need 0.1.4
+
+
+def test_ram_parsers_any_os():
+    # macOS vm_stat: free + inactive + speculative pages at the stated page size
+    text = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               65536.\n"
+            "Pages active:                            400000.\n"
+            "Pages inactive:                          131072.\n"
+            "Pages speculative:                        65536.\n")
+    assert hw.parse_vm_stat(text) == (65536 + 131072 + 65536) * 16384 >> 20
+    assert hw.parse_vm_stat("") is None
+    assert hw.parse_vm_stat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages active: 5.\n") is None
+    # nvidia-smi without the PCIe fields (older drivers): the GPU is still listed, link unknown
+    g = hw.parse_nvidia_smi("0, NVIDIA GeForce RTX 3060, 12288, 11000, 8.6\n")[0]
+    assert g["vram_mib"] == 12288 and g["link_gbs"] is None
+    # any OS: ram_mib answers without raising
+    r = hw.ram_mib()
+    assert set(r) == {"total_mib", "free_mib"}
+
+
+def test_saved_gpu_choice(monkeypatch, tmp_path):
+    # /set gpus and /set gpu-mode in the `atse` app hold for `atse serve` and the web app (no flag given)
+    from atse_local import shell as S
+    monkeypatch.setenv("ATSE_HOME", str(tmp_path / "home"))
+    assert S.saved_gpu_choice() == (None, None)
+    os.makedirs(tmp_path / "home")
+    with open(tmp_path / "home" / S.STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"settings": {"gpus": "0,1", "gpu_mode": "overflow"}}, f)
+    assert S.saved_gpu_choice() == ("0,1", "overflow")
+    with open(tmp_path / "home" / S.STATE_FILE, "w", encoding="utf-8") as f:
+        f.write("not json")
+    assert S.saved_gpu_choice() == (None, None)

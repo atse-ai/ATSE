@@ -42,7 +42,75 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// macOS (2026-12-16): total from sysctl hw.memsize; available = free + inactive + speculative pages (as `vm_stat`
+/// and Activity Monitor count reclaimable memory) from host_statistics64, in units of the VM page size.
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::SystemMemory;
+    use std::ffi::{c_char, c_int, c_void};
+
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    const HOST_VM_INFO64: c_int = 4;
+
+    extern "C" {
+        fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize)
+                        -> c_int;
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+        fn getpagesize() -> c_int;
+    }
+
+    pub fn query() -> Option<SystemMemory> {
+        let mut total = 0u64;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: hw.memsize is a u64; oldp / oldlenp point at one, the name is NUL-terminated
+        let r = unsafe { sysctlbyname(b"hw.memsize\0".as_ptr().cast(), (&mut total as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+        if r != 0 || total == 0 {
+            return None;
+        }
+        let mut vm = VmStatistics64::default();
+        let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<c_int>()) as u32;
+        // SAFETY: vm is a vm_statistics64 sized `count` natural_t words, as HOST_VM_INFO64 requires
+        let kr = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, (&mut vm as *mut VmStatistics64).cast(), &mut count) };
+        // SAFETY: plain libc call
+        let page = u64::try_from(unsafe { getpagesize() }).unwrap_or(4096);
+        if kr != 0 {
+            return None;
+        }
+        let avail = (u64::from(vm.free_count) + u64::from(vm.inactive_count) + u64::from(vm.speculative_count)) * page;
+        Some(SystemMemory { total_bytes: total, available_bytes: avail.min(total) })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod imp {
     pub fn query() -> Option<super::SystemMemory> {
         None

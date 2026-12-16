@@ -506,6 +506,12 @@ impl PinnedBuffer {
         self.len
     }
 
+    /// M1 (2026-12-16): start of the buffer for asynchronous device copies the caller orders itself (it must not read
+    /// or write the bytes a pending copy uses until that copy's stream is synchronized).
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
     fn wait(&mut self) -> Result<()> {
         if let Some(ctx) = self.pending.take() {
             ctx.synchronize()?;
@@ -617,6 +623,16 @@ impl Context {
     pub unsafe fn upload_into_nowait(&self, dst: DView, src: &[u8]) -> Result<()> {
         dst.need(src.len() as u64, "upload_into_nowait")?;
         self.check(unsafe { (self.api().memcpy_h2d)(self.raw(), dst.ptr, src.as_ptr().cast(), src.len() as u64) })
+    }
+
+    /// M1 (2026-12-16): copy `bytes` device bytes from `src` to host memory at `dst` in stream order, without waiting.
+    ///
+    /// # Safety
+    /// `dst` must be writable for `bytes` bytes and not be touched until [`Self::synchronize`] returns; page-locked
+    /// memory (a [`PinnedBuffer`]) makes the copy truly asynchronous.
+    pub unsafe fn download_into_nowait(&self, dst: *mut u8, src: DView, bytes: u64) -> Result<()> {
+        src.need(bytes, "download_into_nowait")?;
+        self.check(unsafe { (self.api().memcpy_d2h)(self.raw(), dst.cast(), src.ptr, bytes) })
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<DeviceBuffer> {

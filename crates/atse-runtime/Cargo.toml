@@ -13,6 +13,7 @@ atse-shards.workspace = true
 atse-compression.workspace = true
 atse-cuda.workspace = true
 atse-nra.workspace = true
+atse-memory.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 half.workspace = true

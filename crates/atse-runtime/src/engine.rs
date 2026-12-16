@@ -54,6 +54,10 @@ pub struct EngineOptions {
     /// YaRN RoPE scaling applied at load time, overriding config.json's: runs the model past its trained context
     /// (e.g. Qwen3 factor 4 over 32768 = 131072 positions). None = config.json's scaling (usually none).
     pub rope_yarn: Option<Yarn>,
+    /// M1 (2026-12-16) multi-GPU "overflow": a second CUDA device that holds the best-ranked cold experts of a split
+    /// MoE file (the ones that would otherwise run on the CPU); decode steps run them there while the CPU runs the
+    /// rest. None = off (ATSE_MOE_PEER=<device> sets it when the caller does not).
+    pub moe_peer_device: Option<i32>,
 }
 
 /// Execution strategy of ECSQ linears (ATSE-NRA Phase 3, PHASE_3_ECSQ_FUSED_EXECUTION.md).
@@ -456,6 +460,7 @@ impl Default for EngineOptions {
             ecsq_group: true,
             verify: false,
             rope_yarn: None,
+            moe_peer_device: None,
         }
     }
 }
@@ -879,6 +884,120 @@ struct MoeLayer {
     /// side stream while the previous layer runs), and which of the two arenas the layer stages into
     pin: Option<atse_cuda::PinnedBuffer>,
     spar: usize,
+    /// M1 (2026-12-16): this layer's experts on the overflow GPU: their device parts (one buffer) and an expert table
+    /// on that GPU listing only them (zero entries are skipped by the kernels); `on_peer[e]` marks them
+    peer: Option<(DeviceBuffer, DeviceBuffer)>,
+    on_peer: Vec<bool>,
+}
+
+/// M1 (2026-12-16): the overflow GPU of a split MoE engine: its context and decode scratch for up to `PEER_T` tokens
+/// (input rows, expert ids and weights in; routed sum out), with page-locked host staging for both directions.
+struct MoePeer {
+    ctx: Context,
+    x: DeviceBuffer,
+    idx: DeviceBuffer,
+    w: DeviceBuffer,
+    out: DeviceBuffer,
+    scratch: DeviceBuffer,
+    /// [PEER_T * hidden] f32 rows, then [PEER_T * top_k] i32 ids, then [PEER_T * top_k] f32 weights
+    hin: atse_cuda::PinnedBuffer,
+    /// [PEER_T * hidden] f32
+    hout: atse_cuda::PinnedBuffer,
+}
+
+/// M1: most tokens of a step the overflow GPU takes (decode, verify steps, small batches); longer steps keep the CPU /
+/// staging paths for every cold expert.
+const PEER_T: usize = 16;
+
+/// M1: upload the selected cold experts of every split layer to the overflow GPU and build its per-layer tables and
+/// scratch. A layer that cannot be described (no device table) keeps the CPU for all its cold experts. None when no
+/// expert was selected or the GPU refuses the buffers (the CPU runs every cold expert, as without the option).
+fn moe_peer_build(pc: Context, layers: &mut [Layer], sel: &[Vec<bool>], experts: usize, h: usize, inter: usize, k: usize)
+                  -> Result<Option<MoePeer>> {
+    let mut placed = (0usize, 0u64);
+    for (li, l) in layers.iter_mut().enumerate() {
+        let Some(m) = l.moe.as_mut().filter(|m| m.n_host > 0 && m.dev.is_some()) else { continue };
+        let Some(row) = sel.get(li).filter(|r| r.iter().any(|&x| x)) else { continue };
+        let Some((_, spec)) = m.dev.as_ref() else { continue };
+        let (skind, sgroup) = (spec.kind, spec.group);
+        let mut offs = vec![u64::MAX; m.experts.len()];
+        let mut total = 0u64;
+        for (e, ex) in m.experts.iter().enumerate() {
+            if let (ExpertW::Host(hx), true) = (ex, row.get(e).copied().unwrap_or(false)) {
+                offs[e] = total;
+                total += moe_stage_bytes(&hx.0);
+            }
+        }
+        if total == 0 {
+            continue;
+        }
+        let buf = match pc.alloc(total) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[atse] MoE overflow GPU: layer {} experts ({:.0} MiB) refused ({e}): they stay on the CPU",
+                          m.layer, total as f64 / 1048576.0);
+                continue;
+            }
+        };
+        let base = buf.view().ptr();
+        let mut t = vec![0u64; experts * 7];
+        let mut on = vec![false; m.experts.len()];
+        let mut ok = true;
+        for (e, ex) in m.experts.iter().enumerate() {
+            let ExpertW::Host(hx) = ex else { continue };
+            if offs[e] == u64::MAX {
+                continue;
+            }
+            let mats = [&hx.0.g, &hx.0.u, &hx.0.d];
+            // as the staging table: one kernel spec per layer (kind, group) and gate/up at one width
+            if mats.iter().any(|mm| mm.as_nra().is_some_and(|q| q.kind != skind || q.group_size() != sgroup)) {
+                ok = false;
+                break;
+            }
+            let (fg, fu, fd) = (mats[0].dev_bits(), mats[1].dev_bits(), mats[2].dev_bits());
+            if fg != fu {
+                ok = false;
+                break;
+            }
+            let mut p = offs[e];
+            for (i, mm) in mats.iter().enumerate() {
+                let parts = mm.dev_bytes();
+                let [a, b] = mm.dev_parts().map(|x| (x as u64 + 255) & !255);
+                pc.upload_into(buf.view().slice(p, parts[0].len() as u64)?, parts[0])?;
+                pc.upload_into(buf.view().slice(p + a, parts[1].len() as u64)?, parts[1])?;
+                t[e * 7 + 2 * i] = base + p;
+                t[e * 7 + 2 * i + 1] = base + p + a;
+                p += a + b;
+            }
+            t[e * 7 + 6] = fg as u64 | if fd != fg { (fd as u64) << 8 } else { 0 };
+            on[e] = true;
+        }
+        if !ok {
+            continue;
+        }
+        let bytes: Vec<u8> = t.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let tab = pc.upload(&bytes)?;
+        placed = (placed.0 + on.iter().filter(|&&x| x).count(), placed.1 + total);
+        m.peer = Some((buf, tab));
+        m.on_peer = on;
+    }
+    if placed.0 == 0 {
+        return Ok(None);
+    }
+    let f = |n: usize| pc.alloc((n * 4) as u64);
+    let peer = MoePeer {
+        x: f(PEER_T * h)?,
+        idx: f(PEER_T * k)?,
+        w: f(PEER_T * k)?,
+        out: f(PEER_T * h)?,
+        scratch: pc.alloc(pc.moe_b4_scratch(PEER_T, k, h, inter)?)?,
+        hin: pc.pinned(PEER_T * (h + 2 * k) * 4)?,
+        hout: pc.pinned(PEER_T * h * 4)?,
+        ctx: pc,
+    };
+    eprintln!("[atse] MoE overflow GPU {}: {} experts resident ({:.0} MiB); decode steps run them there", peer.ctx.device(),
+              placed.0, placed.1 as f64 / 1048576.0);
+    Ok(Some(peer))
 }
 
 /// MoE scratch, sized for `prefill_chunk` tokens.
@@ -908,6 +1027,21 @@ pub const MAX_BATCH: usize = 128;
 /// S2: tokens of a verify step whose following states are kept for rollback (verify steps of up to TOK_SNAP + 1
 /// tokens: 7 drafts; S2.3 lookup drafts are up to 7 long). 9B hybrid model: ~224 MB, allocated on the first verify step.
 const TOK_SNAP: usize = 7;
+
+/// S2 / T1 (2026-12-16): bytes of the per-token snapshot buffers (conv, delta state) for `layers` layers: the size the
+/// split plan reserves and `ensure_tok_snap` allocates (35B-A3B: 26 + 280 MiB).
+fn tok_snap_bytes(hy: &crate::config::Hybrid, layers: usize) -> (u64, u64) {
+    let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
+    let n = layers as u64 * TOK_SNAP as u64;
+    (n * (3 * cc * 4) as u64, n * Context::hyb_state_bytes(hy.v_heads, hy.v_dim))
+}
+
+/// T1: ATSE_MTP_MEM=1 prints free GPU memory at each lazy speculative-decoding allocation (what the split plan must
+/// keep free for MTP).
+fn mtp_mem_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_MTP_MEM").is_ok_and(|v| v == "1"))
+}
 
 /// S2: verify-step state snapshots (ATSE_SPEC_SNAP, default on; 0 = save before the step and re-run on rejection).
 fn spec_snap_env() -> bool {
@@ -1070,19 +1204,23 @@ fn expert_of(name: &str) -> Option<(usize, usize)> {
 /// (the JSON ATSE_MOE_STATS writes: per layer routing counts and weights) from ATSE_MOE_ROUTE, else <model>.route.json or
 /// route.json next to the model; without one, the same count per layer in index order. Returns (arena bytes of the
 /// GPU experts, cold flags [layer][expert] or None when all stay on the GPU).
+/// M1 (2026-12-16): `peer` = bytes free for experts on an overflow GPU; the returned peer flags [layer][expert] mark the
+/// best-ranked cold experts that fit there (they stay in RAM too: prompt chunks still stage / run them as before).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, free: Option<u64>, margin: u64,
-                  ok: bool, stage: Option<(f64, usize)>) -> Result<(u64, Option<Vec<Vec<bool>>>, Option<usize>)> {
+                  ok: bool, stage: Option<(f64, usize)>, peer: Option<u64>)
+                  -> Result<(u64, Option<Vec<Vec<bool>>>, Option<usize>, Option<Vec<Vec<bool>>>)> {
     let all: u64 = exp.iter().flatten().sum();
-    let Some(m) = c.moe.as_ref().filter(|_| !exp.is_empty()) else { return Ok((all, None, None)) };
+    let Some(m) = c.moe.as_ref().filter(|_| !exp.is_empty()) else { return Ok((all, None, None, None)) };
     let mode = std::env::var("ATSE_MOE_GPU_EXPERTS").unwrap_or_default().trim().to_ascii_lowercase();
     if mode == "all" || !ok {
-        return Ok((all, None, None));
+        return Ok((all, None, None, None));
     }
     let forced: Option<usize> = mode.parse().ok();
     let budget = match (forced, free) {
         (Some(_), _) => u64::MAX,
         (None, Some(f)) if rest + all + margin > f => f.saturating_sub(rest + margin),
-        _ => return Ok((all, None, None)),
+        _ => return Ok((all, None, None, None)),
     };
     // ranking
     let route = std::env::var("ATSE_MOE_ROUTE").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
@@ -1178,7 +1316,7 @@ fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, fre
     }
     let total = nl * m.experts;
     if nhot == total {
-        return Ok((all, None, None));
+        return Ok((all, None, None, None));
     }
     let cold_b: u64 = all - used;
     eprintln!(
@@ -1187,7 +1325,36 @@ fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, fre
         used as f64 / 1048576.0, total - nhot, cold_b as f64 / 1048576.0, crate::moe_cpu::pool().threads(),
         if route.is_some() { format!(", {:.1}% of the routing weight on the GPU", 100.0 * cover / nl as f64) } else { String::new() }
     );
-    Ok((used, Some(cold), min_t))
+    // M1: the next-ranked cold experts on the overflow GPU, as many as its budget holds (device layout: six 256-byte
+    // aligned parts per expert)
+    let mut peer_sel = None;
+    if let Some(pb) = peer.filter(|&b| b > 0) {
+        let mut sel = vec![vec![false; m.experts]; c.layers];
+        let (mut pu, mut np, mut pc) = (0u64, 0usize, 0f64);
+        for &(sc, l, e) in &score {
+            if !cold[l][e] {
+                continue;
+            }
+            let b = exp[l][e] + 6 * 256;
+            if pu + b > pb {
+                if route.is_some() {
+                    break;
+                }
+                continue;
+            }
+            pu += b;
+            np += 1;
+            pc += sc.max(0.0);
+            sel[l][e] = true;
+        }
+        if np > 0 {
+            eprintln!("[atse] MoE overflow GPU (M1): {np} of the cold experts ({:.0} MiB){}; the CPU keeps {}", pu as f64 / 1048576.0,
+                      if route.is_some() { format!(", {:.1}% of the routing weight", 100.0 * pc / nl as f64) } else { String::new() },
+                      total - nhot - np);
+            peer_sel = Some(sel);
+        }
+    }
+    Ok((used, Some(cold), min_t, peer_sel))
 }
 
 /// The MLP of decoder layer `l` (`base` = "<prefix>layers.<l>."): dense gate / up / down, or for a routed MoE layer
@@ -1251,7 +1418,8 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
                      hidden and expert width multiples of 128, ATSE_MOE_DEV on, a CUDA backend with moe_cold_skip)")));
             }
             Ok((gu, dn, Some(MoeLayer { router, corr, experts, n_host, layer: l - m.first_dense, sgate, dev, mask,
-                                         stab: None, soff: Vec::new(), pin: None, spar: 0 })))
+                                         stab: None, soff: Vec::new(), pin: None, spar: 0, peer: None,
+                                         on_peer: Vec::new() })))
         }
         None => Ok((ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
                     ld.linear(&p("mlp.down_proj.weight"), h, i)?, None)),
@@ -1545,6 +1713,8 @@ pub struct Engine {
     /// [layers][TOK_SNAP][state]), written while `tok_snap_on`; a rejected draft rolls back by a copy, not a re-run.
     tok_snap: Option<(DeviceBuffer, DeviceBuffer)>,
     tok_snap_on: std::cell::Cell<bool>,
+    /// T1 (2026-12-16): the snapshot buffers did not fit in GPU memory: verify steps save and re-run (not retried)
+    tok_snap_off: bool,
     hyb_att_scratch: Option<DeviceBuffer>,
     /// A3: captured batched decode steps per batch size (state pointers come from hyb_tab, so a graph serves any
     /// users); dropped when the attention scratch moves. `batch_graphs_off` after a failed capture.
@@ -1556,6 +1726,8 @@ pub struct Engine {
     moe_stage: RefCell<Option<Expert>>,
     /// X5c: staging arena(s) of the cold experts of prompt chunks (see moe_stage_build) and one arena's bytes
     moe_arena: Option<(DeviceBuffer, u64, bool)>,
+    /// M1 (2026-12-16): the overflow GPU running some cold experts in decode steps (see moe_peer_build)
+    moe_peer: Option<MoePeer>,
     /// X5c: the MoE layer whose page-locked block was last copied into each arena (copies are in flight or done)
     moe_arena_copy: std::cell::Cell<[usize; 2]>,
     /// X5c: prompt chunks of at least this many tokens stage their cold experts (usize::MAX: never)
@@ -2619,6 +2791,21 @@ impl Engine {
         }
         let cuda = Cuda::load()?;
         let ctx = cuda.context(opts.device)?;
+        // M1 (2026-12-16): overflow GPU for a split MoE file's cold experts (option, else ATSE_MOE_PEER=<device>)
+        let peer_dev = opts.moe_peer_device
+            .or_else(|| std::env::var("ATSE_MOE_PEER").ok().and_then(|v| v.trim().parse::<i32>().ok()))
+            .filter(|&d| d >= 0 && d != opts.device);
+        let peer_ctx: Option<Context> = match peer_dev {
+            Some(d) if c.moe.is_some() => match cuda.context(d) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("[atse] MoE overflow GPU {d} not usable ({e}): cold experts stay on the CPU");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let mut peer_sel: Option<Vec<Vec<bool>>> = None;
         let mut ld = Loader { model: &model, ctx: &ctx, fused_ok_bits: true, ecsq_exec: opts.ecsq_exec, read: Default::default(), cold: None };
         let mut stage_min_t: Option<usize> = None;
         let (h, d, qd, kvd, i) = (c.hidden, c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim, c.intermediate);
@@ -2749,11 +2936,21 @@ impl Engine {
                     need += full as u64 * Context::pool_round(b);
                 }
             }
+            // T1 (2026-12-16): a file with an MTP head drafts; its per-token snapshot buffers (280 + 26 MiB on the 35B)
+            // are reserved here and allocated right after the load, so the split plan leaves room for them (12-15:
+            // allocated lazily, they ran out of memory at 32K context on the split file)
+            if mtp_on && spec_snap_env() && ctx.has_hyb_snap() {
+                if let Some(hy) = c.hybrid.as_ref() {
+                    let (cb, sb) = tok_snap_bytes(hy, c.layers);
+                    need += Context::pool_round(cb) + Context::pool_round(sb);
+                }
+            }
             {
                 let margin: u64 = std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(768) << 20;
-                // S6 (2026-12-15): a file with an MTP head drafts (speculative decoding): its verify buffers and draft
-                // head are allocated at the first speculative step (~280 MiB measured on the 35B, + a 32K draft head)
+                // S6 (2026-12-15): a file with an MTP head drafts (speculative decoding): its verify buffers, state
+                // save, draft head and verify segment graphs come at the first speculative steps (the per-token
+                // snapshots are in `need` since T1; ATSE_MTP_MEM=1 prints what the rest takes: trim this from that)
                 let margin = margin + if mtp_on { 448 << 20 } else { 0 };
                 let split_ok = c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_cold_skip();
                 // X5c: the host-to-GPU copy bandwidth decides whether prompt chunks stage cold experts (measured before
@@ -2766,10 +2963,18 @@ impl Engine {
                     None
                 };
                 let free = ctx.mem_info().ok().map(|f| f.0);
-                let (hot, cold, smt) = moe_split_plan(&c, path, &exp_bytes, need, free, margin, split_ok, stage)?;
+                // M1: the overflow GPU's room for experts (its free memory less a reserve for its context, expert
+                // tables and decode scratch; ATSE_MOE_PEER_MARGIN_MIB, default 384)
+                let peer_budget = if split_ok { peer_ctx.as_ref().and_then(|p| p.mem_info().ok()) } else { None }.map(|(f, _)| {
+                    let pm = std::env::var("ATSE_MOE_PEER_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(384) << 20;
+                    f.saturating_sub(pm)
+                });
+                let (hot, cold, smt, psel) = moe_split_plan(&c, path, &exp_bytes, need, free, margin, split_ok, stage,
+                                                            peer_budget)?;
                 stage_min_t = smt;
                 need += hot;
                 ld.cold = cold;
+                peer_sel = psel;
             }
             if need > 0 {
                 // GPU memory only: refuse to start when the weights, caches and an allowance for the work buffers and
@@ -3207,6 +3412,14 @@ impl Engine {
         } else {
             None
         };
+        // M1 (2026-12-16): the selected cold experts resident on the overflow GPU (after staging: their bytes may now
+        // live in the page-locked blocks, which dev_bytes reads)
+        let moe_peer = match (peer_ctx, peer_sel.as_ref(), c.moe.as_ref()) {
+            (Some(pc), Some(sel), Some(mc)) if mc.softmax => {
+                moe_peer_build(pc, &mut layers, sel, mc.experts, c.hidden, mc.inter, mc.top_k)?
+            }
+            _ => None,
+        };
         // X2: every MoE layer routed on the device (decode steps): CUDA graphs as asked
         let moe_dev_all = c.moe.is_some() && c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_dev()
             && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()))
@@ -3220,7 +3433,7 @@ impl Engine {
             && ctx.has_moe_dev() && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()))
             && layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.n_host > 0))
             && std::env::var("ATSE_MOE_SEG_GRAPHS").map_or(true, |v| v.trim() != "0");
-        Ok(Engine {
+        let mut engine = Engine {
             moe_dev_all,
             moe_seg_graphs,
             moe_seg: None,
@@ -3229,6 +3442,7 @@ impl Engine {
             moe_seg_rec: RefCell::new(None),
             moe_stage: RefCell::new(None),
             moe_arena,
+            moe_peer,
             moe_stage_t: stage_min_t.unwrap_or(usize::MAX),
             moe_arena_held: RefCell::new((usize::MAX, Vec::new())),
             moe_arena_copy: std::cell::Cell::new([usize::MAX; 2]),
@@ -3282,6 +3496,7 @@ impl Engine {
             draft_ids: Vec::new(),
             tok_snap: None,
             tok_snap_on: std::cell::Cell::new(false),
+            tok_snap_off: false,
             hyb_att_scratch: None,
             batch_graphs: BTreeMap::new(),
             batch_graphs_off: false,
@@ -3292,7 +3507,14 @@ impl Engine {
             mtp,
             mtp_seqs: false,
             anti_loop: AntiLoop::default(),
-        })
+        };
+        // T1 (2026-12-16): the per-token snapshots now, from the arena the split plan reserved for them (lazily, at the
+        // first speculative step, they found the memory taken; on failure verify steps save and re-run)
+        if engine.mtp.is_some() {
+            engine.ensure_tok_snap()?;
+            engine.mtp_mem_note("after load (MTP snapshots allocated)");
+        }
+        Ok(engine)
     }
 
     /// Run `f`; in profiling mode, time it on the GPU (synchronizing) and
@@ -5044,6 +5266,38 @@ impl Engine {
         } else {
             (ctx.download_i32(iv, t * k)?, ctx.download_f32(wv, t * k)?, ctx.download_f32(xn, t * h)?)
         };
+        // M1 (2026-12-16): the overflow GPU's experts first (copies + kernel queued on its stream, no wait), so it works
+        // while this GPU runs the hot experts and the CPU the rest
+        let peer = match (&self.moe_peer, &m.peer) {
+            (Some(pr), Some((_, ptab))) if t <= PEER_T
+                && ix.iter().any(|&e| m.on_peer.get(e as usize).copied().unwrap_or(false)) => Some((pr, ptab)),
+            _ => None,
+        };
+        if let Some((pr, ptab)) = peer {
+            self.op("moe.peer", || {
+                let (xb, kb) = (t * h * 4, t * k * 4);
+                let base = pr.hin.as_mut_ptr();
+                // SAFETY: hin holds PEER_T * (h + 2k) f32 (t <= PEER_T); the previous step's copies out of it finished
+                // (its synchronize below), and nothing else touches it until this step's synchronize
+                unsafe {
+                    std::ptr::copy_nonoverlapping(xh.as_ptr().cast::<u8>(), base, xb);
+                    std::ptr::copy_nonoverlapping(ix.as_ptr().cast::<u8>(), base.add(xb), kb);
+                    std::ptr::copy_nonoverlapping(wt.as_ptr().cast::<u8>(), base.add(xb + kb), kb);
+                    let s = |o: usize, n: usize| std::slice::from_raw_parts(base.add(o), n);
+                    pr.ctx.upload_into_nowait(pr.x.view().slice(0, xb as u64)?, s(0, xb))?;
+                    pr.ctx.upload_into_nowait(pr.idx.view().slice(0, kb as u64)?, s(xb, kb))?;
+                    pr.ctx.upload_into_nowait(pr.w.view().slice(0, kb as u64)?, s(xb + kb, kb))?;
+                }
+                let (px, pi, pw, po) = (pr.x.view().slice(0, xb as u64)?, pr.idx.view().slice(0, kb as u64)?,
+                                        pr.w.view().slice(0, kb as u64)?, pr.out.view().slice(0, xb as u64)?);
+                // the routed sum of this GPU's experts only (the others have zero table entries: skipped)
+                pr.ctx.moe_b4_decode(px, ptab.view(), pi, pw, t, k, h, mc.inter, spec.clone(), pr.scratch.view(), None,
+                                     None, po)?;
+                // SAFETY: hout holds PEER_T * h f32; read only after this step's synchronize
+                unsafe { pr.ctx.download_into_nowait(pr.hout.as_mut_ptr(), po, xb as u64)? };
+                Ok(())
+            })?;
+        }
         self.op("moe.experts", || {
             Ok(ctx.moe_b4_decode(xn, tab.view(), iv, wv, t, k, h, mc.inter, spec.clone(), scr.view(), Some(so),
                                  m.sgate.as_ref().map(|_| sg), o)?)
@@ -5053,19 +5307,33 @@ impl Engine {
         }
         let mut slots = Vec::new();
         for (s, (&e, &wgt)) in ix.iter().zip(&wt).enumerate() {
+            if peer.is_some() && m.on_peer.get(e as usize).copied().unwrap_or(false) {
+                continue;
+            }
             if let Some(ExpertW::Host(hx)) = m.experts.get(e as usize) {
                 slots.push((s / k, &hx.0, wgt));
             }
         }
-        if slots.is_empty() {
+        if slots.is_empty() && peer.is_none() {
             return Ok(());
         }
         let mut out = vec![0f32; t * h];
         let td1 = std::time::Instant::now();
-        self.op("moe.cpu", || {
-            crate::moe_cpu::experts(crate::moe_cpu::pool(), &xh, h, mc.inter, t, &slots, &mut out);
-            Ok(())
-        })?;
+        if !slots.is_empty() {
+            self.op("moe.cpu", || {
+                crate::moe_cpu::experts(crate::moe_cpu::pool(), &xh, h, mc.inter, t, &slots, &mut out);
+                Ok(())
+            })?;
+        }
+        if let Some((pr, _)) = peer {
+            self.op("moe.peer", || {
+                pr.ctx.synchronize()?;
+                // SAFETY: the copy into hout (t * h f32) completed (synchronized above)
+                let po = unsafe { std::slice::from_raw_parts(pr.hout.as_mut_ptr().cast::<f32>(), t * h) };
+                out.iter_mut().zip(po).for_each(|(a, &b)| *a += b);
+                Ok(())
+            })?;
+        }
         let td2 = std::time::Instant::now();
         let cb = v(&mw.mx, t * h * 4)?;
         let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), t * h * 4) };
@@ -6365,12 +6633,56 @@ impl Engine {
         if !spec_snap_env() || !self.ctx.has_hyb_snap() || self.hyb.is_none() {
             return Ok(false);
         }
-        let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
-        let nl = self.layers.len() as u64;
-        let cs = self.ctx.alloc(nl * TOK_SNAP as u64 * (3 * cc * 4) as u64)?;
-        let ss = self.ctx.alloc(nl * TOK_SNAP as u64 * Context::hyb_state_bytes(hy.v_heads, hy.v_dim))?;
-        self.tok_snap = Some((cs, ss));
-        Ok(true)
+        if self.tok_snap_off {
+            return Ok(false);
+        }
+        let (cb, sb) = tok_snap_bytes(hy, self.layers.len());
+        self.mtp_mem_note("before per-token snapshots");
+        // T1 (2026-12-16): short of GPU memory (12-15: 280 MiB at 32K context on the split 35B, every server request
+        // failed) the verify steps keep the save / re-run path instead of failing the request
+        let alloc = |me: &Self| -> Result<(DeviceBuffer, DeviceBuffer)> {
+            let cs = me.ctx.alloc(cb)?;
+            let ss = me.ctx.alloc(sb)?;
+            Ok((cs, ss))
+        };
+        let bufs = match alloc(&*self) {
+            Ok(b) => Ok(b),
+            Err(_) => {
+                let _ = self.ctx.pool_trim();
+                alloc(&*self)
+            }
+        };
+        match bufs {
+            Ok(b) => {
+                self.tok_snap = Some(b);
+                self.mtp_mem_note("after per-token snapshots");
+                Ok(true)
+            }
+            Err(e) => {
+                self.tok_snap_off = true;
+                self.graph_error = Some(format!("per-token snapshots not allocated ({e}): verify steps save and re-run"));
+                if mtp_mem_env() {
+                    eprintln!("[atse] MTP: per-token snapshots ({} MiB) do not fit: {e}", (cb + sb) >> 20);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// M1 (2026-12-16): the overflow GPU's device index and how many experts it holds (None: not in use).
+    pub fn moe_peer_info(&self) -> Option<(i32, usize)> {
+        let pr = self.moe_peer.as_ref()?;
+        let n = self.layers.iter().filter_map(|l| l.moe.as_ref()).map(|m| m.on_peer.iter().filter(|&&x| x).count()).sum();
+        Some((pr.ctx.device(), n))
+    }
+
+    /// T1: ATSE_MTP_MEM=1 prints the free GPU memory with `what` (lazy speculative-decoding allocations).
+    fn mtp_mem_note(&self, what: &str) {
+        if mtp_mem_env() {
+            if let Ok((free, _)) = self.ctx.mem_info() {
+                eprintln!("[atse] MTP memory: {what}: {} MiB free", free >> 20);
+            }
+        }
     }
 
     /// S2: after a verify step of `t` tokens at `p0` written with snapshots, keep its first `n`: all kept, or the

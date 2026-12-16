@@ -28,7 +28,8 @@ COMMANDS = {
     "list": "models on this PC",
     "use": "<model>  open a model for chat",
     "setup": "the settings fitted to this PC for the open model, and why",
-    "set": "context <n> | device <n> | users <n> | thinking on|off | system <text> | auto  change a setting",
+    "set": "context <n> | device <n> | gpus auto|0,1 | gpu-mode auto|single|overflow | users <n> | thinking on|off | "
+           "system <text> | auto  change a setting",
     "doctor": "this PC's GPUs, RAM, CPU and engines",
     "new": "start a new conversation",
     "undo": "remove the last exchange",
@@ -41,6 +42,17 @@ COMMANDS = {
 }
 
 STATE_FILE = "shell.json"
+
+
+def saved_gpu_choice() -> tuple[str | None, str | None]:
+    """The multi-GPU choice saved by `/set gpus` and `/set gpu-mode` (gpus, gpu_mode; None = automatic). `atse serve`,
+    `atse run` and the app use it when no flag / selector names one, so the choice holds in every front end."""
+    try:
+        with open(os.path.join(store.home(), STATE_FILE), encoding="utf-8") as f:
+            o = json.load(f).get("settings") or {}
+    except (OSError, ValueError, AttributeError):
+        return None, None
+    return o.get("gpus") or None, o.get("gpu_mode") or None
 
 
 def _c(code: str, text: str) -> str:
@@ -183,8 +195,15 @@ class Shell:
             rep = {**rep, "gpus": [{**g, "free_mib": g["free_mib"] + p["gpu_mib"] + p["kv_mib"] + P.RESERVE_MIB // 2}
                                    if g["index"] == p["device"] else g for g in rep.get("gpus") or []],
                    "ram": {**rep.get("ram", {}), "free_mib": (rep.get("ram", {}).get("free_mib") or 0) + p["ram_mib"]}}
-        return P.fit(self.facts, rep, purpose=purpose, context=o.get("context"),
-                     users=o.get("users") if purpose == "serve" else None, device=o.get("device"))
+        # multi-GPU (2026-12-16): the GPUs and mode the user set (/set gpus, /set gpu-mode), else automatic
+        try:
+            return P.fit_gpus(self.facts, rep, purpose=purpose, context=o.get("context"),
+                              users=o.get("users") if purpose == "serve" else None, device=o.get("device"),
+                              gpus=o.get("gpus"), mode=o.get("gpu_mode"))
+        except ValueError as e:
+            print(warn(f"GPU setting not usable here ({e}): automatic instead"))
+            return P.fit_gpus(self.facts, rep, purpose=purpose, context=o.get("context"),
+                              users=o.get("users") if purpose == "serve" else None, device=o.get("device"))
 
     def open(self, ref: str) -> bool:
         try:
@@ -205,6 +224,9 @@ class Shell:
         t0 = time.time()
         th = self.over.get("thinking")
         opts = {"embedding_on_host": True} if p.get("host_embed") else {}
+        if p.get("peer") is not None:
+            opts["peer_device"] = p["peer"]
+            print(dim(p["gpu_why"]))
         try:
             self.chat = Chat(path, context=p["context"], device=p["device"] or 0, system=self.over.get("system"),
                              thinking=None if th is None else th == "on", **opts)
@@ -234,7 +256,10 @@ class Shell:
         for purpose in ("chat", "serve"):
             p = self.fit(purpose)
             print(bold(f"  {purpose}: ") + ("" if p["fits"] else bad("does not fit ")) +
-                  f"GPU {p['device']}, context {p['context']:,}" + (f", {p['users']} users" if purpose == "serve" else ""))
+                  f"GPU {p['device']}" + (f" + GPU {p['peer']} (overflow)" if p.get("peer") is not None else "") +
+                  f", context {p['context']:,}" + (f", {p['users']} users" if purpose == "serve" else ""))
+            if p.get("gpu_why"):
+                print(dim(f"    - GPUs ({p['gpu_mode']}): {p['gpu_why']}"))
             for n in p["notes"]:
                 print(dim(f"    - {n}"))
         if self.over:
@@ -247,6 +272,24 @@ class Shell:
             self.over = {}
         elif k in ("context", "device", "users") and v.isdigit():
             self.over[k] = int(v)
+        elif k == "gpus" and v:
+            try:
+                sel = P.parse_gpus(v)
+            except ValueError as e:
+                print(bad(str(e)))
+                return
+            if sel is None:
+                self.over.pop("gpus", None)
+            else:
+                self.over["gpus"] = ",".join(map(str, sel))
+        elif k == "gpu-mode" and v in P.GPU_MODES:
+            if v not in P.GPU_MODES_READY and v != "auto":
+                print(warn(f"{v}: {P.GPU_MODE_HELP[v]}; not available yet"))
+                return
+            if v == "auto":
+                self.over.pop("gpu_mode", None)
+            else:
+                self.over["gpu_mode"] = v
         elif k == "thinking" and v in ("on", "off"):
             self.over[k] = v
             if self.chat is not None:
@@ -267,7 +310,7 @@ class Shell:
             print("usage: /set " + COMMANDS["set"].split("  ")[0])
             return
         self._save_state()
-        if self.chat is not None and k in ("context", "device", "auto"):
+        if self.chat is not None and k in ("context", "device", "auto", "gpus", "gpu-mode"):
             print(dim("reopening the model with the new settings"))
             self.open(self.ref)
 
@@ -347,6 +390,8 @@ class Shell:
             cmd += ["--parallel", str(p["users"])]
         if p.get("host_embed"):
             cmd.append("--host-embed")
+        if p.get("peer") is not None:
+            cmd += ["--peer-device", str(p["peer"])]
         log = open(os.path.join(store.home(), "serve.log"), "w", encoding="utf-8")
         self.server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         print(good(f"API starting: http://127.0.0.1:{port}/v1") + dim(f"  (model id {ref.split(':')[0]!r}, "

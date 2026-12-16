@@ -1,7 +1,7 @@
 name: Release
 
 # On a version tag (v0.1.0, ...): builds the Python wheels with the CUDA engine inside (atse/lib) for Windows and
-# Linux x86_64, Python 3.12, and attaches them to a GitHub release. install.ps1 / install.sh download them from there.
+# Linux x86_64, plus a macOS arm64 wheel (CPU engine, no CUDA), Python 3.12, and attaches them to a GitHub release. install.ps1 / install.sh download them from there.
 # CUDA 13.2 for Turing (GTX 16xx / RTX 20xx) to Blackwell (RTX 50xx), plus PTX for newer GPUs; needs NVIDIA driver
 # 580 or newer. cuBLAS comes from NVIDIA's nvidia-cublas package on PyPI (the `cuda` extra), not from the wheel.
 on:
@@ -113,8 +113,39 @@ jobs:
           name: wheel-linux
           path: dist/*.whl
 
+  macos:
+    # Apple Silicon: no NVIDIA GPUs, so no CUDA engine; the wheel carries the CPU engine
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Wheel
+        run: |
+          pip install "maturin>=1.7,<2"
+          cd python && maturin build --release --interpreter python --out ../dist
+      - name: Smoke test (imports and CLI only)
+        run: |
+          pip install "$(ls dist/*.whl)[local]"
+          cd "$RUNNER_TEMP"
+          python -c "import atse; print(atse.__version__)"
+          atse --help > /dev/null
+          atse doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos
+          path: dist/*.whl
+
   release:
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -132,6 +163,7 @@ jobs:
             Install (no cloning needed):
 
             Windows (PowerShell): `irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1 | iex`
-            Linux: `curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh`
+            Linux and macOS (Apple Silicon): `curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh`
 
-            Then open a new terminal and type `atse`. Needs an NVIDIA driver 580 or newer.
+            Then open a new terminal and type `atse`. The CUDA engine (Windows, Linux) needs an NVIDIA driver 580 or
+            newer; on macOS models run on the CPU engine.

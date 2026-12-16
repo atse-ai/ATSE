@@ -503,6 +503,11 @@ pub fn avail_phys() -> Option<u64> {
             return Some(m.avail_phys);
         }
     }
+    // Linux (MemAvailable) and macOS (free + inactive + speculative pages): the shared system query
+    #[cfg(not(windows))]
+    if let Some(m) = atse_memory::sys::system_memory() {
+        return Some(m.available_bytes);
+    }
     None
 }
 
@@ -1091,6 +1096,81 @@ unsafe impl Sync for SyncPtr {}
 const GU_ROWS: usize = 64;
 const DN_ROWS: usize = 64;
 
+/// T3 (2026-12-16): ATSE_MOE_CPU_F32=1 runs 5- / 6-bit CPU experts with f32 activations (no int8 quantization of x or
+/// of silu(g) u w): a slow reference to measure what the int8 activations cost in KL (the GPU kernels quantize the
+/// same way as the default CPU path). NRA matrices keep the int8 path.
+fn cpu_f32() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let on = std::env::var("ATSE_MOE_CPU_F32").is_ok_and(|v| v.trim() == "1");
+        if on {
+            eprintln!("[atse] ATSE_MOE_CPU_F32=1: 5/6-bit CPU experts with f32 activations (reference, slow)");
+        }
+        on
+    })
+}
+
+impl HostQ6 {
+    /// y[i - r0] = row i . x (f32 x, no activation quantization), rows r0..r1.
+    fn rows_f32(&self, r0: usize, r1: usize, x: &[f32], y: &mut [f32]) {
+        let (kb, gpr) = (self.k / 32, self.k / 128);
+        for i in r0..r1 {
+            let mut acc = 0f64;
+            for b in 0..kb {
+                let c = self.block_scalar(i, b);
+                let xs = &x[b * 32..b * 32 + 32];
+                let d: f32 = c.iter().zip(xs).map(|(&a, &v)| f32::from(a) * v).sum();
+                acc += f64::from(self.scales[i * gpr + b / 4] * d);
+            }
+            y[i - r0] = acc as f32;
+        }
+    }
+}
+
+/// experts() with f32 activations for 5- / 6-bit experts (cpu_f32): per slot gate / up rows in chunks, then
+/// a = silu(g) u w, then the down rows summed into out[token]. out is zeroed by the caller.
+fn experts_f32(pool: &Pool, x: &[f32], h: usize, inter: usize, slots: &[(usize, &HostExpert, f32)], out: &mut [f32]) {
+    let q6 = |m: &HostMat| -> *const HostQ6 { match m { HostMat::Q6(q) => q as *const HostQ6, HostMat::Nra(_) => std::ptr::null() } };
+    let ns = slots.len();
+    let mut gu = vec![0f32; ns * 2 * inter];
+    let gch = inter.div_ceil(GU_ROWS);
+    {
+        let gp = SyncPtr(gu.as_mut_ptr());
+        let gp = &gp;
+        pool.run(ns * 2 * gch, &|task| {
+            let (s, rest) = (task / (2 * gch), task % (2 * gch));
+            let (part, ch) = (rest / gch, rest % gch);
+            let (tok, ex, _) = slots[s];
+            // SAFETY: the caller checked every matrix of every slot is Q6 (non-null)
+            let m = unsafe { &*q6(if part == 0 { &ex.g } else { &ex.u }) };
+            let (r0, r1) = (ch * GU_ROWS, ((ch + 1) * GU_ROWS).min(inter));
+            // SAFETY: disjoint rows [r0, r1) of (slot, part)
+            let dst = unsafe { std::slice::from_raw_parts_mut(gp.0.add((s * 2 + part) * inter + r0), r1 - r0) };
+            m.rows_f32(r0, r1, &x[tok * h..(tok + 1) * h], dst);
+        });
+    }
+    let act: Vec<f32> = (0..ns).flat_map(|s| {
+        let w = slots[s].2;
+        let (g, u) = (&gu[s * 2 * inter..s * 2 * inter + inter], &gu[s * 2 * inter + inter..(s + 1) * 2 * inter]);
+        (0..inter).map(move |j| g[j] / (1.0 + (-g[j]).exp()) * u[j] * w)
+    }).collect();
+    let dch = h.div_ceil(DN_ROWS);
+    let op = SyncPtr(out.as_mut_ptr());
+    let (op, act) = (&op, &act);
+    pool.run(dch, &|ch| {
+        let (r0, r1) = (ch * DN_ROWS, ((ch + 1) * DN_ROWS).min(h));
+        let mut y = [0f32; DN_ROWS];
+        for (s, &(tok, ex, _)) in slots.iter().enumerate() {
+            // SAFETY: as above
+            let m = unsafe { &*q6(&ex.d) };
+            m.rows_f32(r0, r1, &act[s * inter..(s + 1) * inter], &mut y[..r1 - r0]);
+            // SAFETY: rows [r0, r1) belong to this task only
+            let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(tok * h + r0), r1 - r0) };
+            dst.iter_mut().zip(&y[..r1 - r0]).for_each(|(o, v)| *o += v);
+        }
+    });
+}
+
 /// out[t][h] = sum over `slots` (token, expert, routing weight) of w * down(silu(gate x) * up x). out is overwritten
 /// (zero for tokens without a slot). x: [t][h]. Slots are grouped by expert, so a prompt step decodes each weight
 /// block once per TILE tokens routed to that expert.
@@ -1099,10 +1179,21 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     if slots.is_empty() {
         return;
     }
+    if cpu_f32() && slots.iter().all(|s| [&s.1.g, &s.1.u, &s.1.d].iter().all(|m| matches!(m, HostMat::Q6(_)))) {
+        experts_f32(pool, x, h, inter, slots, out);
+        return;
+    }
     let ns = slots.len();
     // groups of slots by expert (address), each split in tiles of <= TILE slots
+    // T3 (2026-12-16): keyed by the expert's first slot, not its address (heap addresses differ per process; phase 4
+    // used to sum in tile order, which changed the result from run to run: KL on ref_96 0.02252 vs 0.02349, same
+    // settings). Phase 4 now sums in slot order, so this order only groups the work.
+    let mut first: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(ns);
+    for (s, sl) in slots.iter().enumerate() {
+        first.entry(sl.1 as *const HostExpert as usize).or_insert(s);
+    }
     let mut order: Vec<usize> = (0..ns).collect();
-    order.sort_by_key(|&s| (slots[s].1 as *const HostExpert as usize, s));
+    order.sort_by_key(|&s| (first[&(slots[s].1 as *const HostExpert as usize)], s));
     let mut tiles: Vec<&[usize]> = Vec::new();
     {
         let mut a = 0;
@@ -1192,6 +1283,10 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
         let (r0, r1) = (ch * DN_ROWS, ((ch + 1) * DN_ROWS).min(h));
         let w = r1 - r0;
         let mut y = [0f32; TILE * DN_ROWS];
+        // T5 (2026-12-16): each slot's rows kept, then summed into out[token] in slot order (the token's routing order),
+        // so a token's sum does not depend on the other tokens of the step: a verify step of MTP drafts gives the
+        // same bits as one-token decoding (exact speculative decoding), in every process.
+        let mut ys = vec![0f32; ns * w];
         for tile in tiles.iter() {
             let ex = slots[tile[0]].1;
             let xs: Vec<(&[i8], &[f32])> = tile.iter()
@@ -1199,12 +1294,14 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
                 .collect();
             ex.d.rows_tile(r0, r1, &xs, &mut y);
             for (j, &s) in tile.iter().enumerate() {
-                let tok = slots[s].0;
-                // SAFETY: rows [r0, r1) belong to this task only
-                let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(tok * h + r0), w) };
-                for (o, v) in dst.iter_mut().zip(&y[j * w..(j + 1) * w]) {
-                    *o += v;
-                }
+                ys[s * w..(s + 1) * w].copy_from_slice(&y[j * w..(j + 1) * w]);
+            }
+        }
+        for (s, sl) in slots.iter().enumerate() {
+            // SAFETY: rows [r0, r1) belong to this task only
+            let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(sl.0 * h + r0), w) };
+            for (o, v) in dst.iter_mut().zip(&ys[s * w..(s + 1) * w]) {
+                *o += v;
             }
         }
     });
@@ -1418,6 +1515,24 @@ mod tests {
     #[test]
     fn q5_rows_match_dense() {
         q_rows_match_dense(5);
+    }
+
+    // T3: the f32 reference rows equal the dequantized matrix times x (no activation quantization)
+    #[test]
+    fn q_rows_f32_match_dense() {
+        for bits in [5u8, 6] {
+            let (n, k) = (24, 256);
+            let w = matrix(n, k, 3);
+            let (payload, deq) = if bits == 5 { q5_payload(&w, n, k) } else { q6_payload(&w, n, k) };
+            let m = HostQ6::new(&payload, n, k, bits).unwrap();
+            let x = matrix(1, k, 4);
+            let mut y = vec![0f32; n - 4];
+            m.rows_f32(4, n, &x, &mut y);
+            for i in 4..n {
+                let r: f64 = (0..k).map(|j| f64::from(deq[i * k + j]) * f64::from(x[j])).sum();
+                assert!((f64::from(y[i - 4]) - r).abs() <= 1e-4 * r.abs().max(1e-2), "bits {bits} row {i}: {} vs {r}", y[i - 4]);
+            }
+        }
     }
 
     fn q_rows_match_dense(bits: u8) {

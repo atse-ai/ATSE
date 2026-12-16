@@ -697,12 +697,12 @@ impl Engine {
     #[new]
     #[pyo3(signature = (path, device = 0, max_tokens = 4096, prefill_chunk = 512, fused_max_m = 4, cuda_graphs = true,
                         kv_half = true, embedding_on_host = false, dequant_scratch_bytes = 64 << 20, attention_block = 64,
-                        ecsq_exec = None, verify = false, rope_yarn = None))]
+                        ecsq_exec = None, verify = false, rope_yarn = None, peer_device = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(py: Python<'_>, path: std::path::PathBuf, device: i32, max_tokens: usize, prefill_chunk: usize,
            fused_max_m: usize, cuda_graphs: bool, kv_half: bool, embedding_on_host: bool,
            dequant_scratch_bytes: usize, attention_block: usize, ecsq_exec: Option<String>, verify: bool,
-           rope_yarn: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
+           rope_yarn: Option<Bound<'_, PyDict>>, peer_device: Option<i32>) -> PyResult<Self> {
         // YaRN override: {"factor": f, "original_max_position_embeddings": n, optional beta_fast / beta_slow /
         // attention_factor / mscale / mscale_all_dim / truncate}
         let rope_yarn = match rope_yarn {
@@ -743,6 +743,8 @@ impl Engine {
             // grouped ECSQ-IL launches (default on); ATSE_ECSQ_GROUP=0 disables them for A/B runs
             ecsq_group: std::env::var("ATSE_ECSQ_GROUP").map_or(true, |v| v != "0"),
             rope_yarn,
+            // M1 (2026-12-16): overflow GPU for a split MoE file's cold experts (argument, else $ATSE_MOE_PEER)
+            moe_peer_device: peer_device,
         };
         let e = py.detach(|| atse_runtime::Engine::load(&path, opts)).map_err(runtime_err)?;
         let chunk = e.prefill_chunk();
@@ -774,6 +776,17 @@ impl Engine {
         d.set_item("snapshot_bytes", e.snapshot_bytes())?;
         d.set_item("prefill_tc", e.prefill_tc_enabled())?;
         d.set_item("device", e.context().device())?;
+        // M1 (2026-12-16): the overflow GPU (multi-GPU "overflow" mode) and the experts it holds
+        match e.moe_peer_info() {
+            Some((dev, n)) => {
+                d.set_item("moe_peer_device", dev)?;
+                d.set_item("moe_peer_experts", n)?;
+            }
+            None => {
+                d.set_item("moe_peer_device", py.None())?;
+                d.set_item("moe_peer_experts", 0)?;
+            }
+        }
         d.set_item("cuda_graph_error", e.graph_error.clone())?;
         d.set_item("max_tokens", e.max_tokens())?;
         d.set_item("seq_len", e.seq_len())?;
@@ -1075,14 +1088,16 @@ impl Engine {
     #[pyo3(signature = (keep, tokens, max_new_tokens, temperature = 0.0, top_k = 0, top_p = 1.0, min_p = 0.0,
                         presence_penalty = 0.0, seed = 0, stop = None, think_end = None, think_budget = None,
                         think_force = None, think_start = None, think_open = false, on_token = None,
-                        speculative = None, history = None, ngram_max = 3, ngram_min = 1, drafter = "ngram"))]
+                        speculative = None, history = None, ngram_max = 3, ngram_min = 1, drafter = "ngram",
+                        async_callback = false))]
     #[allow(clippy::too_many_arguments)]
     fn continue_generate<'py>(&self, py: Python<'py>, keep: usize, tokens: Vec<u32>, max_new_tokens: usize,
                               temperature: f32, top_k: usize, top_p: f32, min_p: f32, presence_penalty: f32, seed: u64,
                               stop: Option<Vec<u32>>, think_end: Option<u32>, think_budget: Option<usize>,
                               think_force: Option<Vec<u32>>, think_start: Option<u32>, think_open: bool,
                               on_token: Option<Py<PyAny>>, speculative: Option<usize>, history: Option<Vec<u32>>,
-                              ngram_max: usize, ngram_min: usize, drafter: &str) -> PyResult<(Vec<u32>, Bound<'py, PyDict>)> {
+                              ngram_max: usize, ngram_min: usize, drafter: &str, async_callback: bool)
+                              -> PyResult<(Vec<u32>, Bound<'py, PyDict>)> {
         let use_mtp = match drafter {
             "ngram" => false,
             "mtp" => true,
@@ -1098,36 +1113,79 @@ impl Engine {
             open: think_open,
         });
         let mut cb_err: Option<PyErr> = None;
+        // 2026-11-29: speculative = k (opt-in): n-gram drafts, exact speculative sampling (continue_generate_spec);
+        // history = the kept prefix + tokens (required with speculative)
+        let run = |e: &mut atse_runtime::Engine, cb: &mut dyn FnMut(u32, bool) -> bool| match (speculative, &history) {
+            // A7: drafter = "mtp": the model's MTP head drafts
+            (Some(k), Some(h)) if use_mtp => {
+                e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), cb, h, k,
+                                         &mut atse_runtime::MtpDrafter)
+            }
+            (Some(k), Some(h)) => {
+                let mut dr = atse_runtime::NgramDrafter { max_n: ngram_max, min_n: ngram_min };
+                e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), cb, h, k, &mut dr)
+            }
+            (Some(_), None) => Err(atse_runtime::RuntimeError::Input("speculative needs history".into())),
+            _ => e.continue_generate(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), cb),
+        };
         let res = py.detach(|| {
             let mut e = self.inner.lock().map_err(|_| atse_runtime::RuntimeError::Input("engine lock poisoned".into()))?;
-            let mut cb = |tok: u32, forced: bool| -> bool {
-                let Some(f) = &on_token else { return true };
-                if cb_err.is_some() {
-                    return false;
+            match (&on_token, async_callback) {
+                // T2 (2026-12-16): the engine never waits for the GIL. Tokens go through a channel to a dispatcher
+                // thread that calls Python; a false return (or an exception) stops generation at the engine's next
+                // token check, so up to a token or two more may be generated (and fed) after it; the call's tokens /
+                // seq_len stay consistent with each other. The server uses it: with its HTTP threads, the per-token
+                // GIL hand-over (5 ms switch interval) was the suspect of 12-15's 70 vs 93-102 tok/s.
+                (Some(f), true) => {
+                    let stop_flag = std::sync::atomic::AtomicBool::new(false);
+                    let err_slot: std::sync::Mutex<Option<PyErr>> = std::sync::Mutex::new(None);
+                    let (tx, rx) = std::sync::mpsc::channel::<(u32, bool)>();
+                    let r = std::thread::scope(|sc| {
+                        sc.spawn(|| {
+                            for (tok, forced) in rx {
+                                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    continue;   // drain: the engine stops at its next check
+                                }
+                                let go = Python::attach(|py| match f.call1(py, (tok, forced)) {
+                                    Ok(r) => r.is_none(py) || r.is_truthy(py).unwrap_or(true),
+                                    Err(err) => {
+                                        if let Ok(mut s) = err_slot.lock() {
+                                            *s = Some(err);
+                                        }
+                                        false
+                                    }
+                                });
+                                if !go {
+                                    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        });
+                        let mut cb = |tok: u32, forced: bool| -> bool {
+                            !stop_flag.load(std::sync::atomic::Ordering::Relaxed) && tx.send((tok, forced)).is_ok()
+                        };
+                        let r = run(&mut *e, &mut cb);
+                        drop(tx);   // the dispatcher drains the channel and ends; the scope joins it
+                        r
+                    });
+                    cb_err = err_slot.into_inner().ok().flatten();
+                    r
                 }
-                Python::attach(|py| match f.call1(py, (tok, forced)) {
-                    Ok(r) => r.is_none(py) || r.is_truthy(py).unwrap_or(true),
-                    Err(err) => {
-                        cb_err = Some(err);
-                        false
-                    }
-                })
-            };
-            // 2026-11-29: speculative = k (opt-in): n-gram drafts, exact speculative sampling (continue_generate_spec);
-            // history = the kept prefix + tokens (required with speculative)
-            match (speculative, &history) {
-                // A7: drafter = "mtp": the model's MTP head drafts
-                (Some(k), Some(h)) if use_mtp => {
-                    e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), &mut cb, h, k,
-                                             &mut atse_runtime::MtpDrafter)
+                _ => {
+                    let mut cb = |tok: u32, forced: bool| -> bool {
+                        let Some(f) = &on_token else { return true };
+                        if cb_err.is_some() {
+                            return false;
+                        }
+                        Python::attach(|py| match f.call1(py, (tok, forced)) {
+                            Ok(r) => r.is_none(py) || r.is_truthy(py).unwrap_or(true),
+                            Err(err) => {
+                                cb_err = Some(err);
+                                false
+                            }
+                        })
+                    };
+                    run(&mut *e, &mut cb)
                 }
-                (Some(k), Some(h)) => {
-                    let mut dr = atse_runtime::NgramDrafter { max_n: ngram_max, min_n: ngram_min };
-                    e.continue_generate_spec(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), &mut cb, h, k,
-                                             &mut dr)
-                }
-                (Some(_), None) => Err(atse_runtime::RuntimeError::Input("speculative needs history".into())),
-                _ => e.continue_generate(keep, &tokens, max_new_tokens, sampling, &stop, think.as_ref(), &mut cb),
             }
         });
         if let Some(err) = cb_err {

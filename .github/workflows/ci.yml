@@ -10,7 +10,15 @@ permissions:
 jobs:
   test:
     # CPU only: GitHub runners have no GPU. GPU tests skip themselves when no CUDA engine is found.
-    runs-on: ubuntu-latest
+    # Every OS ATSE Local supports: Linux, Windows, macOS (Apple Silicon: CPU engine + the any-GPU engine via Metal).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       # actions/checkout cannot fetch from a SHA-256 repository (it sets up a SHA-1 one), so check out with git.
       - name: Checkout
@@ -39,7 +47,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install maturin pytest
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # CPU torch: the CPU index on Linux / Windows; PyPI's macOS wheels are already CPU (+ MPS)
+          if [ "$RUNNER_OS" = "macOS" ]; then pip install torch; else pip install torch --index-url https://download.pytorch.org/whl/cpu; fi
           cd python
           maturin build --release --out dist
           pip install "$(ls dist/*.whl)[local,convert]"

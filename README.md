@@ -27,18 +27,19 @@ it was stored in and executes it in that form, so what is on disk is what is in 
 
 ## Quick start
 
-Install (no cloning, no admin rights; needs an NVIDIA GPU with driver 580 or newer):
+Install (no cloning, no admin rights). Windows and Linux use the CUDA engine (NVIDIA GPU, driver 580 or newer);
+macOS (Apple Silicon) uses the CPU engine:
 
 ```
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1 | iex
 
-# Linux
+# Linux and macOS
 curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh
 ```
 
 For the desktop app as well: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1))) -App`
-on Windows (adds a Start menu entry), `... | sh -s -- --app` on Linux. The installer puts everything in one folder
+on Windows (adds a Start menu entry), `... | sh -s -- --app` on Linux and macOS. The installer puts everything in one folder
 (`%LOCALAPPDATA%\atse` or `~/.local/share/atse`, with its own Python) and adds `atse` to your PATH.
 
 Then open a new terminal and type:

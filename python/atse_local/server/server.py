@@ -141,12 +141,17 @@ class AtseBackend:
         # engine's load check allows for: a model that fills the card (a 27B b4 model at 12K) runs out there,
         # so fall back to 512.
         chunks = [2048, 512] if self.ctx >= 8192 else [512]
+        # T1 (2026-12-16): without --mtp the MTP head is not loaded (its weights and snapshot buffers go to experts)
+        if not getattr(self.args, "mtp", 0):
+            os.environ.setdefault("ATSE_MTP", "0")
         if self.args.prefill_chunk:
             chunks = [int(self.args.prefill_chunk)]
         for n, chunk in enumerate(chunks):
             try:
                 self.engine = Engine(path, device=self.args.device, max_tokens=self.ctx, prefill_chunk=chunk,
-                                     attention_block=block, embedding_on_host=bool(self.args.host_embed))
+                                     attention_block=block, embedding_on_host=bool(self.args.host_embed),
+                                     **({"peer_device": self.args.peer_device}
+                                        if getattr(self.args, "peer_device", None) is not None else {}))
                 break
             except Exception as exc:
                 if n + 1 < len(chunks) and "out of device memory" in str(exc):
@@ -156,7 +161,10 @@ class AtseBackend:
                 raise RuntimeError(f"the ATSE engine refused to load {os.path.basename(path)}{where}: {exc}") from exc
         info = self.engine.info()
         self.engine_info = {k: info.get(k) for k in ("arch", "layers", "weight_bytes", "kv_bytes", "device",
-                                                     "max_tokens", "kvc8", "max_position_embeddings")}
+                                                     "max_tokens", "kvc8", "max_position_embeddings",
+                                                     "moe_peer_device", "moe_peer_experts")}
+        if info.get("moe_peer_device") is not None:
+            log.info("multi-GPU overflow: GPU %s holds %s experts", info["moe_peer_device"], info.get("moe_peer_experts"))
 
         def single(s: str) -> Optional[int]:
             i = self.tokenizer.token_to_id(s)
@@ -307,6 +315,13 @@ class AtseBackend:
         if job["thinking"]:
             kw = dict(think_end=self.think_end, think_start=self.think_start, think_force=self.force,
                       think_budget=job["budget"], think_open=job["opened"])
+        # T2 (2026-12-16): the async callback sends tokens to on_token through a native dispatcher thread. Measured at
+        # 32K on the split 35B (12-16 server runs): with MTP drafts + host embedding async 154-159
+        # tok/s vs sync 102-111; without drafts async 32-34 vs sync 109-112 (the thread waking per token competes with
+        # the 11 CPU-expert threads). So: async with drafts, sync without. ATSE_ASYNC_CB=1 / 0 forces one.
+        drafts = bool(self.args.speculative) or self.mtp_single
+        if os.environ.get("ATSE_ASYNC_CB", "1" if drafts else "0") == "1":
+            kw["async_callback"] = True
         if self.args.speculative:
             kw.update(speculative=self.args.speculative, history=list(ids), ngram_min=2)
         elif self.mtp_single:
@@ -730,6 +745,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="keep the token-embedding table in host RAM (saves ~1 GB of GPU memory on big-vocab models; "
                          "lookups are a host copy per step, measured within 1%% of decode speed)")
     ap.add_argument("--device", type=int, default=0, help="CUDA device index")
+    ap.add_argument("--peer-device", type=int, default=None,
+                    help="multi-GPU overflow: a second CUDA device that holds the MoE experts which would otherwise run "
+                         "on the CPU (MoE files split between GPU and RAM; atse-local picks it with --gpu-mode auto)")
     ap.add_argument("--reasoning-budget", type=int, default=1024,
                     help="thinking tokens when a request names no budget (-1 = unlimited); as llama-server's flag")
     ap.add_argument("--speculative", type=int, default=0,

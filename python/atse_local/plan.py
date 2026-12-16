@@ -139,10 +139,142 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
         out.append(f"input embedding ({gb(f.get('embed_mib', 0))}) kept in system RAM to fit the GPU (same speed)")
     out.append(f"context {p['context']:,} tokens ({p['kv']} KV cache, {gb(max(p['kv_mib'], 1))})"
                + (f" x {p['users']} users" if p["users"] > 1 else ""))
-    others = [g for g in rep.get("gpus") or [] if g["index"] != p.get("device")]
+    others = [g for g in rep.get("gpus") or [] if g["index"] not in (p.get("device"), p.get("peer"))]
+    if p.get("peer") is not None:
+        out.append(f"GPU {p['peer']} holds experts that would otherwise run on the CPU (multi-GPU overflow)")
     for g in others:
         out.append(f"GPU {g['index']} ({g['name']}, {gb(g['free_mib'])} free) not used: the chosen GPU has more room")
     return out
+
+
+# Multi-GPU (2026-12-16). How several GPUs are used: the user picks the GPUs (`--gpus auto|0,1,...`) and the mode
+# (`--gpu-mode`), or leaves both on auto and the planner picks. Implemented: single, overflow; split and replicas are
+# planned (named here so the settings and the app can show them, refused with a clear message until they exist).
+GPU_MODES = ("auto", "single", "overflow", "split", "replicas")
+GPU_MODES_READY = ("single", "overflow")
+GPU_MODE_HELP = {
+    "auto": "pick the best use of the GPUs for this model and machine (recommended)",
+    "single": "one GPU runs the model (the one with the most free memory, or --device)",
+    "overflow": "MoE models split GPU / RAM: a second GPU holds the experts that would otherwise run on the CPU",
+    "split": "the model's layers divided across the GPUs (planned)",
+    "replicas": "one copy of the model per GPU, each serving its own users (planned)",
+}
+PEER_MIN_FREE_MIB = 1536     # a second GPU with less free memory than this is not worth its copies
+PEER_RESERVE_MIB = 640       # its CUDA context, expert tables and decode scratch (engine: 384 + context)
+PEER_MIN_LINK_GBS = 0.9      # an explicit --gpu-mode overflow is accepted down to a PCIe 3 x1 slot (~1 GB/s)
+# auto uses a second GPU only on a fast link: measured 2026-12-16 (35B, 32K, RTX 5070 Ti + GTX 1660 Ti on PCIe 3 x1):
+# decode 34-75 tok/s with the overflow GPU vs 88 with the CPU (a round trip per layer and token over the slow link).
+# Links between 1 and 7 GB/s are not measured yet, so auto stays off there.
+PEER_AUTO_MIN_LINK_GBS = 7.0
+
+
+def parse_gpus(s: str | None) -> list[int] | None:
+    """`--gpus` value: None / "auto" = every GPU; "0,1" = these indices (in this order: the first is the main GPU)."""
+    if s is None or str(s).strip().lower() in ("", "auto", "all"):
+        return None
+    try:
+        out = [int(x) for x in str(s).replace(" ", "").split(",") if x != ""]
+    except ValueError:
+        raise ValueError(f"--gpus {s!r}: auto, or GPU indices like 0,1") from None
+    if not out or len(set(out)) != len(out) or min(out) < 0:
+        raise ValueError(f"--gpus {s!r}: auto, or distinct GPU indices like 0,1")
+    return out
+
+
+def gpu_layout(f: dict, rep: dict, p: dict, *, gpus: list[int] | None = None, mode: str = "auto") -> dict:
+    """How the GPUs are used for model facts `f`, given fit()'s single-GPU plan `p` (its main device).
+
+    Returns {"mode", "main", "peer", "why", "notes"}. auto: overflow when the model is a MoE split between the main
+    GPU and RAM and another GPU has room and a usable link; else single. An explicit mode is checked and explained."""
+    mode = (mode or "auto").lower()
+    if mode not in GPU_MODES:
+        raise ValueError(f"--gpu-mode {mode!r}: one of {', '.join(GPU_MODES)}")
+    allg = {g["index"]: g for g in rep.get("gpus") or []}
+    if gpus is not None:
+        missing = [i for i in gpus if i not in allg]
+        if missing:
+            raise ValueError(f"--gpus: no GPU {missing[0]} on this machine (have {sorted(allg) or 'none'})")
+    pool = [allg[i] for i in (gpus if gpus is not None else sorted(allg))]
+    main = p.get("device")
+    out = {"mode": "single", "main": main, "peer": None, "why": "", "notes": []}
+    if mode in ("split", "replicas"):
+        raise ValueError(f"--gpu-mode {mode}: {GPU_MODE_HELP[mode]}; not available yet: use auto, single or overflow")
+    others = [g for g in pool if g["index"] != main]
+    if mode == "single" or main is None or not others:
+        out["why"] = ("one GPU chosen" if mode == "single" else
+                      "only one GPU" if not others else "no GPU plan") + (f": GPU {main}" if main is not None else "")
+        return out
+    if not f.get("moe") or p.get("placement") != "split":
+        if mode == "overflow":
+            raise ValueError("--gpu-mode overflow: only for MoE models whose experts do not all fit the main GPU "
+                             f"(this one {'fits the GPU' if p.get('placement') == 'gpu' else 'is not a split MoE'})")
+        out["why"] = f"the model fits GPU {main} alone: a second GPU would only add copies"
+        return out
+
+    min_link = PEER_MIN_LINK_GBS if mode == "overflow" else PEER_AUTO_MIN_LINK_GBS
+
+    def usable(g: dict) -> tuple[bool, str]:
+        if g["free_mib"] < PEER_MIN_FREE_MIB:
+            return False, f"GPU {g['index']} has {g['free_mib']} MiB free (< {PEER_MIN_FREE_MIB})"
+        if g.get("link_gbs") is not None and g["link_gbs"] < min_link:
+            return False, (f"GPU {g['index']}'s PCIe link ({g['link_gbs']} GB/s) is too slow"
+                           + (" for automatic use (the CPU was faster on such a link; --gpu-mode overflow forces it)"
+                              if mode != "overflow" and g["link_gbs"] >= PEER_MIN_LINK_GBS else ""))
+        try:
+            cc = float(g.get("compute_cap") or 0) or None
+        except ValueError:      # "[N/A]" from some drivers / OSes: not known, not refused
+            cc = None
+        if cc is not None and cc < 6.1:
+            return False, f"GPU {g['index']} (compute {cc}) lacks the int8 dot products the expert kernels use"
+        return True, ""
+
+    cands = []
+    for g in others:
+        ok, why = usable(g)
+        if ok:
+            cands.append(g)
+        else:
+            out["notes"].append(why + ": not used")
+    if not cands:
+        if mode == "overflow":
+            raise ValueError("--gpu-mode overflow: no second GPU qualifies (" + "; ".join(out["notes"]) + ")")
+        out["why"] = "no second GPU used: " + "; ".join(n.removesuffix(": not used") for n in out["notes"])
+        return out
+    peer = max(cands, key=lambda g: g["free_mib"])
+    room = peer["free_mib"] - PEER_RESERVE_MIB
+    in_ram = max(0, p.get("ram_mib", 0) - f.get("embed_mib", 0))
+    moved = min(room, in_ram)
+    out.update(mode="overflow", peer=peer["index"])
+    out["why"] = (f"GPU {main} ({p.get('gpu_name')}) runs the model; GPU {peer['index']} ({peer['name']}) holds "
+                  f"~{moved / 1024:.1f} GB of the experts that would run on the CPU"
+                  + (f" ({in_ram - moved} MiB stay in RAM)" if in_ram > moved else " (none stay on the CPU)"))
+    if peer.get("link_gbs") is not None and peer["link_gbs"] < PEER_AUTO_MIN_LINK_GBS:
+        out["notes"].append(f"GPU {peer['index']} sits on a slow PCIe link ({peer['link_gbs']} GB/s): measured "
+                            "slower than leaving these experts on the CPU (PCIe 3 x1: 34-75 vs 88 tok/s)")
+    return out
+
+
+def fit_gpus(f: dict, rep: dict, *, purpose: str = "chat", context: int | None = None, users: int | None = None,
+             device: int | None = None, gpus: str | list[int] | None = None, mode: str | None = None) -> dict:
+    """fit() over the GPUs the user allows (`gpus`: "auto" / None = all, or indices, the first being the main GPU
+    unless `device` names it), then gpu_layout() for `mode` (auto by default). The plan gains "gpu_mode", "peer" (the
+    overflow GPU or None), "gpu_why"; its notes are rebuilt to say what each GPU does. Raises ValueError for a choice
+    this machine or model cannot take."""
+    sel = parse_gpus(gpus) if not isinstance(gpus, list) else gpus
+    r = rep
+    if sel is not None:
+        have = {g["index"] for g in rep.get("gpus") or []}
+        missing = [i for i in sel if i not in have]
+        if missing:
+            raise ValueError(f"GPU {missing[0]} is not on this machine (have {sorted(have) or 'none'})")
+        r = {**rep, "gpus": [g for g in rep.get("gpus") or [] if g["index"] in sel]}
+        if device is None and len(sel) > 0 and (mode or "auto") != "auto":
+            device = sel[0]                    # an explicit list with a mode: its first GPU is the main one
+    p = fit(f, r, purpose=purpose, context=context, users=users, device=device)
+    lay = gpu_layout(f, r, p, gpus=sel, mode=mode or "auto")
+    p.update(gpu_mode=lay["mode"], peer=lay["peer"], gpu_why=lay["why"])
+    p["notes"] = notes(f, p, r) + lay["notes"]
+    return p
 
 
 def recommend(cat: dict, rep: dict) -> list[dict]:

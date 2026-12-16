@@ -5,7 +5,7 @@
 The page talks to a small JSON API on 127.0.0.1:
   GET  /api/doctor | /api/catalog | /api/installed | /api/jobs | /api/serve
   POST /api/quants {model} | /api/pull {ref} | /api/convert {model, quant, name} | /api/rm {ref}
-       /api/serve {ref, context} | /api/serve/stop | /api/chat {messages, ...} (streams from the model server)
+       /api/serve {ref, context, gpus, gpu_mode} | /api/serve/stop | /api/chat {messages, ...} (streams from the model server)
 Every request must carry the per-run token (X-ATSE-Token header, put in the page when it is served) and a local
 Host header, so other web sites open in the same browser cannot drive the app.
 """
@@ -156,20 +156,28 @@ class App:
         return {"running": True, "ready": ready, "ref": s["ref"], "port": s["port"],
                 "url": f"http://127.0.0.1:{s['port']}/v1", "seconds": round(time.time() - s["started"])}
 
-    def serve(self, ref: str, context: int = 0, command: list[str] | None = None) -> dict:
-        """Starts the model. context 0 = fitted to this machine (atse_local.plan: GPU, context, embedding in RAM)."""
+    def serve(self, ref: str, context: int = 0, command: list[str] | None = None, gpus: str | None = None,
+              gpu_mode: str | None = None) -> dict:
+        """Starts the model. context 0 = fitted to this machine (atse_local.plan: GPU, context, embedding in RAM).
+        gpus / gpu_mode: the multi-GPU choice (None / "auto": picked for this model and machine)."""
         from .. import plan as P
         self.stop_serve()
         path = store.resolve(ref)
         notes: list[str] = []
         cmd = command
         if cmd is None:
-            p = P.fit(P.model_facts(path), hw.report(), purpose="chat", context=int(context) or None)
-            notes = p["notes"]
+            if not gpus and not gpu_mode:
+                from ..shell import saved_gpu_choice      # the `atse` app's saved /set choice, else automatic
+                gpus, gpu_mode = saved_gpu_choice()
+            p = P.fit_gpus(P.model_facts(path), hw.report(), purpose="chat", context=int(context) or None,
+                           gpus=gpus or None, mode=gpu_mode or None)
+            notes = ([f"GPUs ({p['gpu_mode']}): {p['gpu_why']}"] if p.get("gpu_why") else []) + p["notes"]
             cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", ref,
                    "--port", str(self.serve_port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
             if p.get("host_embed"):
                 cmd.append("--host-embed")
+            if p.get("peer") is not None:
+                cmd += ["--peer-device", str(p["peer"])]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
         self.served = {"ref": ref, "proc": proc, "port": self.serve_port, "started": time.time(), "notes": notes}
@@ -291,7 +299,12 @@ def make_handler(app: App):
                         app.stop_serve()
                     return self._json({"removed": store.remove(b["ref"])})
                 if self.path == "/api/serve":
-                    return self._json(app.serve(b["ref"], int(b.get("context") or 0)))
+                    gm = b.get("gpu_mode") or None
+                    try:
+                        return self._json(app.serve(b["ref"], int(b.get("context") or 0), gpus=b.get("gpus") or None,
+                                                    gpu_mode=gm if gm in (None, "auto", "single", "overflow") else None))
+                    except ValueError as e:
+                        return self._json({"error": str(e)}, 400)
                 if self.path == "/api/serve/stop":
                     app.stop_serve()
                     return self._json({"running": False})

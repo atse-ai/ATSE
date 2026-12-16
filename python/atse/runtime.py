@@ -55,7 +55,7 @@ class Engine:
                  prefill_chunk: int = 512, fused_max_m: int = 4, cuda_graphs: bool = True,
                  kv_half: bool = True, embedding_on_host: bool = False, dequant_scratch_bytes: int = 64 << 20,
                  attention_block: int = 64, ecsq_exec: str | None = None, verify: bool = False,
-                 rope_yarn: dict[str, Any] | None = None):
+                 rope_yarn: dict[str, Any] | None = None, peer_device: int | None = None):
         """kv_half: f16 KV cache (default; half the memory of f32).
         embedding_on_host: keep the input embedding in host RAM (models with
         an untied output head), uploading only the rows each step needs.
@@ -69,10 +69,14 @@ class Engine:
         load checks only the header and index hashes).
         rope_yarn: YaRN RoPE scaling overriding config.json's, to run past the trained context, e.g.
         {"factor": 4.0, "original_max_position_embeddings": 32768} (optional beta_fast, beta_slow, attention_factor,
-        mscale, mscale_all_dim, truncate; transformers' formulas). Needs a CUDA backend built 2026-11-28 or later."""
-        self._e = _atse.Engine(os.fspath(path), device, max_tokens, prefill_chunk, fused_max_m, cuda_graphs,
-                               kv_half, embedding_on_host, dequant_scratch_bytes, attention_block, ecsq_exec, verify,
-                               rope_yarn)
+        mscale, mscale_all_dim, truncate; transformers' formulas). Needs a CUDA backend built 2026-11-28 or later.
+        peer_device: multi-GPU "overflow" (2026-12-16): a second CUDA device that holds the best-ranked cold experts
+        of a MoE file split between GPU and RAM; decode steps run them there instead of on the CPU. None = off
+        (the ATSE_MOE_PEER environment variable sets it when this is None)."""
+        args = (os.fspath(path), device, max_tokens, prefill_chunk, fused_max_m, cuda_graphs, kv_half,
+                embedding_on_host, dequant_scratch_bytes, attention_block, ecsq_exec, verify, rope_yarn)
+        # an engine module older than 0.1.5 has no peer_device: pass it only when asked for
+        self._e = _atse.Engine(*args, peer_device) if peer_device is not None else _atse.Engine(*args)
 
     def info(self) -> dict[str, Any]:
         return self._e.info()

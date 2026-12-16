@@ -132,6 +132,7 @@ dependencies = [
  "atse-core",
  "atse-cuda",
  "atse-format",
+ "atse-memory",
  "atse-nra",
  "atse-shards",
  "atse-storage",

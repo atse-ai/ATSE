@@ -23,6 +23,7 @@ import sys
 from . import __version__
 from . import catalog as K
 from . import hw
+from . import plan as P
 from . import quants as Q
 from . import store
 
@@ -63,7 +64,11 @@ def cmd_doctor(a) -> int:
     if rep["gpus"]:
         for g in rep["gpus"]:
             print(f"GPU {g['index']}: {g['name']}  {_mib(g['vram_mib'])} VRAM, {_mib(g['free_mib'])} free"
-                  + (f"  (compute {g['compute_cap']})" if g.get("compute_cap") else ""))
+                  + (f"  (compute {g['compute_cap']})" if g.get("compute_cap") else "")
+                  + (f"  PCIe {g['pcie_gen']} x{g['pcie_width']} ~{g['link_gbs']} GB/s" if g.get("link_gbs") else ""))
+        if len(rep["gpus"]) > 1:
+            print("several GPUs: --gpus auto|0,1 and --gpu-mode " + "|".join(P.GPU_MODES) + " (run, serve, /set in "
+                  "`atse`); auto picks per model: " + P.GPU_MODE_HELP["overflow"] + f" (auto: only on a PCIe link of {P.PEER_AUTO_MIN_LINK_GBS:g}+ GB/s; slower links lost to the CPU)")
     else:
         print("GPU: no NVIDIA GPU found (AMD / Intel / Apple GPUs run on the any-GPU engine)")
     b = rep["backends"]
@@ -73,7 +78,6 @@ def cmd_doctor(a) -> int:
     if not (b["cuda"] or b["portable"] or b["cpu"]):
         print("no engine is installed: reinstall atse-local for your platform")
         return 1
-    from . import plan as P
     try:
         recs = P.recommend(K.load(), rep)
     except Exception:  # noqa: BLE001 - no catalog: skip this part
@@ -246,6 +250,10 @@ def cmd_run(a) -> int:
             sh.over["device"] = a.device
         if a.thinking:
             sh.over["thinking"] = a.thinking
+        if a.gpus:
+            sh.over["gpus"] = a.gpus
+        if a.gpu_mode and a.gpu_mode != "auto":
+            sh.over["gpu_mode"] = a.gpu_mode
         sh.banner()
         if not sh.open(path if os.path.isfile(a.model) else a.model):
             return 1
@@ -254,11 +262,20 @@ def cmd_run(a) -> int:
 
 
 def cmd_serve(a) -> int:
-    from . import plan as P
     path = store.resolve(a.model)
     alias = a.alias or (a.model if not os.path.isfile(a.model) else os.path.splitext(os.path.basename(path))[0])
-    # settings fitted to this machine where not given: GPU, context per user, users, embedding in RAM
-    p = P.fit(P.model_facts(path), hw.report(), purpose="serve", context=a.context, users=a.parallel, device=a.device)
+    # settings fitted to this machine where not given: GPU(s), context per user, users, embedding in RAM
+    # the GPU choice: the flags, else what /set saved in the `atse` app, else automatic
+    from .shell import saved_gpu_choice
+    sg, sm = saved_gpu_choice()
+    gpus, mode = a.gpus or sg, a.gpu_mode or sm
+    try:
+        p = P.fit_gpus(P.model_facts(path), hw.report(), purpose="serve", context=a.context, users=a.parallel,
+                       device=a.device, gpus=gpus, mode=mode)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    if p.get("gpu_why"):
+        print(f"- GPUs ({p['gpu_mode']}): {p['gpu_why']}")
     for n in p["notes"]:
         print(f"- {n}")
     if not p["fits"]:
@@ -267,6 +284,8 @@ def cmd_serve(a) -> int:
            "--port", str(a.port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
     if p.get("host_embed"):
         cmd.append("--host-embed")
+    if p.get("peer") is not None:
+        cmd += ["--peer-device", str(p["peer"])]
     if p["users"] > 1:
         cmd += ["--parallel", str(p["users"])]
         if a.prefix_cache is not None:
@@ -338,6 +357,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("model", help="name[:quant] from `list`, or a .atse file")
         s.add_argument("--context", type=int, default=None, help="default: fitted to this machine")
         s.add_argument("--device", type=int, default=None, help="default: the GPU with the most free memory")
+        s.add_argument("--gpus", default=None,
+                       help="GPUs to use: auto (default: every GPU, chosen per model) or indices like 0,1")
+        s.add_argument("--gpu-mode", default=None, choices=list(P.GPU_MODES),
+                       help="how several GPUs are used: auto (default), single, overflow (a second GPU holds MoE experts "
+                            "that would run on the CPU); split and replicas are planned")
         if nm == "run":
             s.add_argument("--thinking", choices=["on", "off"], default=None)
             s.add_argument("--backend", choices=["auto", "cuda", "portable"], default="auto")
