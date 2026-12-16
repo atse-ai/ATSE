@@ -124,8 +124,17 @@ def set_models_dir(path: str | None) -> str:
 
 
 def parse_ref(ref: str) -> tuple[str, str | None]:
-    """'qwen3-8b:b4' -> ('qwen3-8b', 'b4'); 'qwen3-8b' -> ('qwen3-8b', None)."""
-    name, _, quant = ref.strip().lower().partition(":")
+    """'qwen3-8b:b4' -> ('qwen3-8b', 'b4'); 'qwen3-8b' -> ('qwen3-8b', None). The Hugging Face repo id works too
+    (the Hub's "Use this model" button gives it): 'atse-ai/qwen3-8b-atse[:b4]', also as an hf.co / huggingface.co
+    link, is 'qwen3-8b[:b4]' (our repos are named <name>-atse)."""
+    ref = ref.strip().lower()
+    for p in ("https://", "http://", "huggingface.co/", "hf.co/"):
+        ref = ref.removeprefix(p)
+    org, slash, rest = ref.rstrip("/").partition("/")
+    base, colon, q = rest.partition(":")
+    if slash and NAME.match(org) and base.endswith("-atse") and "/" not in base:
+        ref = base.removesuffix("-atse") + colon + q
+    name, _, quant = ref.partition(":")
     if not NAME.match(name) or (quant and not NAME.match(quant)):
         raise ValueError(f"bad model name {ref!r}: use letters, digits, '.', '_' or '-' (e.g. qwen3-8b:b4)")
     return name, quant or None

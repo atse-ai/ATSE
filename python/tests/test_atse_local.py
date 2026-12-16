@@ -24,7 +24,11 @@ def home(tmp_path, monkeypatch):
 def test_refs_and_store(tmp_path):
     assert store.parse_ref("Qwen3-8B:b4") == ("qwen3-8b", "b4")
     assert store.parse_ref("tiny") == ("tiny", None)
-    for bad in ("../x", "a/b:c", "x:..", ""):
+    # the Hugging Face repo id (the Hub's "Use this model" snippet), plain or as a link
+    for hub in ("atse-ai/qwen3.6-35b-a3b-atse", "https://huggingface.co/atse-ai/qwen3.6-35b-a3b-atse/", "hf.co/atse-ai/Qwen3.6-35B-A3B-atse"):
+        assert store.parse_ref(hub) == ("qwen3.6-35b-a3b", None), hub
+    assert store.parse_ref("atse-ai/qwen3.6-35b-a3b-atse:quality") == ("qwen3.6-35b-a3b", "quality")
+    for bad in ("../x", "a/b:c", "x:..", "", "../b-atse", "a/b/c-atse", "atse-ai/x-atse:.."):
         with pytest.raises(ValueError):
             store.parse_ref(bad)
     for q in ("b4", "int8"):
