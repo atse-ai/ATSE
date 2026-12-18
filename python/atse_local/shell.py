@@ -24,7 +24,7 @@ from . import store
 COMMANDS = {
     "help": "this list",
     "models": "models for this PC, best first (download with /pull)",
-    "pull": "<model>[:file]  download a model (the file is picked for this PC when not named)",
+    "pull": "<model>[:file] or <user>/<repo>[:file]  download a model (the file is picked for this PC when not named)",
     "list": "models on this PC",
     "use": "<model>  open a model for chat",
     "setup": "the settings fitted to this PC for the open model, and why",

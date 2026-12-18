@@ -201,6 +201,7 @@ impl HostExpert {
                         x.words.pin_to(p);
                         x.aux.pin_to(p.add(al(a)));
                     }
+                    HostMat::Bf16(x) => x.w.pin_to(p),
                     HostMat::Q6(x) => {
                         // codes without the host padding (the slot's next part is readable)
                         let mut c = HBuf::Own(x.codes[..a].to_vec());
@@ -223,36 +224,48 @@ impl HostExpert {
 pub enum HostMat {
     Nra(HostNra),
     Q6(HostQ6),
+    /// R (12-18): dense bf16 rows (the lossless files); correct, not fast
+    Bf16(HostBf16),
 }
 
 impl HostMat {
     pub fn n(&self) -> usize {
-        match self { HostMat::Nra(m) => m.n, HostMat::Q6(m) => m.n }
+        match self { HostMat::Nra(m) => m.n, HostMat::Q6(m) => m.n, HostMat::Bf16(m) => m.n }
     }
 
     pub fn k(&self) -> usize {
-        match self { HostMat::Nra(m) => m.k, HostMat::Q6(m) => m.k }
+        match self { HostMat::Nra(m) => m.k, HostMat::Q6(m) => m.k, HostMat::Bf16(m) => m.k }
     }
 
     pub fn bytes(&self) -> usize {
-        match self { HostMat::Nra(m) => m.bytes(), HostMat::Q6(m) => m.codes.len() + m.scales.len() * 4 }
+        match self {
+            HostMat::Nra(m) => m.bytes(),
+            HostMat::Q6(m) => m.codes.len() + m.scales.len() * 4,
+            HostMat::Bf16(m) => m.w.len() * 2,
+        }
     }
 
     pub fn as_nra(&self) -> Option<&HostNra> {
-        match self { HostMat::Nra(m) => Some(m), HostMat::Q6(_) => None }
+        match self { HostMat::Nra(m) => Some(m), _ => None }
     }
 
     /// X5c: byte sizes of the two device parts (NRA: words, aux; 6-bit: codes, f16 scales).
     pub fn dev_parts(&self) -> [usize; 2] {
         match self {
             HostMat::Nra(m) => [m.words_bytes().len(), m.aux_bytes().len()],
-            HostMat::Q6(m) => [m.code_bytes(), m.n * (m.k / 128) * 2],
+            HostMat::Q6(m) => [m.code_bytes(), m.n * (m.k / m.group) * 2],
+            HostMat::Bf16(m) => [m.n * m.k * 2, 0],
         }
     }
 
     /// X5c: format bits as the device expert table stores them (3 / 4 NRA, 5 / 6 = symmetric 5- / 6-bit g128).
+    pub fn dev_gcode(&self) -> u64 {
+        // 12-18: scale-group code for the device table (engine.rs moe_gcode): 0 for NRA and g128
+        match self { HostMat::Q6(m) => crate::engine::moe_gcode(m.group), _ => 0 }
+    }
+
     pub fn dev_bits(&self) -> u8 {
-        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => m.bits }
+        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => m.bits, HostMat::Bf16(_) => 16 }
     }
 
     /// X5c: the two device parts' bytes (see dev_parts).
@@ -260,6 +273,7 @@ impl HostMat {
         match self {
             HostMat::Nra(m) => [m.words_bytes(), m.aux_bytes()],
             HostMat::Q6(m) => [m.dev_codes(), m.dev_scales()],
+            HostMat::Bf16(m) => [m.bytes(), &[]],
         }
     }
 
@@ -268,12 +282,82 @@ impl HostMat {
     fn quant_act(&self, a: &[f32], q: &mut [i8], s: &mut [f32]) {
         match self {
             HostMat::Nra(m) => quant_perm(a, Some(m.c()), m.bits, q, s),
-            HostMat::Q6(_) => quant_plain(a, q, s),
+            HostMat::Q6(_) | HostMat::Bf16(_) => quant_plain(a, q, s),
         }
     }
 
     fn rows_tile(&self, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
-        match self { HostMat::Nra(m) => m.rows_tile(r0, r1, xs, y), HostMat::Q6(m) => m.rows_tile(r0, r1, xs, y) }
+        match self {
+            HostMat::Nra(m) => m.rows_tile(r0, r1, xs, y),
+            HostMat::Q6(m) => m.rows_tile(r0, r1, xs, y),
+            HostMat::Bf16(m) => m.rows_tile(r0, r1, xs, y),
+        }
+    }
+
+    /// cpu_f32: rows r0..r1 times f32 x (5- / 6-bit and bf16 only).
+    fn rows_f32(&self, r0: usize, r1: usize, x: &[f32], y: &mut [f32]) {
+        match self {
+            HostMat::Q6(m) => m.rows_f32(r0, r1, x, y),
+            HostMat::Bf16(m) => m.rows_f32(r0, r1, x, y),
+            HostMat::Nra(_) => unreachable!("cpu_f32 takes 5- / 6-bit and bf16 experts only"),
+        }
+    }
+}
+
+/// R (2026-12-18): a dense bf16 expert matrix [n][k] (the lossless files), as stored; the device staging copies the
+/// same bytes (expert table format 16, nra.cu bf16_dot32).
+pub struct HostBf16 {
+    w: HBuf<u16>,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl HostBf16 {
+    pub fn new(bytes: &[u8], n: usize, k: usize) -> Result<HostBf16, String> {
+        if bytes.len() != n * k * 2 || k % 32 != 0 {
+            return Err(format!("host bf16 matrix: [{n}, {k}] needs k % 32 == 0 and {} bytes, got {}", n * k * 2, bytes.len()));
+        }
+        let w: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        keep_resident(w.as_ptr().cast(), w.len() * 2);
+        Ok(HostBf16 { w: HBuf::Own(w), n, k })
+    }
+
+    /// The stored bytes (n * k * 2, little-endian bf16).
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: u16 slice viewed as its bytes (little-endian targets)
+        unsafe { std::slice::from_raw_parts(self.w.as_ptr().cast::<u8>(), self.w.len() * 2) }
+    }
+
+    #[inline]
+    fn wf(v: u16) -> f32 {
+        f32::from_bits(u32::from(v) << 16)
+    }
+
+    /// As HostQ6::rows_tile: int8 activations with one scale per 32 columns (the GPU kernels' input), f32 weights.
+    fn rows_tile(&self, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+        let (w, kb) = (r1 - r0, self.k / 32);
+        for i in r0..r1 {
+            let row = &self.w[i * self.k..(i + 1) * self.k];
+            for (j, (q, s)) in xs.iter().enumerate() {
+                let mut acc = 0f32;
+                for b in 0..kb {
+                    let d: f32 = row[b * 32..b * 32 + 32].iter().zip(&q[b * 32..b * 32 + 32])
+                        .map(|(&a, &x)| Self::wf(a) * f32::from(x)).sum();
+                    acc += s[b] * d;
+                }
+                y[j * w + i - r0] = acc;
+            }
+        }
+    }
+
+    /// y[i - r0] = row i . x (f32 x), rows r0..r1.
+    fn rows_f32(&self, r0: usize, r1: usize, x: &[f32], y: &mut [f32]) {
+        for i in r0..r1 {
+            let row = &self.w[i * self.k..(i + 1) * self.k];
+            let acc: f64 = row.chunks_exact(32).zip(x.chunks_exact(32))
+                .map(|(r, v)| f64::from(r.iter().zip(v).map(|(&a, &b)| Self::wf(a) * b).sum::<f32>())).sum();
+            y[i - r0] = acc as f32;
+        }
     }
 }
 
@@ -290,12 +374,24 @@ pub struct HostQ6 {
     pub k: usize,
     /// 5 or 6
     pub bits: u8,
+    /// 12-17: columns per scale: 128 (the released files), 64 or 32
+    pub group: usize,
+    /// log2(group / 32): scale of 32-block b is scales[i * (k / group) + (b >> gsh)]
+    gsh: u32,
 }
 
 impl HostQ6 {
     pub fn new(payload: &[u8], n: usize, k: usize, bits: u8) -> Result<HostQ6, String> {
+        Self::with_group(payload, n, k, bits, 128)
+    }
+
+    /// 12-17: as `new`, with groups of 32, 64 or 128 columns per scale.
+    pub fn with_group(payload: &[u8], n: usize, k: usize, bits: u8, group: usize) -> Result<HostQ6, String> {
         let cb = n * k * bits as usize / 8;
-        let ng = n * (k / 128);
+        if !matches!(group, 32 | 64 | 128) {
+            return Err(format!("host {bits}-bit matrix: group {group} (32, 64 or 128)"));
+        }
+        let ng = n * (k / group);
         if !(bits == 5 || bits == 6) || k % 128 != 0 || payload.len() != cb + ng * 2 {
             return Err(format!("host {bits}-bit matrix: [{n}, {k}] needs k % 128 == 0 and {} payload bytes, got {}",
                                cb + ng * 2, payload.len()));
@@ -306,7 +402,8 @@ impl HostQ6 {
         let scales: Vec<f32> = payload[cb..].chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
         keep_resident(codes.as_ptr(), codes.len());
         keep_resident(scales.as_ptr().cast(), scales.len() * 4);
-        Ok(HostQ6 { codes: HBuf::Own(codes), scales, scales16: HBuf::Own(payload[cb..].to_vec()), n, k, bits })
+        Ok(HostQ6 { codes: HBuf::Own(codes), scales, scales16: HBuf::Own(payload[cb..].to_vec()), n, k, bits, group,
+                    gsh: (group / 32).trailing_zeros() })
     }
 
     /// Code bytes of the matrix (n * k * bits / 8).
@@ -356,12 +453,12 @@ impl HostQ6 {
             };
             return;
         }
-        let (w, kb, gpr) = (r1 - r0, self.k / 32, self.k / 128);
+        let (w, kb, gpr) = (r1 - r0, self.k / 32, self.k / self.group);
         for i in r0..r1 {
             let mut acc = [0f32; TILE];
             for b in 0..kb {
                 let c = self.block_scalar(i, b);
-                let ws = self.scales[i * gpr + b / 4];
+                let ws = self.scales[i * gpr + (b >> self.gsh)];
                 for (j, (q, s)) in xs.iter().enumerate() {
                     let isum: i32 = c.iter().zip(&q[b * 32..b * 32 + 32]).map(|(&a, &x)| i32::from(a) * i32::from(x)).sum();
                     acc[j] += ws * s[b] * isum as f32;
@@ -378,7 +475,7 @@ impl HostQ6 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
-    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / 128);
+    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
     let shuf = _mm256_setr_epi8(0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128,
                                 0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128);
     let (m0, m1, m2, m3) = (_mm256_set1_epi32(0x3F), _mm256_set1_epi32(0x3F00), _mm256_set1_epi32(0x3F_0000),
@@ -396,7 +493,7 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
                 _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32::<4>(d), m2), _mm256_and_si256(_mm256_slli_epi32::<6>(d), m3)));
             let wv = _mm256_sub_epi8(c, c32);
             let wa = _mm256_sign_epi8(wv, wv);
-            let ws = *m.scales.get_unchecked(i * gpr + b / 4);
+            let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
             for (j, (q, s)) in xs.iter().enumerate() {
                 let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
                 let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
@@ -417,7 +514,7 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
 #[target_feature(enable = "avx2,fma")]
 unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
-    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / 128);
+    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
     let nib = _mm_set1_epi8(15);
     // high bit j -> byte j: broadcast the u32, byte j takes byte j / 8 of it, then test bit j % 8
     let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
@@ -434,7 +531,7 @@ unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
             let hi = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bytes, bitm), bitm), c16);
             let wv = _mm256_sub_epi8(_mm256_or_si256(lo, hi), c16);
             let wa = _mm256_sign_epi8(wv, wv);
-            let ws = *m.scales.get_unchecked(i * gpr + b / 4);
+            let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
             for (j, (q, s)) in xs.iter().enumerate() {
                 let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
                 let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
@@ -1001,23 +1098,69 @@ impl Pool {
     }
 }
 
-/// 12-17: which logical CPU each worker is pinned to (ATSE_MOE_CPU_PIN=1), or None (the OS places them). Worker i goes
-/// to logical CPU (i + 1) * stride (ATSE_MOE_CPU_PIN_STRIDE, default 2: SMT siblings are adjacent on Windows and Linux),
-/// i.e. one physical core each, core 0 left to the engine thread and the OS. Measured 12-16 (Ryzen 9 7900): unpinned,
-/// the same decode step took 141-176 us of CPU expert time per layer in some server starts and 172-223 in others.
+/// 12-17: which logical CPU each worker is pinned to, or None (the OS places them). Measured 12-16 (Ryzen 9 7900):
+/// unpinned, the same decode step took 141-176 us of CPU expert time per layer in some server starts and 172-223 in
+/// others. Modes (ATSE_MOE_CPU_PIN):
+/// - `1`: worker i on logical CPU (i + 1) * ATSE_MOE_CPU_PIN_STRIDE (default 2: SMT siblings are adjacent on Windows
+///   and Linux), one physical core each, core 0 left to the engine thread and the OS.
+/// - `ccd` (12-18 task 3): every worker on one CCD (L3 domain): logical CPUs 1 .. ATSE_MOE_CCD_CPUS - 1 (default half
+///   the logical CPUs, the 7900's CCD 0 with its SMT siblings), so the workers share one L3 and never cross the fabric.
+/// - `ccd1`: the same on the second CCD (logical CPUs ATSE_MOE_CCD_CPUS ..), leaving CCD 0 to the engine thread.
+/// - a list such as `2,4,6` or `12-23` or `1-11:2` (start-end[:step]): exactly these CPUs, in order.
 fn pin_plan(workers: usize) -> Option<Vec<usize>> {
-    if std::env::var("ATSE_MOE_CPU_PIN").map_or(true, |v| v.trim() != "1") || workers == 0 {
+    let mode = std::env::var("ATSE_MOE_CPU_PIN").unwrap_or_default();
+    let mode = mode.trim();
+    if mode.is_empty() || mode == "0" || workers == 0 {
         return None;
     }
-    let logical = std::thread::available_parallelism().map_or(0, |v| v.get());
-    let stride: usize = std::env::var("ATSE_MOE_CPU_PIN_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1);
-    let plan: Vec<usize> = (0..workers).map(|i| (i + 1) * stride).collect();
-    if plan.last().is_some_and(|&c| c >= logical.min(64)) {
-        eprintln!("[atse] ATSE_MOE_CPU_PIN: {workers} workers x stride {stride} do not fit {logical} logical CPUs: not pinned");
-        return None;
-    }
+    let logical = std::thread::available_parallelism().map_or(0, |v| v.get()).min(64);
+    let env_num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let plan = match pin_plan_for(mode, workers, logical, env_num("ATSE_MOE_CPU_PIN_STRIDE"), env_num("ATSE_MOE_CCD_CPUS")) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[atse] ATSE_MOE_CPU_PIN={mode}: {e}: not pinned");
+            return None;
+        }
+    };
     eprintln!("[atse] MoE CPU workers pinned to logical CPUs {plan:?}");
     Some(plan)
+}
+
+/// pin_plan without the environment (tests): the CPU of each of `workers` workers for `mode` on `logical` CPUs.
+fn pin_plan_for(mode: &str, workers: usize, logical: usize, stride: Option<usize>, ccd: Option<usize>)
+    -> Result<Vec<usize>, String> {
+    let ccd = ccd.unwrap_or(logical / 2).max(1);
+    let plan: Vec<usize> = match mode {
+        "1" => {
+            let st = stride.unwrap_or(2).max(1);
+            (0..workers).map(|i| (i + 1) * st).collect()
+        }
+        "ccd" | "ccd0" => (1..ccd).take(workers).collect(),
+        "ccd1" => (ccd..(2 * ccd).min(logical)).take(workers).collect(),
+        list => {
+            let mut v = Vec::new();
+            for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (range, step) = part.split_once(':').unwrap_or((part, "1"));
+                let step: usize = step.parse().map_err(|_| format!("bad step in '{part}'"))?;
+                let (a, b) = range.split_once('-').unwrap_or((range, range));
+                let a: usize = a.trim().parse().map_err(|_| format!("bad CPU in '{part}'"))?;
+                let b: usize = b.trim().parse().map_err(|_| format!("bad CPU in '{part}'"))?;
+                if step == 0 || b < a {
+                    return Err(format!("bad range '{part}'"));
+                }
+                v.extend((a..=b).step_by(step));
+            }
+            v.truncate(workers);
+            v
+        }
+    };
+    if plan.len() < workers {
+        return Err(format!("{workers} workers but only {} CPUs in the plan", plan.len()));
+    }
+    if let Some(&c) = plan.iter().find(|&&c| c >= logical) {
+        return Err(format!("CPU {c} is not below {logical} logical CPUs"));
+    }
+    Ok(plan)
 }
 
 #[cfg(windows)]
@@ -1164,14 +1307,14 @@ fn cpu_f32() -> bool {
 impl HostQ6 {
     /// y[i - r0] = row i . x (f32 x, no activation quantization), rows r0..r1.
     fn rows_f32(&self, r0: usize, r1: usize, x: &[f32], y: &mut [f32]) {
-        let (kb, gpr) = (self.k / 32, self.k / 128);
+        let (kb, gpr) = (self.k / 32, self.k / self.group);
         for i in r0..r1 {
             let mut acc = 0f64;
             for b in 0..kb {
                 let c = self.block_scalar(i, b);
                 let xs = &x[b * 32..b * 32 + 32];
                 let d: f32 = c.iter().zip(xs).map(|(&a, &v)| f32::from(a) * v).sum();
-                acc += f64::from(self.scales[i * gpr + b / 4] * d);
+                acc += f64::from(self.scales[i * gpr + (b >> self.gsh)] * d);
             }
             y[i - r0] = acc as f32;
         }
@@ -1181,7 +1324,6 @@ impl HostQ6 {
 /// experts() with f32 activations for 5- / 6-bit experts (cpu_f32): per slot gate / up rows in chunks, then
 /// a = silu(g) u w, then the down rows summed into out[token]. out is zeroed by the caller.
 fn experts_f32(pool: &Pool, x: &[f32], h: usize, inter: usize, slots: &[(usize, &HostExpert, f32)], out: &mut [f32]) {
-    let q6 = |m: &HostMat| -> *const HostQ6 { match m { HostMat::Q6(q) => q as *const HostQ6, HostMat::Nra(_) => std::ptr::null() } };
     let ns = slots.len();
     let mut gu = vec![0f32; ns * 2 * inter];
     let gch = inter.div_ceil(GU_ROWS);
@@ -1192,8 +1334,8 @@ fn experts_f32(pool: &Pool, x: &[f32], h: usize, inter: usize, slots: &[(usize, 
             let (s, rest) = (task / (2 * gch), task % (2 * gch));
             let (part, ch) = (rest / gch, rest % gch);
             let (tok, ex, _) = slots[s];
-            // SAFETY: the caller checked every matrix of every slot is Q6 (non-null)
-            let m = unsafe { &*q6(if part == 0 { &ex.g } else { &ex.u }) };
+            // the caller checked every matrix of every slot is 5- / 6-bit or bf16
+            let m = if part == 0 { &ex.g } else { &ex.u };
             let (r0, r1) = (ch * GU_ROWS, ((ch + 1) * GU_ROWS).min(inter));
             // SAFETY: disjoint rows [r0, r1) of (slot, part)
             let dst = unsafe { std::slice::from_raw_parts_mut(gp.0.add((s * 2 + part) * inter + r0), r1 - r0) };
@@ -1212,8 +1354,7 @@ fn experts_f32(pool: &Pool, x: &[f32], h: usize, inter: usize, slots: &[(usize, 
         let (r0, r1) = (ch * DN_ROWS, ((ch + 1) * DN_ROWS).min(h));
         let mut y = [0f32; DN_ROWS];
         for (s, &(tok, ex, _)) in slots.iter().enumerate() {
-            // SAFETY: as above
-            let m = unsafe { &*q6(&ex.d) };
+            let m = &ex.d;
             m.rows_f32(r0, r1, &act[s * inter..(s + 1) * inter], &mut y[..r1 - r0]);
             // SAFETY: rows [r0, r1) belong to this task only
             let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(tok * h + r0), r1 - r0) };
@@ -1230,7 +1371,7 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     if slots.is_empty() {
         return;
     }
-    if cpu_f32() && slots.iter().all(|s| [&s.1.g, &s.1.u, &s.1.d].iter().all(|m| matches!(m, HostMat::Q6(_)))) {
+    if cpu_f32() && slots.iter().all(|s| [&s.1.g, &s.1.u, &s.1.d].iter().all(|m| matches!(m, HostMat::Q6(_) | HostMat::Bf16(_)))) {
         experts_f32(pool, x, h, inter, slots, out);
         return;
     }
@@ -1360,6 +1501,20 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
         let e = ph3.elapsed().as_secs_f64() * 1e6;
         eprintln!("phases us: slots {ns} quant {:.1} gu {:.1} act {:.1} down {e:.1}", (ph1 - ph0).as_secs_f64() * 1e6,
                   (ph2 - ph1).as_secs_f64() * 1e6, (ph3 - ph2).as_secs_f64() * 1e6);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    #[test]
+    fn pin_plans() {
+        assert_eq!(super::pin_plan_for("1", 3, 24, None, None).unwrap(), vec![2, 4, 6]);
+        assert_eq!(super::pin_plan_for("ccd", 5, 24, None, None).unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(super::pin_plan_for("ccd1", 3, 24, None, None).unwrap(), vec![12, 13, 14]);
+        assert!(super::pin_plan_for("ccd", 12, 24, None, None).is_err());   // 11 CPUs on CCD 0 besides CPU 0
+        assert_eq!(super::pin_plan_for("1-11:2,12", 7, 24, None, None).unwrap(), vec![1, 3, 5, 7, 9, 11, 12]);
+        assert!(super::pin_plan_for("2,30", 2, 24, None, None).is_err());
+        assert!(super::pin_plan_for("x", 1, 24, None, None).is_err());
     }
 }
 
@@ -1504,19 +1659,23 @@ mod tests {
 
     /// Symmetric 6-bit g128 payload of w [n][k] (as the file format) and its dequantized values.
     fn q5_payload(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        q5_payload_g(w, n, k, 128)
+    }
+
+    fn q5_payload_g(w: &[f32], n: usize, k: usize, gs: usize) -> (Vec<u8>, Vec<f32>) {
         let mut codes = vec![0u8; n * k / 8 * 5];
         let mut scales = Vec::new();
         let mut deq = vec![0f32; n * k];
         for i in 0..n {
-            for g in 0..k / 128 {
-                let v = &w[i * k + g * 128..i * k + g * 128 + 128];
+            for g in 0..k / gs {
+                let v = &w[i * k + g * gs..i * k + g * gs + gs];
                 let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
                 let sh = half::f16::from_f32(amax / 15.0);
                 let s = sh.to_f32();
                 scales.extend_from_slice(&sh.to_le_bytes());
                 for (j, &a) in v.iter().enumerate() {
                     let q = if s > 0.0 { (a / s).round().clamp(-16.0, 15.0) as i32 } else { 0 };
-                    let idx = i * k + g * 128 + j;
+                    let idx = i * k + g * gs + j;
                     deq[idx] = q as f32 * s;
                     let (blk, e) = (idx / 32 * 20, idx % 32);
                     let c = (q + 16) as u8;
@@ -1530,19 +1689,23 @@ mod tests {
     }
 
     fn q6_payload(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        q6_payload_g(w, n, k, 128)
+    }
+
+    fn q6_payload_g(w: &[f32], n: usize, k: usize, gs: usize) -> (Vec<u8>, Vec<f32>) {
         let mut codes = vec![0u8; n * k / 4 * 3];
         let mut scales = Vec::new();
         let mut deq = vec![0f32; n * k];
         for i in 0..n {
-            for g in 0..k / 128 {
-                let v = &w[i * k + g * 128..i * k + g * 128 + 128];
+            for g in 0..k / gs {
+                let v = &w[i * k + g * gs..i * k + g * gs + gs];
                 let amax = v.iter().fold(0f32, |m, &a| m.max(a.abs()));
                 let sh = half::f16::from_f32(amax / 31.0);
                 let s = sh.to_f32();
                 scales.extend_from_slice(&sh.to_le_bytes());
                 for (j, &a) in v.iter().enumerate() {
                     let q = if s > 0.0 { (a / s).round().clamp(-32.0, 31.0) as i32 } else { 0 };
-                    let idx = i * k + g * 128 + j;
+                    let idx = i * k + g * gs + j;
                     deq[idx] = q as f32 * s;
                     let bit = idx * 6;
                     let code = (q + 32) as u32;
@@ -1587,14 +1750,75 @@ mod tests {
     }
 
     fn q_rows_match_dense(bits: u8) {
+        q_rows_match_dense_g(bits, 128);
+    }
+
+    // 12-17: groups of 64 / 32 (scale of 32-block b = scales[i * (k / g) + (b >> gsh)]), SIMD == scalar == dense
+    #[test]
+    fn q_rows_small_groups_match_dense() {
+        for bits in [5u8, 6] {
+            for g in [32usize, 64] {
+                q_rows_match_dense_g(bits, g);
+            }
+        }
+        // finer groups lower the reconstruction error on the same matrix
+        let (n, k) = (32, 384);
+        let w = matrix(n, k, 11);
+        let err = |g| -> f64 {
+            let (_, d) = q5_payload_g(&w, n, k, g);
+            w.iter().zip(&d).map(|(a, b)| f64::from(a - b).powi(2)).sum()
+        };
+        assert!(err(32) < err(64) && err(64) < err(128));
+        assert!(HostQ6::with_group(&q5_payload_g(&w, n, k, 64).0, n, k, 5, 48).is_err());
+        assert!(HostQ6::with_group(&q5_payload_g(&w, n, k, 64).0, n, k, 5, 128).is_err(), "wrong size for g128");
+    }
+
+    #[test]
+    fn bf16_rows_match_dense() {
+        // R (12-18): bf16 expert rows: tile (int8 input) and f32 paths vs the dense f64 sum of the bf16 values
+        let (n, k) = (24, 256);
+        let w = matrix(n, k, 21);
+        let bytes: Vec<u8> = w.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect();
+        let m = HostBf16::new(&bytes, n, k).unwrap();
+        assert_eq!(m.bytes(), &bytes[..]);
+        let wb: Vec<f32> = w.iter().map(|v| half::bf16::from_f32(*v).to_f32()).collect();
+        let x = matrix(2, k, 4);
+        let mut yf = vec![0f32; n];
+        m.rows_f32(0, n, &x[..k], &mut yf);
+        let mut q = vec![0i8; 2 * k];
+        let mut sc = vec![0f32; 2 * k / 32];
+        for t in 0..2 {
+            quant_plain(&x[t * k..(t + 1) * k], &mut q[t * k..(t + 1) * k], &mut sc[t * k / 32..(t + 1) * k / 32]);
+        }
+        let xs: Vec<(&[i8], &[f32])> = (0..2).map(|t| (&q[t * k..(t + 1) * k], &sc[t * k / 32..(t + 1) * k / 32])).collect();
+        let mut yt = vec![0f32; 2 * (n - 3)];
+        HostMat::Bf16(HostBf16::new(&bytes, n, k).unwrap()).rows_tile(3, n, &xs, &mut yt);
+        for i in 0..n {
+            let r: f64 = (0..k).map(|c| f64::from(wb[i * k + c]) * f64::from(x[c])).sum();
+            let sz: f64 = (0..k).map(|c| f64::from(wb[i * k + c] * x[c]).abs()).sum();
+            assert!((f64::from(yf[i]) - r).abs() <= 1e-5 * sz + 1e-6, "f32 row {i}");
+            if i >= 3 {
+                // int8 activations: about 1/254 of each term
+                assert!((f64::from(yt[i - 3]) - r).abs() <= 0.01 * sz, "tile row {i}");
+            }
+        }
+        let dq: Vec<f32> = (0..k).map(|c| q[k + c] as f32 * sc[k / 32 + c / 32]).collect();
+        for i in 3..n {
+            let r: f32 = (0..k).map(|c| wb[i * k + c] * dq[c]).sum();
+            assert!((yt[(n - 3) + i - 3] - r).abs() <= 1e-4 * r.abs().max(1.0), "tile token 1 row {i}");
+        }
+        assert!(HostBf16::new(&bytes[..10], n, k).is_err());
+    }
+
+    fn q_rows_match_dense_g(bits: u8, gs: usize) {
         let (n, k) = (40, 384);
         let w = matrix(n, k, 5);
-        let (payload, deq) = if bits == 5 { q5_payload(&w, n, k) } else { q6_payload(&w, n, k) };
-        let m = HostQ6::new(&payload, n, k, bits).unwrap();
+        let (payload, deq) = if bits == 5 { q5_payload_g(&w, n, k, gs) } else { q6_payload_g(&w, n, k, gs) };
+        let m = HostQ6::with_group(&payload, n, k, bits, gs).unwrap();
         for i in [0, 7, 39] {
             for b in [0, 5, 11] {
                 let c = m.block_scalar(i, b);
-                let s = m.scales[i * (k / 128) + b / 4];
+                let s = m.scales[i * (k / gs) + b / (gs / 32)];
                 for e in 0..32 {
                     assert_eq!(c[e] as f32 * s, deq[i * k + b * 32 + e]);
                 }
@@ -1613,7 +1837,7 @@ mod tests {
         for i in 0..n {
             for b in 0..k / 32 {
                 let c = m.block_scalar(i, b);
-                let ws = m.scales[i * (k / 128) + b / 4];
+                let ws = m.scales[i * (k / gs) + b / (gs / 32)];
                 for (t, (qq, ss)) in xs.iter().enumerate() {
                     let isum: i32 = c.iter().zip(&qq[b * 32..b * 32 + 32]).map(|(&a, &v)| i32::from(a) * i32::from(v)).sum();
                     y0[t * n + i] += ws * ss[b] * isum as f32;

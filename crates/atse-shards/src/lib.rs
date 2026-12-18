@@ -11,6 +11,9 @@
 //! Shard paths are relative to the manifest's directory. Model-level metadata
 //! (config, tokenizer, ...) lives in shard 0.
 
+pub mod compare;
+pub use compare::{compare_safetensors, CompareReport};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

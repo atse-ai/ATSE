@@ -19,21 +19,62 @@ def check_version(name: str, quant: str, e: dict) -> None:
         raise SystemExit(f"{name}:{quant} needs atse {need} or newer (installed: {__version__}); update atse first")
 
 
+def choose(ref: str, cat: dict, free=None) -> tuple[str, str, dict, dict, str | None]:
+    """What `ref` downloads: (local name, quant, model entry, file entry, note). `ref` is a catalog name[:quant] or
+    (12-18) any Hugging Face repo id / link with ATSE files, [:file]. With no quant named, the file is picked for this
+    PC: free() -> (free VRAM MiB or None, free RAM MiB), called only then. note says what was picked and why."""
+    from . import hub
+    r = hub.parse_repo(ref)
+    if r is not None:
+        repo, quant = r
+        name, m = hub.model_for(repo, cat)
+        picker = K.pick if not m.get("hub") else hub.pick
+    else:
+        name, quant = store.parse_ref(ref)
+        m = K.find(cat, name, None)[0]
+        picker = K.pick
+    note = None
+    if quant is None:
+        vram, ram = free() if free else (None, None)
+        quant, ok = picker(m, vram, ram)
+        note = f"no file named: {quant}" + (" fits this machine" if ok else
+                                            " (the smallest; it may not fit this machine's free VRAM + RAM)")
+    if quant not in m["quants"]:
+        from .hub import describe
+        raise SystemExit(f"{name} has no file {quant!r}; it has:\n{describe(m)}")
+    e = m["quants"][quant]
+    if not m.get("published", True):
+        raise SystemExit(f"{name}:{quant} is not published yet")
+    check_version(name, quant, e)                       # nothing to download on an old engine
+    return name, quant, m, e, note
+
+
 def fetch(name: str, quant: str, m: dict, e: dict, out=None) -> str:
     """Download catalog entry `e` of model `m` as name:quant (resuming, size + sha256 checked); returns the path."""
     check_version(name, quant, e)
     out = out if out is not None else sys.stderr       # looked up now, not at import (redirected streams)
     rev = e.get("revision", "main")
-    dst = store.model_path(name, quant)
-    if not os.path.exists(dst) and e.get("bytes"):     # 0.1.5: say so now, not after filling the drive
-        part = dst + ".part"
-        left = e["bytes"] - (os.path.getsize(part) if os.path.exists(part) else 0)
-        store.check_space(dst, max(left, 0), f"{name}:{quant}")
-    download.fetch(download.hf_url(e["repo"], e["file"], rev), dst, e.get("sha256"), e.get("bytes"), out=out)
+    d = store.model_dir(name, quant)
+    # 12-18: a sharded model (the full bf16 copies): the shards keep their names, the index is the model's path
+    parts = [(s["file"], os.path.join(d, os.path.basename(s["file"])), s) for s in e.get("shards") or []]
+    dst = os.path.join(d, store.INDEX) if parts else store.model_path(name, quant)
+    # bytes of a sharded entry is the whole model (for messages); its index file is checked on its own size
+    files = parts + [(e["file"], dst, {"sha256": e.get("sha256"), "bytes": e.get("index_bytes")} if parts else e)]
+    left = 0                                            # 0.1.5: say so now, not after filling the drive
+    for _, p, x in files:
+        if not os.path.exists(p) and x.get("bytes"):
+            left += max(0, x["bytes"] - (os.path.getsize(p + ".part") if os.path.exists(p + ".part") else 0))
+    if left:
+        store.check_space(dst, left, f"{name}:{quant}")
+    for i, (f, p, x) in enumerate(files):
+        if parts and i < len(parts):
+            out.write(f"shard {i + 1} / {len(parts)}: {os.path.basename(f)}\n")
+        download.fetch(download.hf_url(e["repo"], f, rev), p, x.get("sha256"), x.get("bytes"), out=out)
     r = e.get("route")                     # MoE: routing statistics, so the GPU keeps the most-used experts
     if r:
-        download.fetch(download.hf_url(e["repo"], r["file"], rev), os.path.join(os.path.dirname(dst), "route.json"),
+        download.fetch(download.hf_url(e["repo"], r["file"], rev), os.path.join(d, "route.json"),
                        r.get("sha256"), r.get("bytes"), out=out)
-    store.write_meta(name, quant, {"kind": "catalog", "repo": e["repo"], "file": e["file"], "sha256": e.get("sha256"),
-                                   "license": m.get("license"), "title": m["title"]})
+    store.write_meta(name, quant, {"kind": "hub" if m.get("hub") else "catalog", "repo": e["repo"], "file": e["file"],
+                                   "revision": rev, "sha256": e.get("sha256"), "license": m.get("license"),
+                                   "title": m["title"]})
     return dst

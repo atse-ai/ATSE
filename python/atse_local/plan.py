@@ -30,10 +30,16 @@ def model_facts(path: str) -> dict:
     heads = int(c.get("num_attention_heads") or 1)
     emb = next((k for k in m.keys() if k.endswith("embed_tokens.weight")), None)
     emb_mib = (int(m.tensor_info(emb).get("raw_size") or 0) >> 20) if emb else 0
+    # R (12-18): a sharded model (index .json or a folder) counts every shard; bf16 experts = the lossless files
+    from atse import _atse
+    size = sum(os.path.getsize(f_) for f_ in _atse.resolve_shards(os.fspath(path)))
+    exp = next((k for k in m.keys() if ".experts." in k and k.endswith("_proj.weight")), None)
+    bf16_experts = bool(exp) and m.tensor_info(exp).get("encoding") == "dense"
     return {
         "embed_mib": emb_mib,
         "path": path,
-        "size_mib": os.path.getsize(path) >> 20,
+        "size_mib": size >> 20,
+        "bf16_experts": bf16_experts,
         "layers": layers,
         "kv_layers": full,
         "kv_heads": int(c.get("num_key_value_heads") or heads),
@@ -152,9 +158,16 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
         out.append(f"{gb(p['gpu_mib'])} on GPU {p['device']}, {gb(p['ram_mib'])} in system RAM (experts run by "
                    f"{p.get('cpu_threads') or 'the'} CPU threads): slower than all-GPU; free VRAM or a smaller file is faster")
     elif p["backend"] == "cuda" or rep.get("gpus"):
-        out.append("does not fit this machine's free VRAM + RAM: pick a smaller file, or close programs using the GPU")
+        need = f["size_mib"] + p.get("kv_mib", 0) + RESERVE_MIB + RAM_RESERVE_MIB
+        have = (p.get("vram_free_mib") or 0) + ((rep.get("ram") or {}).get("free_mib") or 0)
+        out.append(f"does not fit this machine's free VRAM + RAM (needs ~{gb(need)}, {gb(have)} free): "
+                   + ("this is the lossless bf16 copy; the compressed files run the same model in a fraction of the "
+                      "memory" if f.get("bf16_experts") else "pick a smaller file, or close programs using the GPU"))
     else:
         out.append("no NVIDIA GPU: runs on the any-GPU engine if installed")
+    if f.get("bf16_experts") and p["placement"] == "split":
+        out.append("experts kept as bf16 (the lossless copy): correct but slow (about 3x the bytes of the 5-bit "
+                   "files per token); for speed use a compressed file")
     if p.get("host_embed") and p["placement"] == "gpu":
         out.append(f"input embedding ({gb(f.get('embed_mib', 0))}) kept in system RAM to fit the GPU (same speed)")
     out.append(f"context {p['context']:,} tokens ({p['kv']} KV cache, {gb(max(p['kv_mib'], 1))})"

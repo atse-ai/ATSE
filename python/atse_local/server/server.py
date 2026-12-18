@@ -84,7 +84,9 @@ class AtseBackend:
         try:
             self._load()
             self.status = "ok"
-            log.info("ready: %s (%s), context %d, load %.1f s", self.args.alias, self.args.model, self.ctx,
+            mtp = (f"MTP {min(self.args.mtp, 3)} drafts" if getattr(self, "mtp_single", False)
+                   else "MTP (users share drafts)" if getattr(self, "mtp", False) else "MTP off")
+            log.info("ready: %s (%s), context %d, %s, load %.1f s", self.args.alias, self.args.model, self.ctx, mtp,
                      time.time() - self.loaded_at)
         except Exception as exc:  # noqa: BLE001 - reported on every route
             self.status, self.error = "failed", f"{type(exc).__name__}: {exc}"

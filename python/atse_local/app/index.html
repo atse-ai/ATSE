@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ATSE Local</title>
+<link rel="icon" type="image/png" href="/static/atse-256.png">
 <meta name="claude:search" content="ATSE Local is a desktop app for running open-weight models on your own computer. You download ready ATSE models, then chat with them. It shows your GPU memory, which models fit, and a local OpenAI-compatible API. Similar to LM Studio, Ollama or Strata.">
 <style>
 @font-face{font-family:"Space Grotesk";src:url(/static/sg.woff2) format("woff2");font-weight:500 700;font-display:swap}
@@ -194,9 +195,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
 <body>
 <aside>
   <div class="brand">
-    <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="9" fill="#fff"/>
-      <rect x="7" y="8" width="20" height="4.5" rx="2.2" fill="#1240e0"/><rect x="7" y="14.75" width="14" height="4.5" rx="2.2" fill="#1240e0" opacity=".7"/>
-      <rect x="7" y="21.5" width="8" height="4.5" rx="2.2" fill="#1240e0" opacity=".45"/></svg>
+    <svg width="34" height="34" viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="24" fill="#fff"/><rect x="40.00" y="20.00" width="20.00" height="12.00" rx="6.00" fill="#1240e0"/><rect x="31.00" y="36.00" width="38.00" height="12.00" rx="6.00" fill="#1240e0"/><rect x="22.00" y="52.00" width="23.00" height="12.00" rx="6.00" fill="#1240e0"/><rect x="55.00" y="52.00" width="23.00" height="12.00" rx="6.00" fill="#1240e0"/><rect x="13.00" y="68.00" width="26.00" height="12.00" rx="6.00" fill="#1240e0"/><rect x="61.00" y="68.00" width="26.00" height="12.00" rx="6.00" fill="#1240e0"/></svg>
     <div><b>ATSE Local</b><span>models on your machine</span></div>
   </div>
   <nav>
@@ -303,7 +302,7 @@ const el = (tag, props = {}, ...kids) => {
   return e;
 };
 const gb = mib => mib == null ? "?" : mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MB`;
-const LOGO = '<svg width="16" height="16" viewBox="0 0 34 34" aria-hidden="true"><rect x="5" y="7" width="24" height="5" rx="2.5" fill="#fff"/><rect x="5" y="14.5" width="17" height="5" rx="2.5" fill="#fff" opacity=".75"/><rect x="5" y="22" width="10" height="5" rx="2.5" fill="#fff" opacity=".5"/></svg>';
+const LOGO = '<svg width="16" height="16" viewBox="0 0 100 100" aria-hidden="true"><rect x="40.00" y="20.00" width="20.00" height="12.00" rx="6.00" fill="#fff"/><rect x="31.00" y="36.00" width="38.00" height="12.00" rx="6.00" fill="#fff"/><rect x="22.00" y="52.00" width="23.00" height="12.00" rx="6.00" fill="#fff"/><rect x="55.00" y="52.00" width="23.00" height="12.00" rx="6.00" fill="#fff"/><rect x="13.00" y="68.00" width="26.00" height="12.00" rx="6.00" fill="#fff"/><rect x="61.00" y="68.00" width="26.00" height="12.00" rx="6.00" fill="#fff"/></svg>';
 let doc = null, installed = [], catalog = [], serve = {running: false}, history = [], busy = false;
 let jobTimer = null, serveTimer = null;
 const seenDone = new Set(), started = Date.now();
@@ -579,7 +578,7 @@ function renderPc() {
       g && el("div", {}, el("div", {class: "meter"}, el("i", {style: `width:${100 * (g.vram_mib - g.free_mib) / g.vram_mib}%`})),
         el("div", {class: "row", style: "margin-top:8px"}, el("span", {}, `${gb(g.vram_mib - g.free_mib)} in use`), el("span", {}, `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`))),
       g && el("div", {class: "stats"}, [["Memory", gb(g.vram_mib)], ["Compute", g.compute_cap || "?"],
-        ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"]]]
+        ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"]]
         .map(([k, v]) => el("div", {}, el("b", {}, v), el("span", {}, k))))),
     el("div", {class: "panel"}, el("div", {class: "k"}, "System memory"), el("div", {class: "v"}, `${gb(ram.free_mib)} free`),
       el("div", {class: "meter"}, el("i", {style: `width:${ram.total_mib ? 100 * (ram.total_mib - ram.free_mib) / ram.total_mib : 0}%`})),
@@ -611,7 +610,31 @@ $("#moveDirBtn").onclick = async () => {
   catch (e) { toast(e.message, true); }
 };
 
-refreshDoctor().then(refreshSettings).then(refreshInstalled).then(refreshServe).then(pollJobs).catch(e => toast(e.message, true));
+// ---------------------------------------------------------------- atse:// links (12-18): a web page proposes a model;
+// nothing is downloaded or loaded until the user says yes here
+let opening = false;
+async function pollOpen() {
+  if (opening) return;
+  let o;
+  try { o = await api("/api/open"); } catch { return; }
+  if (!o.ref) return;
+  opening = true;
+  try {
+    if (o.error) { toast(`Link for ${o.ref}: ${o.error}`, true); return; }
+    if (o.installed) {
+      if (await ask(`Chat with ${o.local}?`, `A link asked to open ${o.ref}. It is already on this PC (${gb((o.bytes || 0) / 1048576)}).`, "Load it"))
+        { show("chat"); loadModel(o.local); }
+      return;
+    }
+    const size = o.bytes ? gb(o.bytes / 1048576) : "unknown size";
+    const why = o.fits === false ? " It may not fit this PC's free GPU memory + RAM right now." : "";
+    if (await ask(`Download ${o.title}?`, `A link asked ATSE to download ${o.file} (${size}) from huggingface.co/${o.repo}.${why} Only continue if you trust where the link came from.`, "Download"))
+      pull(o.pull_ref);
+  } finally { opening = false; }
+}
+setInterval(pollOpen, 2000);
+
+refreshDoctor().then(refreshSettings).then(refreshInstalled).then(refreshServe).then(pollJobs).then(pollOpen).catch(e => toast(e.message, true));
 setInterval(refreshSettings, 15000);
 setInterval(refreshDoctor, 10000);
 }

@@ -1,0 +1,13 @@
+[package]
+name = "atse-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATSE Local's desktop executable: ATSE.exe (Windows), ATSE.app (macOS), atse-app (Linux)"
+build = "build.rs"
+
+# no dependencies: the standard library only (Win32 calls declared by hand)
+
+[[bin]]
+name = "atse-app"
+path = "src/main.rs"

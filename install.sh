@@ -96,6 +96,15 @@ json.dump(c, open(p, 'w'), indent=1); print(d)" "$MODELS_DIR") || fail "cannot u
     say "models folder: $md"
 fi
 
+# the desktop program (0.1.6): Linux app menu entry with the icon + atse:// links; macOS ~/Applications/ATSE.app
+if [ "$APP" = 1 ] && "$VENV/bin/atse-local" desktop status 2>/dev/null | grep -q "launcher: /"; then
+    "$VENV/bin/atse-local" desktop install | while IFS= read -r l; do say "$l"; done
+fi
+
 printf '\n  Done. Type:  atse\n'
-[ "$APP" = 1 ] && printf '  The desktop app:  atse app\n'
+if [ "$APP" = 1 ]; then
+    if [ "$(uname)" = Darwin ]; then printf '  The desktop app:  Applications > ATSE Local (or: atse app)\n'
+    else printf '  The desktop app:  your app menu > ATSE Local (or: atse app)\n'; fi
+    printf '  In the browser instead:  atse app --port 8800 --browser\n'
+fi
 printf '\n'

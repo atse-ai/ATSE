@@ -13,6 +13,7 @@ members = [
     "crates/atse-runtime",
     "crates/atse-optimizer",
     "crates/atse-python",
+    "crates/atse-launcher",
 ]
 
 [workspace.package]

@@ -483,6 +483,25 @@ fn resolve_shards(path: std::path::PathBuf) -> PyResult<Vec<String>> {
     Ok(v.iter().map(|p| p.display().to_string()).collect())
 }
 
+/// `atse compare` (12-17): check an ATSE model (file, manifest or directory) against an original SafeTensors folder,
+/// tensor by tensor and byte for byte. Only reads.
+#[pyfunction]
+fn compare_model<'py>(py: Python<'py>, model: std::path::PathBuf, original: std::path::PathBuf) -> PyResult<Bound<'py, PyDict>> {
+    let r = py.detach(|| atse_shards::compare_safetensors(&model, &original)).map_err(|e| match e {
+        atse_shards::ShardError::Storage(s) => to_py(s),
+        other => CorruptFileError::new_err(other.to_string()),
+    })?;
+    let d = PyDict::new(py);
+    d.set_item("identical", r.identical())?;
+    d.set_item("st_files", r.st_files)?;
+    d.set_item("tensors", r.tensors)?;
+    d.set_item("bytes", r.bytes)?;
+    d.set_item("aux_files", r.aux_files)?;
+    d.set_item("differences", r.differences)?;
+    d.set_item("n_differences", r.n_differences)?;
+    Ok(d)
+}
+
 /// Physical RAM (total, available) in bytes, or None if unavailable.
 #[pyfunction]
 fn system_memory() -> Option<(u64, u64)> {
@@ -1333,6 +1352,8 @@ fn _atse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cpu_features, m)?)?;
     m.add_function(wrap_pyfunction!(dtype_size, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_shards, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_model, m)?)?;
+    m.add_function(wrap_pyfunction!(quant_encode, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(allocate, m)?)?;
     m.add_function(wrap_pyfunction!(system_memory, m)?)?;

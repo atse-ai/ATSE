@@ -9,10 +9,11 @@
 # (default %LOCALAPPDATA%\atse; models go to %USERPROFILE%\.atse). Uninstall: delete that folder (and the Start menu
 # shortcut with -App).
 #
-# Options: -App (desktop app + Start menu shortcut), -Version v0.1.0 (a given release), -Dir <folder> (the app),
+# Options: -App (desktop app: ATSE.exe in the Start menu, atse:// links; -DesktopShortcut adds one on the desktop), -Version v0.1.0 (a given release), -Dir <folder> (the app),
 # -ModelsDir <folder> (where models go, e.g. D:\AI\models; big models need tens of GB; change later: atse config).
 param(
     [switch]$App,
+    [switch]$DesktopShortcut,                        # with -App: an ATSE Local shortcut on the desktop too
     [string]$Version = "latest",
     [string]$Dir = "",
     [string]$ModelsDir = "",
@@ -94,13 +95,21 @@ if (-not (($path -split ";") -contains $Bin)) {
 $env:Path = "$Bin;$env:Path"
 
 if ($App) {
-    $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "ATSE Local.lnk"
-    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-    $s.TargetPath = Join-Path $Venv "Scripts\pythonw.exe"
-    $s.Arguments = "-m atse_local app"
-    $s.Description = "ATSE Local: run models on this PC"
-    $s.Save()
-    Say "Start menu: ATSE Local"
+    # 0.1.6: ATSE.exe (the desktop program, its icon) in the Start menu, atse:// links; older wheels: pythonw
+    $exe = Join-Path $Venv "Lib\site-packages\atse_local\app\bin\ATSE.exe"
+    if (Test-Path $exe) {
+        $flags = @("desktop", "install") + $(if ($DesktopShortcut) { @("--desktop-shortcut") } else { @() })
+        & (Join-Path $Venv "Scripts\atse-local.exe") @flags | ForEach-Object { Say $_ }
+        if ($LASTEXITCODE -ne 0) { Fail "could not add ATSE to the Start menu" }
+    } else {
+        $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "ATSE Local.lnk"
+        $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+        $s.TargetPath = Join-Path $Venv "Scripts\pythonw.exe"
+        $s.Arguments = "-m atse_local app"
+        $s.Description = "ATSE Local: run models on this PC"
+        $s.Save()
+        Say "Start menu: ATSE Local"
+    }
 }
 
 # ---- the models folder (saved in the settings file, as `atse config models-dir` does)
@@ -118,5 +127,8 @@ if ($ModelsDir) {
 
 Write-Host ""
 Write-Host "  Done. Open a new terminal and type:  atse" -ForegroundColor Green
-if ($App) { Write-Host "  The desktop app: Start menu > ATSE Local (or: atse app)" -ForegroundColor Green }
+if ($App) {
+    Write-Host "  The desktop app: Start menu > ATSE Local (or: atse app)" -ForegroundColor Green
+    Write-Host "  In the browser instead: atse app --port 8800 --browser" -ForegroundColor Green
+}
 Write-Host ""

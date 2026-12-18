@@ -964,12 +964,18 @@ fn moe_peer_build(pc: Context, layers: &mut [Layer], sel: &[Vec<bool>], experts:
                 let parts = mm.dev_bytes();
                 let [a, b] = mm.dev_parts().map(|x| (x as u64 + 255) & !255);
                 pc.upload_into(buf.view().slice(p, parts[0].len() as u64)?, parts[0])?;
-                pc.upload_into(buf.view().slice(p + a, parts[1].len() as u64)?, parts[1])?;
+                if !parts[1].is_empty() {   // R: bf16 matrices have no scale part
+                    pc.upload_into(buf.view().slice(p + a, parts[1].len() as u64)?, parts[1])?;
+                }
                 t[e * 7 + 2 * i] = base + p;
                 t[e * 7 + 2 * i + 1] = base + p + a;
                 p += a + b;
             }
-            t[e * 7 + 6] = fg as u64 | if fd != fg { (fd as u64) << 8 } else { 0 };
+            let (gg, gu_, gd) = (mats[0].dev_gcode(), mats[1].dev_gcode(), mats[2].dev_gcode());
+            if gg != gu_ {
+                ok = false;
+            }
+            t[e * 7 + 6] = fg as u64 | if fd != fg { (fd as u64) << 8 } else { 0 } | gg << 16 | gd << 24;
             on[e] = true;
         }
         if !ok {
@@ -1414,7 +1420,7 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
             };
             if n_host > 0 && dev.is_none() {
                 return Err(RuntimeError::Unsupported(format!(
-                    "layer {l}: experts in system RAM need the device-routed MoE path (b3 / b4 SSF / SSFG experts, \
+                    "layer {l}: experts in system RAM need the device-routed MoE path (b3 / b4 SSF / SSFG, 5- / 6-bit or bf16 experts, \
                      hidden and expert width multiples of 128, ATSE_MOE_DEV on, a CUDA backend with moe_cold_skip)")));
             }
             Ok((gu, dn, Some(MoeLayer { router, corr, experts, n_host, layer: l - m.first_dense, sgate, dev, mask,
@@ -1424,6 +1430,18 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
         None => Ok((ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
                     ld.linear(&p("mlp.down_proj.weight"), h, i)?, None)),
     }
+}
+
+/// R (12-18): bf16 experts in the device expert table (format 16; the GPU / CPU split for the lossless files).
+/// ATSE_MOE_BF16=0: bf16 experts keep the per-expert dense path (all on the GPU, as before 12-18).
+fn moe_bf16_env() -> bool {
+    std::env::var("ATSE_MOE_BF16").map_or(true, |v| v.trim() != "0")
+}
+
+/// 12-18: the expert table's scale-group code of a 5- / 6-bit matrix: 2 - log2(group / 32) (0 = 128, 1 = 64, 2 = 32;
+/// NRA matrices and files before 12-18 have 0). The kernels read it as moe_gu_gsh / moe_down_gsh (nra.cu).
+pub(crate) fn moe_gcode(group: usize) -> u64 {
+    match group { 64 => 1, 32 => 2, _ => 0 }
 }
 
 /// MoE step X2: the device expert table of one layer (gate words, gate aux, up words, up aux, down words, down aux
@@ -1458,23 +1476,43 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
             }
         };
         // Q6d: two 6-bit gate / up matrices load fused ([gate codes | up codes][gate scales | up scales]); Q3: or 5-bit
+        // 12-18: scale groups of 32 / 64 / 128 (bits 16-17 gate / up, 24-25 down: moe_gcode)
         let qcodes = |bits: u8, n: usize, k: usize| (n * k * bits as usize / 8) as u64;
         if let [gu] = ex.gate_up.as_slice() {
-            let Weights::Quant { p, group: 128, bits: gb @ (5 | 6), sym: true, .. } = &gu.w else { return Ok(None) };
             if gu.n != 2 * inter || gu.k != h || gu.parts != [inter, inter] {
                 return Ok(None);
             }
-            let (cb, sb) = (qcodes(*gb, inter, h), (inter * (h / 128) * 2) as u64);
-            let cp = p.view().ptr();
-            tab.extend([cp, cp + 2 * cb, cp + cb, cp + 2 * cb + sb]);
+            // R (12-18): bf16 experts (the lossless files): table format 16, rows [gate | up] as stored, no scales
+            let (gb, gcode_gu) = match &gu.w {
+                Weights::Quant { p, group: gg @ (32 | 64 | 128), bits: gb @ (5 | 6), sym: true, .. } => {
+                    let (cb, sb) = (qcodes(*gb, inter, h), (inter * (h / *gg) * 2) as u64);
+                    let cp = p.view().ptr();
+                    tab.extend([cp, cp + 2 * cb, cp + cb, cp + 2 * cb + sb]);
+                    (*gb, moe_gcode(*gg))
+                }
+                Weights::Bf16(p) if moe_bf16_env() => {
+                    let cp = p.view().ptr();
+                    let ub = cp + (inter * h * 2) as u64;
+                    tab.extend([cp, cp, ub, ub]);
+                    (16u8, 0)
+                }
+                _ => return Ok(None),
+            };
+            let gb = &gb;
             let d = &ex.down;
             if d.n != h || d.k != inter || d.parts.len() > 1 {
                 return Ok(None);
             }
+            let mut gcode_d = 0u64;
             let df = match &d.w {
-                Weights::Quant { p, group: 128, bits: db @ (5 | 6), sym: true, .. } => {
+                Weights::Quant { p, group: dg @ (32 | 64 | 128), bits: db @ (5 | 6), sym: true, .. } => {
                     tab.extend([p.view().ptr(), p.view().ptr() + qcodes(*db, h, inter)]);
+                    gcode_d = moe_gcode(*dg);
                     *db as u64
+                }
+                Weights::Bf16(p) if moe_bf16_env() => {
+                    tab.extend([p.view().ptr(), p.view().ptr()]);
+                    16
                 }
                 Weights::Nra { words, aux, q } if (q.bits == 3 || q.bits == 4) && (q.kind == 1 || q.kind == 2) => {
                     match &spec {
@@ -1487,23 +1525,30 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
                 }
                 _ => return Ok(None),
             };
-            tab.push(*gb as u64 | if df != *gb as u64 { df << 8 } else { 0 });
+            tab.push(*gb as u64 | if df != *gb as u64 { df << 8 } else { 0 } | gcode_gu << 16 | gcode_d << 24);
             continue;
         }
         let [g, u] = ex.gate_up.as_slice() else { return Ok(None) };
         // Q6d (2026-12-14): each matrix NRA b3 / b4 or symmetric 6-bit g128 (codes, f16 scales); gate and up share
         // one format (bits bits 0-7), the down matrix's goes in bits 8-15 when it differs
         let mut fmt = [0u8; 3];
+        let mut gc = [0u64; 3];
         for (m, (l, n, k)) in [(g, inter, h), (u, inter, h), (&ex.down, h, inter)].into_iter().enumerate() {
             if l.n != n || l.k != k || l.parts.len() > 1 {
                 return Ok(None);
             }
             match &l.w {
-                Weights::Quant { p, group: 128, bits: qb @ (5 | 6), sym: true, .. } => {
+                Weights::Quant { p, group: qg @ (32 | 64 | 128), bits: qb @ (5 | 6), sym: true, .. } => {
                     let cp = p.view().ptr();
                     tab.push(cp);
                     tab.push(cp + qcodes(*qb, n, k));
                     fmt[m] = *qb;
+                    gc[m] = moe_gcode(*qg);
+                }
+                Weights::Bf16(p) if moe_bf16_env() => {
+                    tab.push(p.view().ptr());
+                    tab.push(p.view().ptr());
+                    fmt[m] = 16;
                 }
                 Weights::Nra { words, aux, q } if (q.bits == 3 || q.bits == 4) && (q.kind == 1 || q.kind == 2) => {
                     match &spec {
@@ -1518,10 +1563,10 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
                 _ => return Ok(None),
             }
         }
-        if fmt[0] != fmt[1] {
+        if fmt[0] != fmt[1] || gc[0] != gc[1] {
             return Ok(None);
         }
-        tab.push(fmt[0] as u64 | if fmt[2] != fmt[0] { (fmt[2] as u64) << 8 } else { 0 });
+        tab.push(fmt[0] as u64 | if fmt[2] != fmt[0] { (fmt[2] as u64) << 8 } else { 0 } | gc[0] << 16 | gc[2] << 24);
     }
     // every matrix 6-bit: the NRA spec is unused
     let spec = spec.unwrap_or(atse_cuda::NraSpec { kind: 2, bits: 4, group: 128 });
@@ -2164,7 +2209,11 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
                 t[e * 7 + 2 * i + 1] = p + a;
                 p += a + b;
             }
-            t[e * 7 + 6] = fg as u64 | if fd != fg { (fd as u64) << 8 } else { 0 };
+            let (gg, gu_, gd) = (mats[0].dev_gcode(), mats[1].dev_gcode(), mats[2].dev_gcode());
+            if gg != gu_ {
+                ok = false;
+            }
+            t[e * 7 + 6] = fg as u64 | if fd != fg { (fd as u64) << 8 } else { 0 } | gg << 16 | gd << 24;
         }
         if !ok {
             m.soff.clear();
@@ -2500,9 +2549,26 @@ impl Loader<'_> {
             .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))
     }
 
-    /// Q6d: an expert matrix in system RAM: NRA, or symmetric 6-bit (Q3: or 5-bit) with groups of 128.
+    /// Q6d: an expert matrix in system RAM: NRA, or symmetric 6-bit (Q3: or 5-bit) with groups of 128 (12-17: 64 / 32);
+    /// R (12-18): or dense bf16.
     fn host_mat(&self, name: &str, n: usize, k: usize) -> Result<crate::moe_cpu::HostMat> {
         let (f, t) = self.entry(name)?;
+        if t.encoding == Encoding::Dense {
+            // R (12-18): bf16 experts (the lossless files); other float types are converted to bf16
+            if t.shape != [n as u64, k as u64] {
+                return Err(shape_err(name, &t.shape, &[n, k]));
+            }
+            let data = f.dense_data(name)?;
+            self.note_read(t.raw_size);
+            let bytes = if t.dtype == DType::BF16 {
+                data.to_vec()
+            } else {
+                let v = to_f32(t.dtype, &data).map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))?;
+                from_f32(DType::BF16, &v).map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))?
+            };
+            return crate::moe_cpu::HostBf16::new(&bytes, n, k).map(crate::moe_cpu::HostMat::Bf16)
+                .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")));
+        }
         if t.encoding != Encoding::Quant {
             return Ok(crate::moe_cpu::HostMat::Nra(self.host_nra(name, n, k)?));
         }
@@ -2510,12 +2576,13 @@ impl Loader<'_> {
             return Err(shape_err(name, &t.shape, &[n, k]));
         }
         let p = QuantParams::decode(&t.encoding_params).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
-        if !((p.bits == 5 || p.bits == 6) && p.symmetric && p.group_size == 128) {
-            return Err(RuntimeError::Unsupported(format!("{name}: experts in system RAM take NRA or 5- / 6-bit symmetric g128 matrices")));
+        if !((p.bits == 5 || p.bits == 6) && p.symmetric && matches!(p.group_size, 32 | 64 | 128)) {
+            return Err(RuntimeError::Unsupported(format!(
+                "{name}: experts in system RAM take NRA or 5- / 6-bit symmetric matrices with groups of 32, 64 or 128")));
         }
         let payload = f.tensor_data(name)?;
         self.note_read(t.raw_size);
-        crate::moe_cpu::HostQ6::new(&payload, n, k, p.bits).map(crate::moe_cpu::HostMat::Q6)
+        crate::moe_cpu::HostQ6::with_group(&payload, n, k, p.bits, p.group_size as usize).map(crate::moe_cpu::HostMat::Q6)
             .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))
     }
 
@@ -7518,6 +7585,8 @@ impl Engine {
                         self.moe_seg_verify.insert(key, g);
                     }
                     Err(e) => {
+                        // 12-19 (U0): say it once; eager verify steps are ~2x slower (MTP can end below plain decode)
+                        eprintln!("[atse] speculative verify steps run without CUDA graphs (slower): {e}");
                         self.graph_error = Some(format!("MoE verify segment graphs: {e}"));
                         self.moe_seg_verify_off = true;
                     }

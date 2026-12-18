@@ -4,11 +4,16 @@
   atse-local doctor                          what this machine has and what it can run
   atse-local models                          ready ATSE models in the catalog
   atse-local pull qwen3-8b:b4                download a ready model (resumes, checks sha256)
+  atse-local pull <user>/<repo>[:file]       any Hugging Face repo with ATSE files (the file is picked for this PC)
   atse-local list | rm <model>               local models
   atse-local config | move-models <folder>   where models go (and move the ones you have)
   atse-local run <model>                     chat in the terminal
   atse-local serve <model> --port 8080       OpenAI-compatible API on localhost
   atse-local app                             the desktop app (models, downloads, chat) in a window or the browser
+  atse-local compare <model> <folder>        check an ATSE model against the original SafeTensors, byte for byte
+  atse-local desktop install|remove|status   the app as a program (Start menu / app menu / Applications, its icon)
+  atse-local app --port 8800 --browser       the app in the browser on localhost (--no-open: only serve it)
+  atse-local link install|remove|status      let atse:// links on web pages open the app (it asks before downloading)
 """
 from __future__ import annotations
 
@@ -101,20 +106,19 @@ def cmd_models(a) -> int:
 def cmd_pull(a) -> int:
     from . import pull
     cat = K.load(a.catalog)
-    name, quant = store.parse_ref(a.model)
-    if quant is None:                                  # no quant named: the best file this machine runs
+
+    def free():                                        # no file named: the best file this machine runs
         rep = hw.report()
-        m, _, _ = K.find(cat, name, None)
-        quant, ok = K.pick(m, best_device(rep)[2] if rep["gpus"] else None, rep["ram"].get("free_mib"))
-        print(f"no quant given: {quant}" + (" fits this machine" if ok else
-                                            " (the smallest; it may not fit this machine's free VRAM + RAM)"))
-    m, quant, e = K.find(cat, name, quant)
-    if not m.get("published", True):
-        raise SystemExit(f"{name}:{quant} is not published yet")
-    pull.check_version(name, quant, e)                 # before the size line: nothing to download on an old engine
+        return (best_device(rep)[2] if rep["gpus"] else None), rep["ram"].get("free_mib")
+    name, quant, m, e, note = pull.choose(a.model, cat, free)
+    if note:
+        print(note)
+    if m.get("hub") and len(m["quants"]) > 1:
+        from .hub import describe
+        print(f"files in {e['repo']} (another one: atse pull {e['repo']}:<file>):\n{describe(m)}")
     print(f"{m['title']} {quant}: {_mib((e.get('bytes') or 0) >> 20)} from huggingface.co/{e['repo']}")
     pull.fetch(name, quant, m, e)
-    print(f"ready: atse run {name}:{quant}")
+    print(f"ready: atse run {e['repo'] + ':' + quant if m.get('hub') else name + ':' + quant}")
     return 0
 
 
@@ -224,14 +228,15 @@ def cmd_serve(a) -> int:
         cmd += ["--draft-vocab", a.draft_vocab]
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"warning: listening on {a.host} with no authentication: anyone on the network can use the model")
-    print(f"OpenAI-compatible API: http://{a.host}:{a.port}/v1  (model id {alias!r})")
+    print(f"OpenAI-compatible API: http://{a.host}:{a.port}/v1  (model id {alias!r})", flush=True)
     return subprocess.call(cmd)
 
 
 def cmd_app(a) -> int:
     from .app.server import main as app_main
     argv = ["--serve-port", str(a.serve_port)] + (["--browser"] if a.browser else []) + \
-        (["--catalog", a.catalog] if a.catalog else []) + (["--port", str(a.port)] if a.port else [])
+        (["--catalog", a.catalog] if a.catalog else []) + (["--port", str(a.port)] if a.port else []) + \
+        (["--open", a.open] if getattr(a, "open", None) else []) + (["--no-open"] if getattr(a, "no_open", False) else [])
     return app_main(argv)
 
 
@@ -278,6 +283,45 @@ def cmd_move_models(a) -> int:
     return 0
 
 
+def cmd_compare(a) -> int:
+    from atse import _atse
+    if not os.path.isdir(a.original):
+        print(f"not a folder: {a.original}", file=sys.stderr)
+        return 2
+    model = a.model if os.path.exists(a.model) else store.resolve(a.model)
+    print(f"comparing {model}\n     with {a.original} (every tensor, byte for byte; reads both in full)", flush=True)
+    r = _atse.compare_model(model, a.original)
+    print(f"{r['tensors']:,} tensors in {r['st_files']} SafeTensors files, {r['bytes'] / 1e9:,.2f} GB equal")
+    for name, eq in r["aux_files"]:
+        print(f"  {name}: {'same' if eq else 'DIFFERENT'}")
+    for d in r["differences"]:
+        print(f"  {d}")
+    if r["n_differences"] > len(r["differences"]):
+        print(f"  ... {r['n_differences'] - len(r['differences'])} more")
+    print("IDENTICAL: same tensors, same bytes" if r["identical"] else f"DIFFERENT: {r['n_differences']} difference(s)")
+    return 0 if r["identical"] else 1
+
+
+def cmd_link(a) -> int:
+    from . import deeplink
+    print({"install": deeplink.install, "remove": deeplink.remove, "status": deeplink.status}[a.action]())
+    return 0
+
+
+def cmd_desktop(a) -> int:
+    from . import desktop
+    fn = {"install": lambda: desktop.install(a.desktop_shortcut), "remove": desktop.remove,
+          "status": desktop.status}[a.action]
+    for line in fn():
+        print(line)
+    return 0
+
+
+def cmd_open_url(a) -> int:
+    from . import deeplink
+    return deeplink.open_url(a.url)
+
+
 def cmd_shell(a) -> int:
     from .shell import main as shell_main
     return shell_main(getattr(a, "catalog", None))
@@ -297,8 +341,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("models", help="ready ATSE models in the catalog")
     s.add_argument("--catalog", default=None, help="catalog file or URL (default: built in, or $ATSE_CATALOG_URL)")
     s.set_defaults(fn=cmd_models)
-    s = sub.add_parser("pull", help="download a ready model: name[:quant]")
-    s.add_argument("model")
+    s = sub.add_parser("pull", help="download a ready model: name[:quant], or any Hugging Face repo with ATSE files: "
+                                    "user/repo[:file]")
+    s.add_argument("model", help="a catalog name (qwen3-8b:b4) or a Hugging Face repo id or link "
+                                 "(atse-ai/qwen3.6-35b-a3b-atse, hf.co/user/repo:file)")
     s.add_argument("--catalog", default=None)
     s.set_defaults(fn=cmd_pull)
     s = sub.add_parser("app", help="the desktop app: models, downloads and chat in one window")
@@ -306,6 +352,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=0)
     s.add_argument("--serve-port", type=int, default=8080)
     s.add_argument("--catalog", default=None)
+    s.add_argument("--open", default=None, help="propose a model, as an atse:// link does (the app asks first)")
+    s.add_argument("--no-open", action="store_true",
+                   help="only serve the app on http://127.0.0.1:<port> (no window, no browser)")
     s.set_defaults(fn=cmd_app)
     s = sub.add_parser("config", help="where models go (no args: show the folder and its free space)")
     s.add_argument("key", nargs="?", choices=["models-dir"], default=None)
@@ -314,6 +363,21 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("move-models", help="move your models to another folder (and use it from now on)")
     s.add_argument("folder")
     s.set_defaults(fn=cmd_move_models)
+    s = sub.add_parser("compare", help="check an ATSE model against the original SafeTensors folder, byte for byte")
+    s.add_argument("model", help="a .atse file, shard manifest or folder, or name[:quant] from `list`")
+    s.add_argument("original", help="the original model's folder (*.safetensors)")
+    s.set_defaults(fn=cmd_compare)
+    s = sub.add_parser("link", help="atse:// links on web pages open the app: install | remove | status")
+    s.add_argument("action", choices=["install", "remove", "status"], nargs="?", default="status")
+    s.set_defaults(fn=cmd_link)
+    s = sub.add_parser("desktop", help="the desktop app as a program: Start menu / app menu / Applications entry, "
+                                       "atse:// links (install | remove | status)")
+    s.add_argument("action", choices=["install", "remove", "status"], nargs="?", default="status")
+    s.add_argument("--desktop-shortcut", action="store_true", help="Windows: also a shortcut on the desktop")
+    s.set_defaults(fn=cmd_desktop)
+    s = sub.add_parser("open-url", help=argparse.SUPPRESS)     # what the OS runs for an atse:// link
+    s.add_argument("url")
+    s.set_defaults(fn=cmd_open_url)
     s = sub.add_parser("list", help="local models")
     s.set_defaults(fn=cmd_list)
     s = sub.add_parser("rm", help="delete a local model: name[:quant]")

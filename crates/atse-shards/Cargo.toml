@@ -6,10 +6,11 @@ license.workspace = true
 description = "ATSE shard manager: multi-file models behind one tensor namespace."
 
 [dependencies]
+atse-core.workspace = true
+atse-format.workspace = true
 atse-storage.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-atse-core.workspace = true
 tempfile.workspace = true

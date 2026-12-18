@@ -31,6 +31,8 @@ atse app                                       # the desktop app: models, conver
 atse doctor                                    # your GPU, memory, what fits and which models suit it
 atse models                                    # ready ATSE models
 atse pull qwen3-8b:b4                          # download one (resumes, checks sha256)
+atse pull someone/some-model-atse[:file]       # any Hugging Face repo with .atse files (atse.json: memory facts)
+atse link install                              # atse:// links on web pages open the app (it asks first)
 atse quants Qwen/Qwen3-8B                      # sizes of each quant for any Hugging Face model
 atse-local convert Qwen/Qwen3-8B --quant int4-g64
 atse run qwen3-8b:int4-g64                     # the terminal app with this model open

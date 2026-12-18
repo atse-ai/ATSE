@@ -47,6 +47,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "atse-launcher"
+version = "0.1.5"
+
+[[package]]
 name = "atse-memory"
 version = "0.1.5"
 dependencies = [
@@ -131,6 +135,7 @@ name = "atse-shards"
 version = "0.1.5"
 dependencies = [
  "atse-core",
+ "atse-format",
  "atse-storage",
  "serde_json",
  "tempfile",

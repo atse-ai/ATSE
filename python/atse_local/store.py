@@ -3,7 +3,9 @@
 Folders (0.1.5): the models folder is ~/.atse/models unless the user picked another (`atse config models-dir`, the
 terminal app's /set models-dir, the desktop app's settings, the installer's -ModelsDir / --models-dir), saved in
 ~/.atse/config.json; $ATSE_MODELS_DIR overrides it, $ATSE_HOME moves ~/.atse itself (settings and the default models
-folder). Users get models only from the catalog (ready ATSE files); there is no conversion in the app.
+folder). Users get models only as ready ATSE files: from the catalog, or (12-18) from any Hugging Face repo that has
+them (hub.py; stored as <user>--<repo>); there is no conversion in the app. A sharded model (the full bf16 copies) keeps
+its shards and model.atse.index.json in place of model.atse.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import shutil
 import time
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+INDEX = "model.atse.index.json"
 
 
 def home() -> str:
@@ -168,6 +171,8 @@ def installed() -> list[dict]:
         for quant in sorted(os.listdir(os.path.join(root, name)) if os.path.isdir(os.path.join(root, name)) else []):
             d = os.path.join(root, name, quant)
             p, mp = os.path.join(d, "model.atse"), os.path.join(d, "meta.json")
+            if not os.path.isfile(p):
+                p = os.path.join(d, INDEX)             # a sharded model
             if os.path.isfile(p) and os.path.isfile(mp):
                 with open(mp, encoding="utf-8") as f:
                     meta = json.load(f)
@@ -181,26 +186,42 @@ def resolve(ref: str) -> str:
     installed, when no quant is given)."""
     if os.path.isfile(ref):
         return os.path.abspath(ref)
-    name, quant = parse_ref(ref)
-    have = [m for m in installed() if m["name"] == name and (quant is None or m["quant"] == quant)]
+    have = _matching(ref)
+    name = have[0]["name"] if have else ref
     if not have:
-        raise SystemExit(f"{ref} is not installed: see `atse list` or `atse pull`")
+        raise SystemExit(f"{ref} is not installed: see `atse list` or `atse pull {ref}`")
     if len(have) > 1:
         raise SystemExit(f"{name} is installed as {', '.join(m['quant'] for m in have)}: say which, e.g. "
                          f"{name}:{have[0]['quant']}")
     return have[0]["path"]
 
 
+def _matching(ref: str) -> list[dict]:
+    """Installed models a reference names: name[:quant] (catalog names; also our repos' ids, parse_ref), or (12-18)
+    any Hub repo id user/repo[:quant], matched by the repo saved in meta.json when it was downloaded."""
+    from . import hub
+    r = hub.parse_repo(ref)
+    if r:
+        have = hub.installed_for(*r)
+        if have:
+            return have
+    try:
+        name, quant = parse_ref(ref)
+    except ValueError:
+        if r:
+            return []
+        raise
+    return [m for m in installed() if m["name"] == name and (quant is None or m["quant"] == quant)]
+
+
 def remove(ref: str) -> list[str]:
-    name, quant = parse_ref(ref)
     gone = []
-    for m in installed():
-        if m["name"] == name and (quant is None or m["quant"] == quant):
-            shutil.rmtree(os.path.dirname(m["path"]))
-            gone.append(f"{m['name']}:{m['quant']}")
-    parent = os.path.join(models_dir(), name)
-    if os.path.isdir(parent) and not os.listdir(parent):
-        os.rmdir(parent)
+    for m in _matching(ref):
+        shutil.rmtree(os.path.dirname(m["path"]))
+        gone.append(f"{m['name']}:{m['quant']}")
+        parent = os.path.join(models_dir(), m["name"])
+        if os.path.isdir(parent) and not os.listdir(parent):
+            os.rmdir(parent)
     return gone
 
 
@@ -274,7 +295,7 @@ def _move_each(have: list[dict], dst: str, same_drive: bool, moved: list[str], l
                     raise SystemExit(f"copy of {name}:{quant} is incomplete ({f}); the original is unchanged")
             if m.get("sha256"):
                 log("  checking the copy (sha256)...")
-                if _sha256(os.path.join(tmp, "model.atse")) != m["sha256"]:
+                if _sha256(os.path.join(tmp, os.path.basename(m["path"]))) != m["sha256"]:
                     shutil.rmtree(tmp, ignore_errors=True)
                     raise SystemExit(f"copy of {name}:{quant} does not match its sha256; the original is unchanged")
             os.rename(tmp, b)
