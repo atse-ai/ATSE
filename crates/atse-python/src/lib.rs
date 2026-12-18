@@ -1353,7 +1353,6 @@ fn _atse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dtype_size, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_shards, m)?)?;
     m.add_function(wrap_pyfunction!(compare_model, m)?)?;
-    m.add_function(wrap_pyfunction!(quant_encode, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(allocate, m)?)?;
     m.add_function(wrap_pyfunction!(system_memory, m)?)?;

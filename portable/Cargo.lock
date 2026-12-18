@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "atse-compression"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "atse-core",
  "atse-format",
@@ -88,11 +88,11 @@ dependencies = [
 
 [[package]]
 name = "atse-core"
-version = "0.1.0"
+version = "0.1.5"
 
 [[package]]
 name = "atse-format"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "atse-core",
  "crc32fast",
@@ -101,14 +101,14 @@ dependencies = [
 
 [[package]]
 name = "atse-nf"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "atse-nra"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -119,8 +119,10 @@ dependencies = [
 
 [[package]]
 name = "atse-shards"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
+ "atse-core",
+ "atse-format",
  "atse-storage",
  "serde_json",
  "thiserror",
@@ -128,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "atse-storage"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "atse-compression",
  "atse-core",
