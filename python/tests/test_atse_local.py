@@ -406,3 +406,13 @@ def test_saved_gpu_choice(monkeypatch, tmp_path):
     with open(tmp_path / "home" / S.STATE_FILE, "w", encoding="utf-8") as f:
         f.write("not json")
     assert S.saved_gpu_choice() == (None, None)
+
+
+def test_atse_forwards_every_app_command():
+    """`atse desktop` and `atse link` were missing from the list (found by the release check of 12-21)."""
+    import argparse
+
+    from atse import cli
+    from atse_local.cli import build_parser
+    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert set(sub.choices) == set(cli.LOCAL_COMMANDS)

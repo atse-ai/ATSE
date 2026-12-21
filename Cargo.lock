@@ -16,7 +16,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "atse-compression"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-core",
  "atse-format",
@@ -29,11 +29,11 @@ dependencies = [
 
 [[package]]
 name = "atse-core"
-version = "0.1.6"
+version = "0.1.7"
 
 [[package]]
 name = "atse-cuda"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "atse-format"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-core",
  "crc32fast",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "atse-grammar"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-runtime",
  "llguidance",
@@ -65,11 +65,11 @@ dependencies = [
 
 [[package]]
 name = "atse-launcher"
-version = "0.1.6"
+version = "0.1.7"
 
 [[package]]
 name = "atse-memory"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "atse-nf"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-core",
  "atse-storage",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "atse-nra"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -107,14 +107,14 @@ dependencies = [
 
 [[package]]
 name = "atse-optimizer"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "atse-python"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "atse-runtime"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "atse-shards"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-core",
  "atse-format",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "atse-storage"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "atse-compression",
  "atse-core",
