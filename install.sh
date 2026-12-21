@@ -60,6 +60,14 @@ if [ "$VERSION" = latest ]; then api=https://api.github.com/repos/$REPO/releases
 else api=https://api.github.com/repos/$REPO/releases/tags/$VERSION; fi
 url=$(fetch "$api" | grep -o "\"browser_download_url\": *\"[^\"]*cp312[^\"]*${WHL}\\.whl\"" | head -1 \
       | sed 's/.*"\(https[^"]*\)"$/\1/') || true
+if [ -z "$url" ]; then                  # the API allows 60 requests an hour per address (shared offices, schools): read the web page instead
+    page=https://github.com/$REPO/releases; tag=$VERSION
+    if [ "$tag" = latest ]; then
+        tag=$(fetch "$page/latest" | grep -o 'releases/expanded_assets/v[0-9A-Za-z.-]*' | head -1 | sed 's#.*/##') || true
+    fi
+    f=$(fetch "$page/expanded_assets/$tag" | grep -o "$REPO/releases/download/[^\"]*cp312[^\"]*${WHL}\.whl" | head -1) || true
+    [ -n "$f" ] && url=https://github.com/$f
+fi
 [ -n "$url" ] || fail "no $OS wheel in the ATSE release ($VERSION) at github.com/$REPO/releases"
 say "ATSE $(basename "$url")"
 

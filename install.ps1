@@ -53,7 +53,25 @@ if ($Wheel) {
 } else {
 $api = if ($Version -eq "latest") { "https://api.github.com/repos/$Repo/releases/latest" } else { "https://api.github.com/repos/$Repo/releases/tags/$Version" }
 try { $rel = Invoke-RestMethod -Uri $api -Headers @{ "User-Agent" = "atse-installer" } }
-catch { Fail "no ATSE release found ($Version) at github.com/$Repo/releases" }
+catch {
+    # the API allows 60 requests an hour per address (shared offices, schools): read the web page instead
+    $rel = $null
+    try {
+        $page = "https://github.com/$Repo/releases"
+        $tag = $Version
+        if ($tag -eq "latest") {
+            $html = (Invoke-WebRequest -UseBasicParsing -Uri "$page/latest").Content
+            $tag = [regex]::Match($html, "releases/expanded_assets/(v[0-9A-Za-z.\-]+)").Groups[1].Value
+        }
+        $html = (Invoke-WebRequest -UseBasicParsing -Uri "$page/expanded_assets/$tag").Content
+        $files = [regex]::Matches($html, [regex]::Escape($Repo) + "/releases/download/[^`"]+\.whl") | ForEach-Object { $_.Value } | Select-Object -Unique
+        if ($files) {
+            $rel = [pscustomobject]@{ tag_name = $tag; assets = @($files | ForEach-Object {
+                [pscustomobject]@{ name = ($_ -split "/")[-1]; browser_download_url = "https://github.com/$_" } }) }
+        }
+    } catch { }
+    if (-not $rel) { Fail "no ATSE release found ($Version), or github.com cannot be reached: github.com/$Repo/releases" }
+}
 $asset = $rel.assets | Where-Object { $_.name -like "atse-*-cp312-*win_amd64.whl" } | Select-Object -First 1
 if (-not $asset) { Fail "release $($rel.tag_name) has no Windows wheel" }
 }
