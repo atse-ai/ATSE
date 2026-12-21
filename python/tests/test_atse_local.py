@@ -416,3 +416,13 @@ def test_atse_forwards_every_app_command():
     from atse_local.cli import build_parser
     sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert set(sub.choices) == set(cli.LOCAL_COMMANDS)
+
+
+def test_installed_tokenizers_has_what_the_server_calls():
+    """tokenizers 1.0 dropped encode and token_to_id: fresh installs of 0.1.7 could not load a model (12-21)."""
+    tk = pytest.importorskip("tokenizers")
+    t = tk.Tokenizer(tk.models.WordLevel({"a": 0, "<e>": 1}, unk_token="<e>"))
+    t.pre_tokenizer = tk.pre_tokenizers.Whitespace()
+    t = tk.Tokenizer.from_str(t.to_str())
+    assert t.encode("a a", add_special_tokens=False).ids == [0, 0]
+    assert t.token_to_id("<e>") == 1 and t.token_to_id("nope") is None and t.decode([0]) == "a"

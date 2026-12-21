@@ -10,4 +10,4 @@ try:                                        # the installed package's version (a
     from importlib.metadata import version as _v
     __version__ = _v("atse")
 except Exception:  # noqa: BLE001 - running from a source tree without the package installed
-    __version__ = "0.1.7"
+    __version__ = "0.1.8"

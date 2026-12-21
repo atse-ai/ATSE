@@ -4,17 +4,18 @@ build-backend = "maturin"
 
 [project]
 name = "atse"
-version = "0.1.7"
+version = "0.1.8"
 description = "Adaptive Tensor Storage & Execution"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24"]
+# upper limits: a new major version may drop functions we call (tokenizers 1.0 did on 2026-12-15: fresh installs could not load a model)
+dependencies = ["numpy>=1.24,<3"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.1"]
 convert = ["safetensors>=0.4"]
 test = ["pytest>=7"]
-local = ["huggingface_hub>=0.23", "safetensors>=0.4", "fastapi>=0.110", "uvicorn>=0.29", "prompt_toolkit>=3.0",
-         "tokenizers>=0.19", "jinja2>=3.1"]
+local = ["huggingface_hub>=0.23,<3", "safetensors>=0.4,<1", "fastapi>=0.110,<1", "uvicorn>=0.29,<1", "prompt_toolkit>=3.0,<4",
+         "tokenizers>=0.19,<1", "jinja2>=3.1,<4"]
 app = ["pywebview>=5"]
 # release wheels: the bundled CUDA engine (atse/lib) uses NVIDIA's cuBLAS from PyPI
 cuda = ["nvidia-cublas>=13,<14"]

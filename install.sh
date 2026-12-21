@@ -78,7 +78,7 @@ say "Python 3.12 environment"
 [ "$APP" = 1 ] && extras=$extras,app
 if [ "$OS" = Darwin ]; then say "installing ATSE (resumes from the cache when run again)"
 else say "installing ATSE (about 1 GB with NVIDIA cuBLAS; resumes from the cache when run again)"; fi
-"$BIN/uv" pip install --quiet --python "$VENV/bin/python" "atse[$extras] @ $url"
+"$BIN/uv" pip install --quiet --python "$VENV/bin/python" "atse[$extras] @ $url" "tokenizers<1"   # tokenizers 1.0 dropped functions that releases up to 0.1.7 call
 
 for n in atse atse-local; do ln -sf "$VENV/bin/$n" "$LINKS/$n"; done
 case ":$PATH:" in

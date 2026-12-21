@@ -80,7 +80,7 @@ Say "Python 3.12 environment"
 if ($LASTEXITCODE -ne 0) { Fail "could not create the Python environment" }
 $extras = if ($App) { "local,cuda,app" } else { "local,cuda" }
 Say "installing ATSE (about 1 GB with NVIDIA cuBLAS; resumes from the cache when run again)"
-& $uv pip install --quiet --python (Join-Path $Venv "Scripts\python.exe") "atse[$extras] @ $($asset.browser_download_url)"
+& $uv pip install --quiet --python (Join-Path $Venv "Scripts\python.exe") "atse[$extras] @ $($asset.browser_download_url)" "tokenizers<1"   # tokenizers 1.0 (12-15) dropped functions that releases up to 0.1.7 call
 if ($LASTEXITCODE -ne 0) { Fail "the install failed (see above)" }
 
 # ---- launchers on PATH (only atse / atse-local, not the environment's python)
