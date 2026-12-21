@@ -102,8 +102,9 @@ jobs:
           mkdir -p python/atse/lib && cp cuda/build/libatse_cuda.so python/atse/lib/
       - name: Desktop launcher (atse-app, into the package)
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          python3 scripts/build_launcher.py
+          # the container has no python: uv brings one (12-21: v0.1.6's first build stopped here)
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          uv run -q --no-project -p 3.12 python scripts/build_launcher.py
       - name: Wheel
         run: |
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
