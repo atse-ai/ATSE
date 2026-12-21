@@ -9,3 +9,4 @@ description = "ATSE binary format: header, index, encoding/decoding and structur
 atse-core.workspace = true
 thiserror.workspace = true
 crc32fast.workspace = true
+half.workspace = true

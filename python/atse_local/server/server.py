@@ -9,13 +9,13 @@ How it differs from llama-server, by design of the engine and these models:
   * Text only. The vision encoder in the file is not loaded: a request with an image is refused (HTTP 400).
   * One request at a time by default. With --parallel N, up to N requests generate together (continuous batching:
     one batched decode step for every generating request; prompts are read in chunks between steps), each with its
-    own KV cache (N extra caches of --ctx tokens in VRAM) and sampling. In that mode there is no KV reuse between
-    requests (every prompt is read in full), and --speculative / --snapshots are not available.
+    own KV cache and sampling; --prefix-cache keeps the states of chats and shared beginnings, so a chat's next turn
+    reads only what is new. --speculative / --snapshots are not available in that mode.
     Requests queue in arrival order; past --max-queue waiting, HTTP 503.
-  * The KV cache is reused only when a prompt extends the previous sequence exactly. Qwen3.5's linear-attention
-    state cannot be rewound, so anything else is a fresh prefill of the whole conversation.
-  * `stop` strings are applied to the answer text; `response_format` is accepted but not enforced (no grammar
-    sampler); `repeat_penalty`, `frequency_penalty` and DRY are ignored (presence_penalty is supported).
+  * One request at a time: the KV cache is reused when a prompt extends the previous sequence exactly. The linear-attention
+    state of hybrid models cannot be rewound: for a chat's next turn after thinking they need --snapshots.
+  * `stop` strings are applied to the answer text. `response_format` (json_object, with or without a schema, and
+    json_schema) is enforced while the answer is written, without drafts; `repeat_penalty`, `frequency_penalty` and DRY are ignored (presence_penalty is supported).
   * The engine refuses to load a model that does not fit the GPU instead of spilling into system RAM; that error is
     reported, never retried with offload.
 
@@ -40,10 +40,11 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from protocol import (  # noqa: E402
-    OutputSplitter, RequestError, reuse_prefix, sampling_for, snapshot_cuts, stop_strings, text_messages, thinking_for,
+    OutputSplitter, RequestError, answer_schema, reuse_prefix, sampling_for, snapshot_cuts, stop_strings, text_messages, thinking_for,
 )
 
 log = logging.getLogger("atse-server")
+MAX_PARALLEL = 8
 
 
 class Cancelled(Exception):
@@ -132,9 +133,10 @@ class AtseBackend:
         heads = text_cfg.get("num_attention_heads", 16)
         hd = text_cfg.get("head_dim") or text_cfg.get("hidden_size", 1024) // heads
         block = max(1, min(64, (256 << 20) // (heads * (2 * self.ctx + 2 * hd) * 4)))
-        free = None
+        free, cc = None, (0, 0)
         try:
-            free = next(d["free_mem_bytes"] for d in cuda_devices() if d["index"] == self.args.device)
+            free, cc = next((d["free_mem_bytes"], d["compute_capability"]) for d in cuda_devices()
+                            if d["index"] == self.args.device)
         except Exception:  # noqa: BLE001 - the engine reports device problems itself
             pass
         log.info("loading %s on GPU %d (%s GiB free), context %d", path, self.args.device,
@@ -143,9 +145,23 @@ class AtseBackend:
         # engine's load check allows for: a model that fills the card (a 27B b4 model at 12K) runs out there,
         # so fall back to 512.
         chunks = [2048, 512] if self.ctx >= 8192 else [512]
+        # 12-20: an MoE model split between GPU and RAM copies its RAM experts to the card once per chunk: chunks of 4,096
+        # read prompts ~12% faster (cards with tensor cores; older ones run those experts on the CPU)
+        if (self.ctx >= 8192 and int(text_cfg.get("num_experts") or 0) > 0 and cc[0] >= 8
+                and free is not None and os.path.getsize(path) > free):
+            chunks = [4096] + chunks
+            # 12-20: more VRAM kept free than a running desktop needs now, lent to experts after the warm-up and handed
+            # back when a browser or a video takes it (with 300 MiB free and nothing to hand back the speed halved)
+            if self.args.parallel <= 1 and os.environ.get("ATSE_MOE_LOANS", "1").strip() != "0":
+                os.environ.setdefault("ATSE_VRAM_ROOM_MIB", "900")
+                self.lend = True
         # T1 (2026-12-16): without --mtp the MTP head is not loaded (its weights and snapshot buffers go to experts)
         if not getattr(self.args, "mtp", 0):
             os.environ.setdefault("ATSE_MTP", "0")
+        # 12-19: with --parallel N the split plan of a MoE model leaves room for the users' caches and the batched steps'
+        # buffers (it filled the card with experts and the second user's cache was refused); dense models ignore it
+        if self.args.parallel > 1:
+            os.environ.setdefault("ATSE_VRAM_RESERVE_MIB", str(900 + 100 * min(self.args.parallel, 16)))
         if self.args.prefill_chunk:
             chunks = [int(self.args.prefill_chunk)]
         for n, chunk in enumerate(chunks):
@@ -193,7 +209,9 @@ class AtseBackend:
         if self.args.draft_vocab and info.get("mtp"):
             ids = [int(x) for x in open(self.args.draft_vocab, encoding="utf-8").read().split()][: self.args.draft_vocab_size]
             log.info("MTP draft vocabulary: %d tokens (%s)", self.engine.set_draft_vocab(ids), self.args.draft_vocab)
-        self.turn_open = single("<|im_start|>") if self.args.snapshots > 0 else None
+        turn_token = single("<|im_start|>")
+        self.turn_open = turn_token if self.args.snapshots > 0 else None
+        self.engine.set_tokenizer(self.tokenizer.to_str(), self.stop_ids)      # for response_format
         # A short sampled reply through the engine, as a request would run: the first call captures CUDA graphs and
         # sets up the sampler (~2.5 s), better here than in the first user's request.
         t0 = time.perf_counter()
@@ -201,6 +219,14 @@ class AtseBackend:
         kw = dict(think_end=self.think_end, think_start=self.think_start, think_force=self.force, think_budget=4,
                   think_open=True) if self.think_supported else {}
         self.engine._e.continue_generate(0, warm, 8, 0.6, 20, 0.95, 0.0, 0.0, 0, self.stop_ids, **kw)
+        if getattr(self, "lend", False) and hasattr(self.engine._e, "moe_loans"):
+            if self.mtp_single:          # the drafts' buffers exist before the rest of the VRAM is lent
+                self.engine._e.continue_generate(0, warm, 12, 0.0, 0, 1.0, 0.0, 0.0, 0, [], history=list(warm),
+                                                 speculative=min(self.args.mtp, 3), drafter="mtp")
+            n_ex, n_by = self.engine._e.moe_loans(True, True)
+            if n_ex:
+                log.info("%d more experts (%.0f MiB) in the free VRAM, handed back when other programs need it",
+                         n_ex, n_by / 2**20)
         log.info("warm-up %.1f s", time.perf_counter() - t0)
         self.kv = []
         self.batch: Optional[BatchRunner] = None
@@ -209,7 +235,7 @@ class AtseBackend:
             self.engine.batch_config(max_batch=self.args.parallel)
             if self.mtp:
                 # before any request: sequences made from now on get their own MTP cache
-                k, mu, _, _ = self.engine.batch_spec(1, 1)
+                k, mu, _, _ = self.engine.batch_spec(min(self.args.mtp, 3), 1)
                 log.info("MTP drafts: %d per step while at most %d users generate", k, mu)
             rid = self.engine.batch_submit(warm, 8, temperature=0.6, top_k=20, top_p=0.95, seed=0,
                                            stop=self.stop_ids)
@@ -227,7 +253,7 @@ class AtseBackend:
                      self.args.parallel)
             if self.args.prefix_cache > 0:
                 # prompt states kept across requests (after the warm-up, so its prompt is not one of them)
-                self.engine.batch_prefix_cache(self.args.prefix_cache, 64)
+                self.engine.batch_prefix_cache(self.args.prefix_cache, 64, turn_token)
                 log.info("prompt-prefix cache: up to %d prompt states kept (dropped first when VRAM runs short)",
                          self.args.prefix_cache)
             if hasattr(self.engine._e, "trim_memory"):
@@ -256,6 +282,11 @@ class AtseBackend:
                          "" if self.fit >= self.args.parallel else
                          f" (fewer than --parallel {self.args.parallel}: the others wait for a free cache; "
                          f"lower --ctx to fit more)")
+            if hasattr(self.engine._e, "moe_loans"):
+                n_ex, n_by = self.engine._e.moe_loans(True)      # a split MoE model: the caches' unused room to experts
+                if n_ex:
+                    log.info("%d more experts (%.0f MiB) in the room kept for user caches, handed back as caches grow",
+                             n_ex, n_by / 2**20)
             self.batch = BatchRunner(self, self.args.parallel)
 
     # ---- text ----
@@ -297,8 +328,14 @@ class AtseBackend:
                                f"tokens), try increasing it")
         want = req.get("max_completion_tokens") or req.get("max_tokens")
         max_new = room if want in (None, -1) else max(1, min(int(want), room))
+        schema = answer_schema(req)
+        if schema is not None:
+            try:
+                self.engine.check_schema(schema)
+            except ValueError as exc:
+                raise RequestError(f"response_format: {exc}") from None
         self.seed += 1
-        return {"ids": ids, "thinking": thinking, "opened": opened, "budget": budget, "max_new": max_new,
+        return {"schema": schema, "ids": ids, "thinking": thinking, "opened": opened, "budget": budget, "max_new": max_new,
                 "sampling": sampling_for(req, thinking, self.profile, self.seed), "stops": stop_strings(req)}
 
     def run(self, job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event) -> Dict[str, Any]:
@@ -321,10 +358,12 @@ class AtseBackend:
         # 32K on the split 35B (12-16 server runs): with MTP drafts + host embedding async 154-159
         # tok/s vs sync 102-111; without drafts async 32-34 vs sync 109-112 (the thread waking per token competes with
         # the 11 CPU-expert threads). So: async with drafts, sync without. ATSE_ASYNC_CB=1 / 0 forces one.
-        drafts = bool(self.args.speculative) or self.mtp_single
+        drafts = (bool(self.args.speculative) or self.mtp_single) and job["schema"] is None
         if os.environ.get("ATSE_ASYNC_CB", "1" if drafts else "0") == "1":
             kw["async_callback"] = True
-        if self.args.speculative:
+        if job["schema"] is not None:
+            kw.update(schema=job["schema"], schema_after=self.think_end if job["opened"] else None)
+        elif self.args.speculative:
             kw.update(speculative=self.args.speculative, history=list(ids), ngram_min=2)
         elif self.mtp_single:
             kw.update(speculative=min(self.args.mtp, 3), history=list(ids), drafter="mtp")
@@ -499,7 +538,8 @@ class BatchRunner:
             try:
                 rid = self.e.batch_submit(job["ids"], job["max_new"], temperature=s.temperature, top_k=s.top_k,
                                           top_p=s.top_p, min_p=s.min_p, presence_penalty=s.presence_penalty,
-                                          seed=s.seed, stop=b.stop_ids)
+                                          seed=s.seed, stop=b.stop_ids, schema=job.get("schema"),
+                                          schema_after=b.think_end if job["opened"] else None)
             except Exception as exc:  # noqa: BLE001
                 if _no_vram(exc) and self.live:
                     # no VRAM for another KV cache now: wait for a running request to end
@@ -742,7 +782,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=4096, help="context (KV-cache) size in tokens")
     ap.add_argument("--prefill-chunk", type=int, default=0,
-                    help="prompt tokens per engine step (default: 2048 at --ctx >= 8192, falling back to 512)")
+                    help="prompt tokens per engine step (default: 2048 at --ctx >= 8192, 4096 for MoE models split between GPU and RAM, less if it does not fit)")
     ap.add_argument("--host-embed", action="store_true",
                     help="keep the token-embedding table in host RAM (saves ~1 GB of GPU memory on big-vocab models; "
                          "lookups are a host copy per step, measured within 1%% of decode speed)")
@@ -765,8 +805,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--snapshots", type=int, default=0,
                     help="Qwen3.5 recurrent-state snapshots kept for chat reuse (edits / regeneration); 0 = off "
                          "(sets ATSE_HYB_SNAPSHOTS before the engine loads)")
+    ap.add_argument("--snapshots-in-ram", action="store_true",
+                    help="keep those snapshots in system RAM: no GPU memory, for models that fill the card")
     ap.add_argument("--parallel", type=int, default=1,
-                    help="requests generating at once (continuous batching, 1-32); each needs its own KV cache in "
+                    help=f"requests generating at once (continuous batching, 1-{MAX_PARALLEL}); each needs its own KV cache in "
                          "VRAM (hybrid models: it grows with the conversation up to --ctx tokens; others: --ctx tokens)")
     ap.add_argument("--prefix-cache", type=int, default=8,
                     help="with --parallel: prompt states kept for later requests that start the same way (a shared "
@@ -777,8 +819,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--atse-python", default=os.environ.get("ATSE_PYTHON"),
                     help="folder that contains the atse package")
     args = ap.parse_args(argv)
-    if not 1 <= args.parallel <= 32:
-        ap.error("--parallel must be 1-32")
+    if not 1 <= args.parallel <= MAX_PARALLEL:
+        ap.error(f"--parallel must be 1-{MAX_PARALLEL}")
     if args.parallel > 1 and (args.speculative or args.snapshots):
         ap.error("--parallel > 1 does not support --speculative or --snapshots (use --mtp)")
     if args.mtp and args.speculative:
@@ -789,6 +831,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.model = os.path.abspath(args.model)
     if args.snapshots > 0:
         os.environ["ATSE_HYB_SNAPSHOTS"] = str(args.snapshots)
+        os.environ["ATSE_HYB_SNAPSHOTS_HOST"] = "1" if args.snapshots_in_ram else "0"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     import uvicorn

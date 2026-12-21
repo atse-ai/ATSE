@@ -276,9 +276,9 @@ class Writer:
         self._w.add_tensor(name, dtype, list(shape), data)
 
     def add_quant(self, name: str, dtype: str, shape: list[int], *, bits: int, symmetric: bool, group: int,
-                  payload: Any) -> None:
-        """Add a group-quantized tensor (lossy; see FORMAT_SPEC §4.5.2)."""
-        self._w.add_quant_tensor(name, dtype, list(shape), bits, symmetric, group, payload)
+                  payload: Any, sub6: bool = False, uneven: bool = False) -> None:
+        """Add a group-quantized tensor (lossy; see FORMAT_SPEC §4.5.2). ``sub6``: two-level scales; ``uneven``: uneven 5-bit levels."""
+        self._w.add_quant_tensor(name, dtype, list(shape), bits, symmetric, group, payload, *((bool(sub6), True) if uneven else (True,) if sub6 else ()))
 
     def add_vq(self, name: str, dtype: str, shape: list[int], *, dim: int, index_bits: int, group: int,
                payload: Any, stages: int = 1) -> None:

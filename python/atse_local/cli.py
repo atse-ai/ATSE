@@ -401,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--port", type=int, default=8080)
             s.add_argument("--alias", default=None)
             s.add_argument("--parallel", type=int, default=None,
-                           help="users generating at once (1-32; default: as many as fit this machine, up to 8); each "
+                           help="users generating at once (1-8; default: as many as fit this machine); each "
                                 "needs its own KV cache of --context tokens")
             s.add_argument("--prefix-cache", type=int, default=None,
                            help="with --parallel: prompt states kept for reuse by later requests (default 8, 0 = off)")

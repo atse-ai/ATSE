@@ -179,7 +179,13 @@ The tensor is viewed as `[rows, cols]`: `cols` is the last dimension and
    32 elements `c0..c31` (unsigned 0..31): 16 bytes `(c[j] & 15) | (c[j+16] & 15) << 4`
    (j = 0..15), then the little-endian u32 of high bits, bit j = `c[j] >> 4`. Size
    `rows·cols` (8-bit), `rows·cols·3/4` (6-bit), `rows·cols·5/8` (5-bit) or `rows·cols/2` (4-bit).
-2. **scales**: `rows × G` f16.
+2. **scales**: `rows × G` f16. With scale dtype code `0xE6` (two-level scales; 5- / 6-bit symmetric, `group` 32 or 64,
+   `cols` a multiple of 256): `rows × G` 6-bit codes (four per 3 bytes, packed as 6-bit element codes), then
+   `rows × cols/256` f16 super scales; the scale of group `g` is `f16(code[g] · super[g·group / 256])`.
+   Codes `0xE7` (one f16 per group) and `0xE8` (two-level scales) mean **uneven 5-bit levels** (5-bit symmetric only; 12-21):
+   per 32 weights 16 bytes of 4-bit level indices `j`, two per byte in order (even weight in the low half), then a
+   little-endian u32 of signs (bit i set = weight i negative). Value = ±`L[j]` × scale, with
+   `L` = 3, 8, 13, 18, 24, 30, 36, 43, 51, 59, 68, 77, 88, 100, 113, 127. No code stands for zero.
 3. **mins** (asymmetric only): `rows × G` f16.
 
 Reconstruction of element `x` in group `(r, g)` with scale `s` and min `m`:

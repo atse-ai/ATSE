@@ -4,6 +4,7 @@ Kept apart from server.py (which needs the native engine and a GPU) so the backe
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -121,6 +122,28 @@ def stop_strings(req: Dict[str, Any]) -> List[str]:
     if not isinstance(stop, list) or not all(isinstance(s, str) for s in stop):
         raise RequestError("'stop' must be a string or a list of strings")
     return [s for s in stop if s][:16]
+
+
+def answer_schema(req: Dict[str, Any]) -> Optional[str]:
+    """The JSON schema the answer must follow (JSON text), from `response_format`; None = free text. Takes OpenAI's forms
+    and llama-server's {"type": "json_object", "schema": {...}}."""
+    rf = req.get("response_format")
+    if rf is None:
+        return None
+    kind = rf.get("type") if isinstance(rf, dict) else None
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        schema = rf.get("schema")
+        schema = {"type": "object"} if schema is None else schema
+    elif kind == "json_schema":
+        js = rf.get("json_schema")
+        schema = js.get("schema") if isinstance(js, dict) else None
+    else:
+        raise RequestError("'response_format' must have the type text, json_object or json_schema")
+    if not isinstance(schema, dict):
+        raise RequestError("'response_format': the schema must be an object")
+    return json.dumps(schema, ensure_ascii=False)
 
 
 def reuse_prefix(cached: Sequence[int], ids: Sequence[int],

@@ -13,6 +13,7 @@
 //   delta output, z      [tokens][value_dim]
 //   gated q projection   [tokens][heads][2 * d] (q | gate per head);   compact q [tokens][heads][d]
 //   KV caches (half)     [kv_heads][max_tokens][d] (the engine's half cache layout)
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -420,6 +421,147 @@ __global__ void __launch_bounds__(256) k_hyb_delta_chunk(const float* x, const f
         const int i = e % HYB_DK, c = e / HYB_DK;
         st_st(sg + (size_t)(cb * 32 + c) * HYB_DK + i, S[i][c]);
     }
+}
+
+// 12-20: the chunk form above for prompts, arranged for shared-memory bandwidth (the limit of both older fp32 kernels):
+// block = one value head x 64 state columns; q / k are stored by channel ([128][16]: the 16 tokens of a channel are 16
+// different banks), the state as [128][16] float4, and every thread computes 4 columns of one token (K S0 and Q S0 from the
+// same loads) or 8 channels x 4 columns of the state. Same formulas and accumulation order as k_hyb_delta_chunk.
+constexpr size_t HYB_D64_BYTES = 128 * 64 * 4 + 2 * 128 * 16 * 4 + 3 * 16 * 16 * 4 + 16 * 64 * 4 + 3 * 16 * 4;
+__device__ __forceinline__ float4 f4_mad(float a, float4 x, float4 y) {
+    return make_float4(a * x.x + y.x, a * x.y + y.y, a * x.z + y.z, a * x.w + y.w);
+}
+template <typename ST>
+__global__ void __launch_bounds__(256) k_hyb_delta_c64(const float* __restrict__ x, const float* __restrict__ gb,
+                                                       ST* __restrict__ state, float* __restrict__ out, int tokens, int nv,
+                                                       int ratio, int C, int key_dim, int voff, int ostride, int dv) {
+    extern __shared__ float4 dyn[];
+    const int hv = blockIdx.x, cb = blockIdx.y, tid = threadIdx.x, kh = hv / ratio, hi = tid >> 4, lo = tid & 15;
+    float4* S = dyn;                                       // [128][16] x 4 columns
+    float* Kt = reinterpret_cast<float*>(S + 128 * 16);    // [128][16 tokens]
+    float* Qt = Kt + 128 * 16;
+    float *A = Qt + 128 * 16, *P = A + 256, *T = P + 256;  // [16][16]
+    float4* R = reinterpret_cast<float4*>(T + 256);        // [16][16] x 4 columns
+    float *Gc = reinterpret_cast<float*>(R + 256), *Bc = Gc + 16, *Ec = Bc + 16;
+    ST* sg = state + ((size_t)hv * dv + cb * 64) * HYB_DK;
+    for (int e = tid; e < HYB_DK * 64; e += 256) reinterpret_cast<float*>(S)[(e % HYB_DK) * 64 + e / HYB_DK] = st_ld(sg + e);
+    for (int t0 = 0; t0 < tokens; t0 += HYB_GC) {
+        const int nc = min(HYB_GC, tokens - t0);
+        const float* row = x + (size_t)(t0 + lo) * C;      // token lo, channels 4 hi .. and 64 + 4 hi ..
+        float4 q[2] = {}, k[2] = {};
+        if (lo < nc) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                q[p] = __ldg(reinterpret_cast<const float4*>(row + kh * HYB_DK + p * 64 + hi * 4));
+                k[p] = __ldg(reinterpret_cast<const float4*>(row + key_dim + kh * HYB_DK + p * 64 + hi * 4));
+            }
+        }
+        float4 v = {};
+        if (hi < nc) v = __ldg(reinterpret_cast<const float4*>(x + (size_t)(t0 + hi) * C + voff + hv * dv + cb * 64 + lo * 4));
+        float g = 0.f, b = 0.f;                            // padded rows: no decay, no write
+        if (tid < nc) {
+            g = gb[(size_t)(t0 + tid) * 2 * nv + hv];
+            b = gb[(size_t)(t0 + tid) * 2 * nv + nv + hv];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int i = (p * 64 + hi * 4) * 16 + lo;
+            Qt[i] = q[p].x; Qt[i + 16] = q[p].y; Qt[i + 32] = q[p].z; Qt[i + 48] = q[p].w;
+            Kt[i] = k[p].x; Kt[i + 16] = k[p].y; Kt[i + 32] = k[p].z; Kt[i + 48] = k[p].w;
+        }
+        if (tid < HYB_GC) { Gc[tid] = g; Bc[tid] = b; }
+        __syncthreads();
+        if (tid == 0) {
+            float acc = 0.f;
+            for (int r = 0; r < HYB_GC; ++r) { acc += Gc[r]; Gc[r] = acc; }
+        }
+        __syncthreads();
+        const float gC = Gc[HYB_GC - 1], bt = Bc[hi], gam = expf(Gc[hi]);
+        if (tid < HYB_GC) Ec[tid] = expf(gC - Gc[tid]);
+        float4 uq;
+        {   // R = beta (v - exp(G) K S0); U = exp(G) Q S0: token hi, columns 4 lo ..
+            float4 ks = {}, qs = {};
+            for (int i = 0; i < HYB_DK; ++i) {
+                const float4 s4 = S[i * 16 + lo];
+                ks = f4_mad(Kt[i * 16 + hi], s4, ks);
+                qs = f4_mad(Qt[i * 16 + hi], s4, qs);
+            }
+            R[hi * 16 + lo] = make_float4(bt * (v.x - gam * ks.x), bt * (v.y - gam * ks.y), bt * (v.z - gam * ks.z),
+                                          bt * (v.w - gam * ks.w));
+            uq = make_float4(gam * qs.x, gam * qs.y, gam * qs.z, gam * qs.w);
+        }
+        {   // A (strictly lower), P (lower, diagonal included): tokens hi, lo
+            float a = 0.f, p = 0.f;
+            if (lo <= hi) {
+                float kk = 0.f, qk = 0.f;
+                for (int i = 0; i < HYB_DK; ++i) {
+                    const float ksv = Kt[i * 16 + lo];
+                    kk += Kt[i * 16 + hi] * ksv;
+                    qk += Qt[i * 16 + hi] * ksv;
+                }
+                const float dec = expf(Gc[hi] - Gc[lo]);
+                a = lo < hi ? bt * kk * dec : 0.f;
+                p = qk * dec;
+            }
+            A[tid] = a; P[tid] = p;
+        }
+        __syncthreads();
+        if (tid < HYB_GC) {                                // T = (I + A)^-1, column j by thread j
+            const int j = tid;
+            for (int i = 0; i < HYB_GC; ++i) {
+                float w = i == j ? 1.f : 0.f;
+                if (i > j)
+                    for (int m = j; m < i; ++m) w -= A[i * 16 + m] * T[m * 16 + j];
+                T[i * 16 + j] = i >= j ? w : 0.f;
+            }
+        }
+        __syncthreads();
+        float4 u = {};
+        for (int m = 0; m <= hi; ++m) u = f4_mad(T[hi * 16 + m], R[m * 16 + lo], u);
+        __syncthreads();
+        R[hi * 16 + lo] = u;                               // R holds u from here on
+        __syncthreads();
+        if (hi < nc) {
+            for (int s = 0; s <= hi; ++s) uq = f4_mad(P[hi * 16 + s], R[s * 16 + lo], uq);
+            *reinterpret_cast<float4*>(out + (size_t)(t0 + hi) * ostride + hv * dv + cb * 64 + lo * 4) = uq;
+        }
+        const float eC = expf(gC);                         // state: channels 8 hi .. 8 hi + 7, columns 4 lo ..
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int i0 = hi * 8 + p * 4;
+            float4 acc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 s4 = S[(i0 + j) * 16 + lo];
+                acc[j] = make_float4(eC * s4.x, eC * s4.y, eC * s4.z, eC * s4.w);
+            }
+            for (int s = 0; s < nc; ++s) {
+                const float4 r4 = R[s * 16 + lo];
+                const float ec = Ec[s];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[j] = f4_mad(Kt[(i0 + j) * 16 + s] * ec, r4, acc[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) S[(i0 + j) * 16 + lo] = acc[j];
+        }
+        __syncthreads();
+    }
+    for (int e = tid; e < HYB_DK * 64; e += 256) st_st(sg + e, reinterpret_cast<float*>(S)[(e % HYB_DK) * 64 + e / HYB_DK]);
+}
+
+template <typename ST>
+bool hyb_d64_ready() {                                     // its shared memory is over the 48 KB default
+    static std::atomic<int> ok[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    int v = ok[dev].load();
+    if (!v) {
+        v = cudaFuncSetAttribute(k_hyb_delta_c64<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)HYB_D64_BYTES) == cudaSuccess ? 1 : 2;
+        if (v == 2) (void)cudaGetLastError();
+        ok[dev].store(v);
+    }
+    return v == 1;
 }
 
 // Tensor-core chunked gated delta rule (2026-12-05, UNTESTED; opt-in ATSE_HYB_DELTA=tc). The chunk form of
@@ -1252,7 +1394,7 @@ atse_cuda_status atse_cuda_hyb_delta_rule_mode(atse_cuda_ctx* ctx, uint64_t x, u
                                                int32_t channels, int32_t v_dim, int32_t out_stride, int32_t mode) {
     ATSE_ENTER(ctx);
     if (tokens <= 0 || v_heads <= 0 || k_heads <= 0 || v_heads % k_heads || v_dim % 16 ||
-        channels != 2 * k_heads * HYB_DK + v_heads * v_dim || mode < 0 || mode > 3) {
+        channels != 2 * k_heads * HYB_DK + v_heads * v_dim || mode < 0 || mode > 4) {
         set_error("hyb_delta_rule: bad shape (dk must be 128, dv a multiple of 16) or mode");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
@@ -1262,10 +1404,26 @@ atse_cuda_status atse_cuda_hyb_delta_rule_mode(atse_cuda_ctx* ctx, uint64_t x, u
     // tensor-core version of the chunk products (ATSE_HYB_DELTA=tc, 2026-12-05, to be measured).
     static const int env_mode = [] {
         const char* e = getenv("ATSE_HYB_DELTA");
-        return !e ? 1 : e[0] == 't' ? 3 : e[0] == 'c' ? 2 : 1;
+        return !e ? 4 : e[0] == 't' ? 3 : e[0] == 'c' ? 2 : 1;
     }();
-    if (mode == 0) mode = env_mode;
+    // 12-20: prompt pieces take the rearranged chunk kernel (mode 4; ATSE_HYB_DELTA=r: the recurrent one for all)
+    if (mode == 0) mode = env_mode == 4 && tokens < 32 ? 1 : env_mode;
     if (tokens < 2) mode = 1;
+    if (mode == 4) {
+        bool done = false;
+        if (v_dim % 64 == 0 && out_stride % 4 == 0 && !((x | out) & 15)) {
+            hyb_st_dispatch([&](auto tag) {
+                using ST = decltype(tag);
+                if (!hyb_d64_ready<ST>()) return;
+                k_hyb_delta_c64<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 64)), 256, HYB_D64_BYTES, ctx->stream>>>(
+                    dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
+                    channels, key_dim, 2 * key_dim, out_stride, v_dim);
+                done = true;
+            });
+        }
+        if (done) return launch_status("hyb_delta_c64");
+        mode = 1;
+    }
     if (mode == 3) {
         if (v_dim % 32 == 0 && hyb_tc_ready()) {
             hyb_st_dispatch([&](auto tag) {

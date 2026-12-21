@@ -2,7 +2,7 @@
 //!
 //! Users join with [`Scheduler::submit`] and leave when they finish or are cancelled, between steps. Each
 //! [`Scheduler::step`]:
-//! 1. reads waiting prompts in chunks, oldest first, up to `prefill_budget` tokens per step (a long prompt is read over
+//! 1. reads waiting prompts in chunks, shortest first, up to `prefill_budget` tokens per step (a long prompt is read over
 //!    several steps, so the users already generating keep getting tokens); a prompt's last chunk gives its first token;
 //! 2. runs one batched decode step ([`Engine::decode_batch_sample`]) for every user that is generating, at most
 //!    `max_batch` rows per launch, each with its own sampling.
@@ -15,11 +15,18 @@
 //! new prompt parts from a kept or running one (at least `prefix_min` tokens in common); a hybrid model's recurrent
 //! state exists only at those exact positions. Least recently used states go first, also when a new user needs
 //! VRAM.
+//! 12-20: in a chat prompt ([`Scheduler::turn_token`]) the state is kept before the last turn opener, not at the end: the
+//! next turn's prompt shows this reply's header differently (without an empty thinking block), so a state at the end never
+//! fits it. The state of a chat's newer turn takes the place of the older one.
+//!
+//! 12-20: waiting prompts with the fewest tokens left are read first, so a short question does not wait behind long
+//! documents; a prompt passed over MAX_PASSED times goes first.
 //!
 //! Paged KV (A4, 2026-12-12; hybrid models): a user's caches start at its prompt's length (in KV_PAGE steps) and grow
 //! as it generates, instead of holding the whole context from the start. When VRAM is short for a growth, kept
 //! prefix states are dropped first; then the user waits (skips steps) until another one ends; if every generating
-//! user is waiting, the newest one ends (Finish::Length).
+//! user is waiting, the newest one is parked (12-20): its caches are freed and it reads its prompt and what it wrote
+//! again once another user has ended. Only a user alone on the card ends early (Finish::Length).
 
 use std::collections::VecDeque;
 
@@ -101,8 +108,32 @@ struct Req {
     follow: Option<(u64, usize)>,
     /// A7 speculative decoding: tokens to read again before `next` (the cache was set back after a rejected draft)
     refeed: Vec<u32>,
-    /// A7: the MTP head's draft after `next`
-    draft: Option<u32>,
+    /// A7: the MTP head's drafts after `next` (more than one only while a single user generates)
+    draft: Vec<u32>,
+    /// 12-20: tokens generated since the prompt (or since it was last parked): read again after parking
+    gen: Vec<u32>,
+    /// 12-20: waiting without caches for VRAM; holds how many users ran when it was parked (it returns when fewer do)
+    parked: Option<usize>,
+    /// 12-20: a chat prompt: its state is kept at `turn_at` (None: nothing new worth keeping), never at its end
+    chat: bool,
+    turn_at: Option<usize>,
+    /// 12-20: the kept state this prompt started from
+    from: Option<u64>,
+    /// 12-20: steps in which other prompts were read and this one was not
+    passed: u32,
+}
+
+impl Req {
+    /// Tokens of the prompt to read now, at most `budget`: not past a position where the state is to be kept.
+    fn chunk(&self, budget: usize) -> usize {
+        let stops = [self.save_at, self.turn_at];
+        let next = stops.into_iter().flatten().filter(|&at| at > self.fed).min().unwrap_or(self.prompt.len());
+        budget.min(next - self.fed)
+    }
+
+    fn reading(&self) -> bool {
+        self.fed < self.prompt.len() && self.parked.is_none()
+    }
 }
 
 /// A kept prompt prefix and the state after it.
@@ -112,7 +143,13 @@ struct Kept {
     tick: u64,
     /// times a request copied this state (a shared system prompt is reused; one user's whole prompt usually not)
     hits: u32,
+    id: u64,
+    /// 12-20: kept at the end of a chat's turn: its own next turn is the one expected reuse
+    turn: bool,
 }
+
+/// 12-20: a prompt passed over this often goes before shorter ones (~20 s of reading on a 9B model).
+const MAX_PASSED: u32 = 64;
 
 fn common_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -134,6 +171,8 @@ pub struct Scheduler {
     pub prefix_cap: usize,
     /// Shortest shared prefix worth keeping a state for.
     pub prefix_min: usize,
+    /// 12-20: the token that opens a chat turn (`<|im_start|>`); None for models without one.
+    pub turn_token: Option<u32>,
     kept: Vec<Kept>,
     tick: u64,
     /// Prompt tokens served from the prefix cache, over all requests.
@@ -146,19 +185,26 @@ pub struct Scheduler {
     /// A7: drafts made / accepted, over all requests
     pub spec_drafted: u64,
     pub spec_accepted: u64,
+    /// 12-20: steps taken; every LOAN_STEPS-th looks at the VRAM lent to experts (Engine::moe_loans_fill)
+    steps: u64,
 }
+
+const LOAN_STEPS: u64 = 64;
+
+/// 12-21: requests served at the same time at most.
+pub const MAX_USERS: usize = 8;
 
 impl Scheduler {
     pub fn new(prefill_budget: usize, max_batch: usize) -> Scheduler {
         Scheduler { next_id: 1, reqs: VecDeque::new(), prefill_budget: prefill_budget.max(1),
-                    max_batch: max_batch.clamp(1, MAX_BATCH), prefix_cap: 0, prefix_min: 64, kept: Vec::new(), tick: 0,
-                    cached_total: 0, spec_k: 0, spec_max_users: 1, spec_drafted: 0, spec_accepted: 0 }
+                    max_batch: max_batch.clamp(1, MAX_USERS), prefix_cap: 0, prefix_min: 64, turn_token: None, kept: Vec::new(), tick: 0,
+                    cached_total: 0, spec_k: 0, spec_max_users: 1, spec_drafted: 0, spec_accepted: 0, steps: 0 }
     }
 
-    /// A7: turn MTP speculative decoding on (k >= 1 drafts per step; one is supported now) or off (0); returns the k in
+    /// A7: turn MTP speculative decoding on (k >= 1 drafts per step; up to 3 while one user generates, 1 each from two users) or off (0); returns the k in
     /// effect (0 when the model has no MTP head). New sequences get their own MTP cache while it is on.
     pub fn set_spec(&mut self, engine: &mut Engine, k: usize, max_users: usize) -> usize {
-        self.spec_k = if engine.set_mtp_seqs(k > 0) { k.min(1) } else { 0 };
+        self.spec_k = if engine.set_mtp_seqs(k > 0) { k.min(3) } else { 0 };
         self.spec_max_users = max_users;
         self.spec_k
     }
@@ -192,7 +238,7 @@ impl Scheduler {
     /// Drop a kept state: never-reused ones first, least recently used within each group. (12-13: with plain LRU, 8
     /// chat users filled the default 8 slots with their whole prompts and pushed out the shared system part.)
     fn drop_lru(kept: &mut Vec<Kept>) {
-        if let Some(i) = (0..kept.len()).min_by_key(|&i| (kept[i].hits > 0, kept[i].tick)) {
+        if let Some(i) = (0..kept.len()).min_by_key(|&i| (kept[i].hits > kept[i].turn as u32, kept[i].tick)) {
             kept.swap_remove(i);
         }
     }
@@ -209,14 +255,23 @@ impl Scheduler {
         }
     }
 
-    /// Keep a copy of `seq` (which holds `tokens`) unless that prefix is kept already; never fails the request
-    /// (no VRAM for it: nothing is kept).
-    fn keep(kept: &mut Vec<Kept>, tick: &mut u64, cap: usize, engine: &Engine, tokens: &[u32], seq: &SeqState)
-        -> Result<()> {
+    /// After a piece of `r`'s prompt was read: keep a copy of its state if this is a position for it (see the module
+    /// docs), unless that prefix is kept already; never fails the request (no VRAM for it: nothing is kept).
+    fn keep(kept: &mut Vec<Kept>, tick: &mut u64, cap: usize, engine: &Engine, r: &Req) -> Result<()> {
+        let turn = r.turn_at == Some(r.fed);
+        let end = r.fed == r.prompt.len() && !r.chat;
+        if cap == 0 || !(turn || end || r.save_at == Some(r.fed)) {
+            return Ok(());
+        }
+        let (tokens, seq) = (&r.prompt[..r.fed], &r.seq);
         *tick += 1;
         if let Some(k) = kept.iter_mut().find(|k| k.tokens == tokens) {
             k.tick = *tick;
             return Ok(());
+        }
+        // this chat's state of the turn before, which nobody else has used, makes room
+        if let Some(i) = kept.iter().position(|k| turn && Some(k.id) == r.from && k.turn && k.hits <= 1) {
+            kept.swap_remove(i);
         }
         if kept.len() >= cap {
             Self::drop_lru(kept);
@@ -228,7 +283,7 @@ impl Scheduler {
             Err(e) => return Err(e),
         };
         engine.copy_seq(seq, &mut copy)?;
-        kept.push(Kept { tokens: tokens.to_vec(), seq: copy, tick: *tick, hits: 0 });
+        kept.push(Kept { tokens: tokens.to_vec(), seq: copy, tick: *tick, hits: 0, id: *tick, turn });
         Ok(())
     }
 
@@ -249,9 +304,20 @@ impl Scheduler {
         if let Some(&bad) = prompt.iter().find(|&&t| t as usize >= engine.vocab()) {
             return Err(RuntimeError::Input(format!("submit: token id {bad} >= vocab {}", engine.vocab())));
         }
+        if self.reqs.len() >= MAX_USERS {
+            return Err(RuntimeError::Unsupported(format!("this engine serves up to {MAX_USERS} requests at the same time")));
+        }
+        // a parked user goes first: the caller queues this one, as for any request without room
+        if self.reqs.iter().any(|r| r.parked.is_some()) {
+            return Err(RuntimeError::Unsupported("not enough GPU memory for another user: one is waiting already".into()));
+        }
+        if self.reqs.is_empty() {
+            engine.moe_loans_fill()?;        // between answers only
+            engine.moe_follow_reset()?;
+        }
         // paged KV: room for the prompt and the first generated token; it grows from there
         let mut seq = self.alloc_seq(engine, prompt.len() + 1)?;
-        let (mut fed, mut save_at, mut follow) = (0, None, None);
+        let (mut fed, mut save_at, mut follow, mut from, mut turn) = (0, None, None, None, None);
         if self.prefix_cap > 0 {
             // the longest kept prefix of this prompt (at least one prompt token is left to read: its logits)
             let best = (0..self.kept.len())
@@ -263,6 +329,7 @@ impl Scheduler {
                 self.kept[i].hits += 1;
                 engine.copy_seq(&self.kept[i].seq, &mut seq)?;
                 fed = self.kept[i].tokens.len();
+                from = Some(self.kept[i].id);
                 self.cached_total += fed as u64;
             }
             // where this prompt parts from a kept or running prompt: keep the state there for the next ones
@@ -289,12 +356,16 @@ impl Scheduler {
                 }
             }
         }
+        if self.prefix_cap > 0 {
+            turn = self.turn_token.and_then(|t| prompt.iter().rposition(|&x| x == t)).filter(|&p| p >= self.prefix_min);
+        }
         let id = self.next_id;
         self.next_id += 1;
         let sampler = BatchSampler::new(params.sampling, engine.vocab(), &params.anti_loop);
         self.reqs.push_back(Req { id, seq, prompt, fed, next: None, produced: 0, params, sampler,
                                   forced: VecDeque::new(), cached: fed, save_at, follow, refeed: Vec::new(),
-                                  draft: None });
+                                  draft: Vec::new(), gen: Vec::new(), parked: None, chat: turn.is_some(),
+                                  turn_at: turn.filter(|&p| p >= fed + self.prefix_min), from, passed: 0 });
         Ok(id)
     }
 
@@ -322,9 +393,101 @@ impl Scheduler {
         }
     }
 
+    /// 12-20: request `id` may only sample tokens `c` allows, from its first token on or once it has generated `after`
+    /// (the end of its thinking). Call it directly after [`Scheduler::submit`]. False when the id is unknown.
+    pub fn constrain(&mut self, id: u64, c: Box<dyn crate::TokenConstraint>, after: Option<u32>) -> bool {
+        match self.reqs.iter_mut().find(|r| r.id == id) {
+            Some(r) => {
+                r.sampler.constrain(c, after);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 12-20: the order in which waiting prompts are read (indices into `reqs`).
+    fn read_order(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.reqs.len()).filter(|&i| self.reqs[i].reading()).collect();
+        v.sort_by_key(|&i| {
+            let r = &self.reqs[i];
+            let late = r.passed >= MAX_PASSED;
+            (!late, if late { 0 } else { r.prompt.len() - r.fed }, r.id)
+        });
+        v
+    }
+
     /// One scheduling step (see the module docs). Returns the events of this step; finished requests are removed.
     pub fn step(&mut self, engine: &mut Engine) -> Result<Vec<Event>> {
+        self.unpark(engine)?;
+        let before: Vec<(u64, usize)> = self.reqs.iter().filter(|r| r.reading()).map(|r| (r.id, r.fed)).collect();
+        let ev = self.step_run(engine)?;
+        let fed = |r: &Req| before.iter().find(|b| b.0 == r.id).map(|b| b.1);
+        // (a prompt that ended in this step has left `reqs`)
+        let gone = before.iter().any(|b| !self.reqs.iter().any(|r| r.id == b.0));
+        if gone || self.reqs.iter().any(|r| fed(r).is_some_and(|f| r.fed > f)) {
+            for r in self.reqs.iter_mut() {
+                if let Some(f) = fed(r) {
+                    r.passed = if r.fed > f { 0 } else { r.passed + 1 };
+                }
+            }
+        }
+        for e in &ev {
+            if let (Some(tok), Some(r)) = (e.token, self.reqs.iter_mut().find(|r| r.id == e.id)) {
+                r.gen.push(tok);
+            }
+        }
+        Ok(ev)
+    }
+
+    /// 12-20: parked users return, oldest first, when fewer users run than when they were parked and their text fits
+    /// with some room to write (or when nobody else runs).
+    fn unpark(&mut self, engine: &Engine) -> Result<()> {
+        loop {
+            let running = self.reqs.iter().filter(|r| r.parked.is_none()).count();
+            let Some(r) = self.reqs.iter_mut().find(|r| r.parked.is_some()) else { return Ok(()) };
+            if running > 0 {
+                if r.parked.is_some_and(|n| running >= n) {
+                    return Ok(());
+                }
+                let room = r.params.max_new.saturating_sub(r.produced).min(1024);
+                let need = (r.prompt.len() + 1 + room).min(engine.max_tokens());
+                if !Self::ensure_cap(&mut self.kept, engine, &mut r.seq, need)? {
+                    return Ok(());
+                }
+            }
+            r.parked = None;
+        }
+    }
+
+    /// Every user waits for VRAM: the newest one is parked (its caches freed, its text to be read again later). A user
+    /// alone on the card cannot be helped by waiting: it ends.
+    fn give_way(&mut self, engine: &Engine, ev: &mut Vec<Event>) -> Result<()> {
+        let running = self.reqs.iter().filter(|r| r.parked.is_none()).count();
+        let i = (0..self.reqs.len()).filter(|&i| self.reqs[i].parked.is_none()).max_by_key(|&i| self.reqs[i].id)
+            .expect("a waiting user");
+        if running < 2 {
+            let r = self.reqs.remove(i).expect("index");
+            ev.push(Event { id: r.id, token: None, finish: Some(Finish::Length) });
+            return Ok(());
+        }
+        let r = &mut self.reqs[i];
+        r.seq = engine.new_seq_small()?;
+        let text = std::mem::take(&mut r.gen);
+        r.prompt.extend(text);
+        (r.fed, r.next, r.save_at, r.follow, r.turn_at) = (0, None, None, None, None);
+        r.refeed.clear();
+        r.draft.clear();
+        // always fewer than now: the count includes this user
+        r.parked = Some(running - 1);
+        Ok(())
+    }
+
+    fn step_run(&mut self, engine: &mut Engine) -> Result<Vec<Event>> {
         let max_tokens = engine.max_tokens();
+        self.steps += 1;
+        if self.steps % LOAN_STEPS == 0 {
+            engine.moe_loans_low()?;
+        }
         if mix_env() {
             if let Some(ev) = self.mixed_step(engine, max_tokens)? {
                 return Ok(ev);
@@ -333,8 +496,9 @@ impl Scheduler {
         let mut ev = Vec::new();
         // 1. prompts, oldest first, within the token budget
         let mut budget = self.prefill_budget;
-        let leaders: Vec<u64> = self.reqs.iter().filter(|r| r.fed < r.prompt.len()).map(|r| r.id).collect();
+        let leaders: Vec<u64> = self.reqs.iter().filter(|r| r.fed < r.prompt.len() && r.parked.is_none()).map(|r| r.id).collect();
         let mut progressed = false;
+        let first_k = if self.reqs.len() == 1 { self.spec_k } else { 1 };
         // P1: two or more prompts to read this step: one packed pass (no MTP drafts: their head reads prompts on the
         // one-at-a-time path)
         if pack_env() && !(self.spec_k > 0 && engine.has_mtp()) && engine.can_prefill_batch() {
@@ -343,11 +507,12 @@ impl Scheduler {
                 progressed = true;
             }
         }
-        for r in self.reqs.iter_mut() {
+        for i in self.read_order() {
             if budget == 0 {
                 break;
             }
-            if r.fed >= r.prompt.len() {
+            let r = &mut self.reqs[i];
+            if r.fed >= r.prompt.len() || r.parked.is_some() {
                 continue;
             }
             if let Some((lead, at)) = r.follow {
@@ -368,10 +533,7 @@ impl Scheduler {
                     r.follow = None;        // the leader is gone (cancelled, or no VRAM to keep): read it here
                 }
             }
-            let mut n = budget.min(r.prompt.len() - r.fed);
-            if let Some(at) = r.save_at.filter(|&at| at > r.fed) {
-                n = n.min(at - r.fed);      // stop at the shared prefix's end to keep the state there
-            }
+            let n = r.chunk(budget);
             if !Self::ensure_cap(&mut self.kept, engine, &mut r.seq, r.fed + n + 1)? {
                 continue;                   // no VRAM to grow its cache now: wait
             }
@@ -385,8 +547,10 @@ impl Scheduler {
             let res = match res {
                 Ok(Some(mut lg)) => {
                     let sampled = r.sampler.sample(&mut lg);
-                    let tok = r.forced.pop_front().unwrap_or(sampled);
-                    let d = if spec_on { engine.mtp_draft(tok, 1).map(|d| d.first().copied()) } else { Ok(None) };
+                    let f = r.forced.pop_front();
+                    let tok = f.unwrap_or(sampled);
+                    r.sampler.commit(tok, f.is_some());
+                    let d = if spec_on { engine.mtp_draft(tok, first_k) } else { Ok(Vec::new()) };
                     d.map(|d| Some((tok, d)))
                 }
                 Ok(None) => Ok(None),
@@ -398,11 +562,9 @@ impl Scheduler {
             r.fed += n;
             budget -= n;
             progressed = true;
-            if self.prefix_cap > 0 && (r.save_at == Some(r.fed) || last) {
-                Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, &r.prompt[..r.fed], &r.seq)?;
-            }
+            Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, r)?;
             if let Some((tok, d)) = first {
-                r.produced = 1;
+                r.produced += 1;
                 r.next = Some(tok);
                 r.draft = d;
                 ev.push(Event { id: r.id, token: Some(tok), finish: None });
@@ -426,12 +588,9 @@ impl Scheduler {
                 gen.push(i);
             }
         }
-        let stuck = self.reqs.iter().any(|r| r.follow.is_none() && (r.fed < r.prompt.len() || r.next.is_some()));
+        let stuck = self.reqs.iter().any(|r| r.parked.is_none() && r.follow.is_none() && (r.fed < r.prompt.len() || r.next.is_some()));
         if gen.is_empty() && !progressed && stuck {
-            // every user waits for VRAM and none can end: end the newest
-            let i = (0..self.reqs.len()).max_by_key(|&i| self.reqs[i].id).expect("not empty");
-            let r = self.reqs.remove(i).expect("index from want");
-            ev.push(Event { id: r.id, token: None, finish: Some(Finish::Length) });
+            self.give_way(engine, &mut ev)?;
             return Ok(ev);
         }
         for group in gen.chunks(self.max_batch.min(engine.prefill_chunk()).max(1)) {
@@ -442,8 +601,10 @@ impl Scheduler {
                 sel.iter_mut().map(|r| (&mut r.seq, &mut r.sampler)).unzip();
             let out = engine.decode_batch_sample(&mut seqs, &tokens, &mut samp)?;
             for (r, sampled) in sel.iter_mut().zip(out) {
-                let tok = r.forced.pop_front().unwrap_or(sampled);
-                r.draft = None;     // A7: a draft is for one position only
+                let f = r.forced.pop_front();
+                let tok = f.unwrap_or(sampled);
+                r.sampler.commit(tok, f.is_some());
+                r.draft.clear();     // A7: a draft is for one position only
                 r.next = Some(tok);
                 r.produced += 1;
                 ev.push(Event { id: r.id, token: Some(tok), finish: None });
@@ -460,7 +621,7 @@ impl Scheduler {
     fn packed_prompts(&mut self, engine: &mut Engine, ev: &mut Vec<Event>, leaders: &[u64]) -> Result<Option<usize>> {
         // followers whose leader has kept its state: copy it (the one-at-a-time loop does the same)
         for r in self.reqs.iter_mut() {
-            if r.fed >= r.prompt.len() {
+            if r.fed >= r.prompt.len() || r.parked.is_some() {
                 continue;
             }
             if let Some((lead, at)) = r.follow {
@@ -482,18 +643,15 @@ impl Scheduler {
         let rows_max = self.prefill_budget.min(engine.prefill_chunk());
         let mut budget = rows_max;
         let mut picks: Vec<(usize, usize)> = Vec::new();   // (request index, tokens this step)
-        for i in 0..self.reqs.len() {
+        for i in self.read_order() {
             if budget == 0 || picks.len() + 1 > MAX_BATCH {
                 break;
             }
             let r = &self.reqs[i];
-            if r.fed >= r.prompt.len() || r.follow.is_some() {
+            if r.fed >= r.prompt.len() || r.follow.is_some() || r.parked.is_some() {
                 continue;
             }
-            let mut n = budget.min(r.prompt.len() - r.fed);
-            if let Some(at) = r.save_at.filter(|&at| at > r.fed) {
-                n = n.min(at - r.fed);      // stop at the shared prefix's end to keep the state there
-            }
+            let n = r.chunk(budget);
             if n == 0 {
                 continue;
             }
@@ -522,18 +680,18 @@ impl Scheduler {
             engine.prefill_batch(&mut prompts)?
         };
         let mut read = 0;
-        for (((pr, n), lg), &last) in prs.iter_mut().zip(lgs).zip(&lasts) {
+        for ((pr, n), lg) in prs.iter_mut().zip(lgs) {
             pr.fed += *n;
             read += *n;
-            if self.prefix_cap > 0 && (pr.save_at == Some(pr.fed) || last) {
-                Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, &pr.prompt[..pr.fed], &pr.seq)?;
-            }
+            Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, pr)?;
             if let Some(mut lg) = lg {
                 let sampled = pr.sampler.sample(&mut lg);
-                let tok = pr.forced.pop_front().unwrap_or(sampled);
-                pr.produced = 1;
+                let f = pr.forced.pop_front();
+                let tok = f.unwrap_or(sampled);
+                pr.sampler.commit(tok, f.is_some());
+                pr.produced += 1;
                 pr.next = Some(tok);
-                pr.draft = None;
+                pr.draft.clear();
                 ev.push(Event { id: pr.id, token: Some(tok), finish: None });
             }
         }
@@ -561,18 +719,15 @@ impl Scheduler {
         // waiting prompts, oldest first, within the token budget (prompts following a shared prefix: plain path)
         let mut budget = self.prefill_budget.min(mix_budget()).min(engine.prefill_chunk().saturating_sub(b));
         let mut picks: Vec<(usize, usize)> = Vec::new();   // (request index, tokens this step)
-        for i in 0..self.reqs.len() {
+        for i in self.read_order() {
             if budget == 0 || b + picks.len() + 1 > MAX_BATCH {
                 break;
             }
             let r = &self.reqs[i];
-            if r.fed >= r.prompt.len() || r.follow.is_some() || want.contains(&i) {
+            if r.fed >= r.prompt.len() || r.follow.is_some() || r.parked.is_some() || want.contains(&i) {
                 continue;
             }
-            let mut n = budget.min(r.prompt.len() - r.fed);
-            if let Some(at) = r.save_at.filter(|&at| at > r.fed) {
-                n = n.min(at - r.fed);
-            }
+            let n = r.chunk(budget);
             if n == 0 {
                 continue;
             }
@@ -614,23 +769,25 @@ impl Scheduler {
             engine.decode_batch_mixed(&mut seqs, &tokens, &mut samp, &mut prompts)?
         };
         for (r, sampled) in sel.iter_mut().zip(out) {
-            let tok = r.forced.pop_front().unwrap_or(sampled);
-            r.draft = None;
+            let f = r.forced.pop_front();
+            let tok = f.unwrap_or(sampled);
+            r.sampler.commit(tok, f.is_some());
+            r.draft.clear();
             r.next = Some(tok);
             r.produced += 1;
             ev.push(Event { id: r.id, token: Some(tok), finish: None });
         }
-        for (((pr, n), lg), &last) in prs.iter_mut().zip(lgs).zip(&lasts) {
+        for ((pr, n), lg) in prs.iter_mut().zip(lgs) {
             pr.fed += *n;
-            if self.prefix_cap > 0 && (pr.save_at == Some(pr.fed) || last) {
-                Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, &pr.prompt[..pr.fed], &pr.seq)?;
-            }
+            Self::keep(&mut self.kept, &mut self.tick, self.prefix_cap, engine, pr)?;
             if let Some(mut lg) = lg {
                 let sampled = pr.sampler.sample(&mut lg);
-                let tok = pr.forced.pop_front().unwrap_or(sampled);
-                pr.produced = 1;
+                let f = pr.forced.pop_front();
+                let tok = f.unwrap_or(sampled);
+                pr.sampler.commit(tok, f.is_some());
+                pr.produced += 1;
                 pr.next = Some(tok);
-                pr.draft = None;
+                pr.draft.clear();
                 ev.push(Event { id: pr.id, token: Some(tok), finish: None });
             }
         }
@@ -646,6 +803,7 @@ impl Scheduler {
         let max_tokens = engine.max_tokens();
         let drafting = self.spec_k > 0 && engine.has_mtp() && want.len() <= self.spec_max_users;
         let kv8 = engine.kv8_groups();
+        let n_draft = if want.len() == 1 { self.spec_k } else { self.spec_k.min(1) };
         let rows_max = MAX_BATCH.min(engine.prefill_chunk());
         let mut plan: Vec<(usize, Vec<u32>)> = Vec::with_capacity(want.len());
         for &i in &want {
@@ -653,24 +811,24 @@ impl Scheduler {
             let p0 = r.seq.seq_len();
             let mut inp = r.refeed.clone();
             inp.push(r.next.expect("generating"));
-            if let Some(d) = r.draft.filter(|_| drafting && r.forced.is_empty()) {
+            let base = inp.len();
+            for &d in r.draft.iter().take(if drafting && r.forced.is_empty() && !r.sampler.constrained() { n_draft } else { 0 }) {
                 let last = p0 + inp.len();       // the draft's position
                 let close = p0 / 128 * 128 + 127;
-                let room = r.produced + 1 < r.params.max_new && last + 2 < max_tokens;
-                if room && (!kv8 || last < close) && inp.len() < 8 {
-                    inp.push(d);
+                let room = r.produced + 1 + (inp.len() - base) < r.params.max_new && last + 2 < max_tokens;
+                if !room || (kv8 && last >= close) || inp.len() >= 8 {
+                    break;
                 }
+                inp.push(d);
             }
             if Self::ensure_cap(&mut self.kept, engine, &mut r.seq, p0 + inp.len())? {
                 plan.push((i, inp));
             }
         }
         if plan.is_empty() && !progressed {
-            let stuck = self.reqs.iter().any(|r| r.follow.is_none() && (r.fed < r.prompt.len() || r.next.is_some()));
+            let stuck = self.reqs.iter().any(|r| r.parked.is_none() && r.follow.is_none() && (r.fed < r.prompt.len() || r.next.is_some()));
             if stuck {
-                let i = (0..self.reqs.len()).max_by_key(|&i| self.reqs[i].id).expect("not empty");
-                let r = self.reqs.remove(i).expect("index");
-                ev.push(Event { id: r.id, token: None, finish: Some(Finish::Length) });
+                self.give_way(engine, &mut ev)?;
                 return Ok(ev);
             }
         }
@@ -704,11 +862,14 @@ impl Scheduler {
             for (r, inp) in sel.iter_mut().zip(&inputs) {
                 let rf = r.refeed.len();
                 let (k, mut new) = engine.spec_accept(&am, row0, total, inp, rf, &mut r.sampler)?;
+                let mut forced = false;
                 if new.len() == 1 {
                     if let Some(f) = r.forced.pop_front() {
                         new[0] = f;
+                        forced = true;
                     }
                 }
+                new.iter().for_each(|&t| r.sampler.commit(t, forced));
                 let drafted = inp.len() - rf - 1;
                 self.spec_drafted += drafted as u64;
                 self.spec_accepted += (new.len() - 1) as u64;
@@ -720,10 +881,10 @@ impl Scheduler {
             }
             let drafts = {
                 let mut seqs: Vec<&mut SeqState> = sel.iter_mut().map(|r| &mut r.seq).collect();
-                engine.spec_batch_settle(&mut seqs, &inputs, &keep, &nexts, &from, self.spec_k > 0)?
+                engine.spec_batch_settle(&mut seqs, &inputs, &keep, &nexts, &from, n_draft)?
             };
             for (((r, inp), (k, new)), d) in sel.iter_mut().zip(&inputs).zip(keep.iter().zip(news)).zip(drafts) {
-                r.refeed = if *k < inp.len() { inp[..*k].to_vec() } else { Vec::new() };
+                r.refeed = if *k < inp.len() && !engine.batch_snap_used() { inp[..*k].to_vec() } else { Vec::new() };
                 r.draft = d;
                 for tok in new {
                     r.next = Some(tok);

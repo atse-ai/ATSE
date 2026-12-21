@@ -103,7 +103,7 @@ fn quantized_tensor_roundtrip() {
     let p = dir.path().join("q.atse");
     let vals: Vec<f32> = (0..64 * 128).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0).collect();
     let raw = atse_compression::quant::from_f32(DType::BF16, &vals).unwrap();
-    let params = QuantParams { bits: 4, symmetric: false, group_size: 32 };
+    let params = QuantParams { bits: 4, symmetric: false, group_size: 32, sub6: false, uneven: false };
     let q = atse_compression::quant::quantize(DType::BF16, &[64, 128], &raw, params).unwrap();
 
     let mut w = AtseWriter::create(&p, opts(CodecPolicy::Fixed(Codec::Zstd))).unwrap();

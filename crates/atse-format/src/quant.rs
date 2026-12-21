@@ -23,6 +23,16 @@ pub const QUANT_PARAMS_VERSION: u8 = 1;
 pub const QUANT_PARAMS_LEN: usize = 8;
 /// Scale / min storage dtype code (only f16 in v1).
 pub const SCALE_DTYPE_F16: u8 = DType::F16 as u8;
+/// 12-19 (U4): two-level scales: 6-bit codes per group under one f16 per 256 elements (FORMAT_SPEC 4.5.2).
+pub const SCALE_DTYPE_SUB6: u8 = 0xE6;
+/// 12-21: 5-bit codes with uneven levels ([`UNEVEN5`]), with one f16 per group or two-level scales (as 0xE6).
+pub const SCALE_DTYPE_UNEVEN_F16: u8 = 0xE7;
+pub const SCALE_DTYPE_UNEVEN_SUB6: u8 = 0xE8;
+
+/// 12-21: magnitudes of the uneven 5-bit codes: round(127 sinh(1.75 (2 j + 1) / 31) / sinh(1.75)). Finer steps near zero, no
+/// zero. A code is a sign (high bit, 1 = negative) and an index j (low 4 bits); weight = +-UNEVEN5[j] * scale. Per 32 weights 20
+/// bytes: 16 bytes of indices, two per byte in order (even weight in the low half), then a u32 of signs (bit i = weight i's).
+pub const UNEVEN5: [u8; 16] = [3, 8, 13, 18, 24, 30, 36, 43, 51, 59, 68, 77, 88, 100, 113, 127];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QuantParams {
@@ -31,11 +41,20 @@ pub struct QuantParams {
     pub symmetric: bool,
     /// Elements per group along the last dimension; 0 = whole row (per-channel).
     pub group_size: u32,
+    /// 12-19: two-level scales (5- / 6-bit symmetric, groups of 32 or 64, last dim % 256 == 0); false = one f16 per group.
+    pub sub6: bool,
+    /// 12-21: 5-bit codes stand for the uneven levels of [`UNEVEN5`] instead of -16..15.
+    pub uneven: bool,
 }
 
 impl QuantParams {
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = vec![QUANT_PARAMS_VERSION, self.bits, self.symmetric as u8, SCALE_DTYPE_F16];
+        let mut v = vec![QUANT_PARAMS_VERSION, self.bits, self.symmetric as u8, match (self.uneven, self.sub6) {
+            (false, false) => SCALE_DTYPE_F16,
+            (false, true) => SCALE_DTYPE_SUB6,
+            (true, false) => SCALE_DTYPE_UNEVEN_F16,
+            (true, true) => SCALE_DTYPE_UNEVEN_SUB6,
+        }];
         v.extend_from_slice(&self.group_size.to_le_bytes());
         v
     }
@@ -54,10 +73,12 @@ impl QuantParams {
         if b[2] > 1 {
             return Err(bad(format!("bad symmetric flag {}", b[2])));
         }
-        if b[3] != SCALE_DTYPE_F16 {
+        if !matches!(b[3], SCALE_DTYPE_F16 | SCALE_DTYPE_SUB6 | SCALE_DTYPE_UNEVEN_F16 | SCALE_DTYPE_UNEVEN_SUB6) {
             return Err(bad(format!("unsupported scale dtype code {}", b[3])));
         }
-        Ok(QuantParams { bits: b[1], symmetric: b[2] == 1, group_size: u32::from_le_bytes(b[4..8].try_into().unwrap()) })
+        Ok(QuantParams { bits: b[1], symmetric: b[2] == 1, group_size: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                         sub6: matches!(b[3], SCALE_DTYPE_SUB6 | SCALE_DTYPE_UNEVEN_SUB6),
+                         uneven: matches!(b[3], SCALE_DTYPE_UNEVEN_F16 | SCALE_DTYPE_UNEVEN_SUB6) })
     }
 
     /// Payload layout for a tensor of `shape`, or an error explaining why the
@@ -84,11 +105,18 @@ impl QuantParams {
         if self.bits == 5 && (!self.symmetric || group % 32 != 0) {
             return Err(bad(format!("5-bit quantization is symmetric with groups of a multiple of 32, got {group}")));
         }
+        if self.uneven && !(self.bits == 5 && self.symmetric) {
+            return Err(bad(format!("uneven levels need 5-bit symmetric codes, got {}-bit", self.bits)));
+        }
+        if self.sub6 && !((self.bits == 5 || self.bits == 6) && self.symmetric && matches!(group, 32 | 64) && cols % 256 == 0) {
+            return Err(bad(format!("two-level scales need 5- / 6-bit symmetric codes, groups of 32 or 64 and a last dim \
+                                    that is a multiple of 256; got {}-bit, group {group}, last dim {cols}", self.bits)));
+        }
         let groups_per_row = cols / group;
         let numel = rows.checked_mul(cols).ok_or_else(|| bad("shape overflow".into()))?;
         let q_bytes = match self.bits { 8 => numel, 6 => numel / 4 * 3, 5 => numel / 8 * 5, _ => numel / 2 };
         let n_groups = rows * groups_per_row;
-        let scale_bytes = n_groups * 2;
+        let scale_bytes = if self.sub6 { n_groups / 4 * 3 + rows * (cols / 256) * 2 } else { n_groups * 2 };
         let min_bytes = if self.symmetric { 0 } else { n_groups * 2 };
         Ok(QuantLayout {
             rows,
@@ -100,6 +128,34 @@ impl QuantParams {
             min_bytes,
             total: q_bytes + scale_bytes + min_bytes,
         })
+    }
+}
+
+impl QuantParams {
+    /// The same parameters with one f16 scale per group.
+    pub fn plain(&self) -> QuantParams {
+        QuantParams { sub6: false, ..*self }
+    }
+
+    /// A two-level payload rewritten with one f16 scale per group (`plain()` layout): scale = f16(code * super).
+    pub fn expand_sub6(&self, shape: &[u64], payload: &[u8]) -> Result<Vec<u8>> {
+        let l = self.layout(shape)?;
+        if !self.sub6 || payload.len() as u64 != l.total {
+            return Err(FormatError::invalid("two-level scales", format!("{} payload bytes, expected {}", payload.len(), l.total)));
+        }
+        let (q, g) = (l.q_bytes as usize, (l.rows * l.groups_per_row) as usize);
+        let (codes, sup) = payload[q..].split_at(g / 4 * 3);
+        let per = (256 / l.group) as usize;
+        let mut out = Vec::with_capacity(q + g * 2);
+        out.extend_from_slice(&payload[..q]);
+        for i in 0..g {
+            let c = &codes[i / 4 * 3..i / 4 * 3 + 3];
+            let v = (u32::from(c[0]) | u32::from(c[1]) << 8 | u32::from(c[2]) << 16) >> (6 * (i % 4)) & 63;
+            let j = i / per * 2;
+            let s = half::f16::from_le_bytes([sup[j], sup[j + 1]]).to_f32();
+            out.extend_from_slice(&half::f16::from_f32(v as f32 * s).to_le_bytes());
+        }
+        Ok(out)
     }
 }
 
@@ -133,7 +189,7 @@ mod tests {
 
     #[test]
     fn params_roundtrip_and_layout() {
-        let p = QuantParams { bits: 4, symmetric: false, group_size: 128 };
+        let p = QuantParams { bits: 4, symmetric: false, group_size: 128, sub6: false, uneven: false };
         assert_eq!(QuantParams::decode(&p.encode()).unwrap(), p);
         let l = p.layout(&[1024, 4096]).unwrap();
         assert_eq!(l.q_bytes, 1024 * 4096 / 2);
@@ -141,14 +197,56 @@ mod tests {
         assert_eq!(l.min_bytes, l.scale_bytes);
         assert!((l.bits_per_element() - 4.25).abs() < 1e-9);
 
-        let p8 = QuantParams { bits: 8, symmetric: true, group_size: 0 };
+        let p8 = QuantParams { bits: 8, symmetric: true, group_size: 0, sub6: false, uneven: false };
         let l = p8.layout(&[3, 5, 7]).unwrap();
         assert_eq!((l.rows, l.cols, l.groups_per_row, l.total), (15, 7, 1, 105 + 30));
 
         assert!(p.layout(&[]).is_err());
         assert!(p.layout(&[4, 100]).is_err(), "100 % 128");
-        assert!(QuantParams { bits: 4, symmetric: true, group_size: 3 }.layout(&[1, 9]).is_err());
+        assert!(QuantParams { bits: 4, symmetric: true, group_size: 3, sub6: false, uneven: false }.layout(&[1, 9]).is_err());
         assert!(QuantParams::decode(&[1, 3, 0, 9, 0, 0, 0, 0]).is_err());
         assert!(QuantParams::decode(&[2, 8, 0, 9, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn uneven_levels() {
+        for sub6 in [false, true] {
+            let p = QuantParams { bits: 5, symmetric: true, group_size: 32, sub6, uneven: true };
+            assert_eq!(QuantParams::decode(&p.encode()).unwrap(), p);
+            assert_eq!(p.layout(&[4, 512]).unwrap(), QuantParams { uneven: false, ..p }.layout(&[4, 512]).unwrap());
+        }
+        assert!(QuantParams { bits: 6, symmetric: true, group_size: 32, sub6: false, uneven: true }.layout(&[1, 256]).is_err());
+        assert!(UNEVEN5.windows(2).all(|w| w[0] < w[1]) && UNEVEN5[0] > 0 && UNEVEN5[15] == 127);
+    }
+
+    #[test]
+    fn two_level_scales() {
+        let p = QuantParams { bits: 5, symmetric: true, group_size: 32, sub6: true, uneven: false };
+        assert_eq!(QuantParams::decode(&p.encode()).unwrap(), p);
+        let l = p.layout(&[512, 2048]).unwrap();
+        assert!((l.bits_per_element() - 5.25).abs() < 1e-9);
+        // 2 rows x 512: 4 supers, 32 codes
+        let shape = [2u64, 512];
+        let l = p.layout(&shape).unwrap();
+        let q: Vec<u8> = (0..l.q_bytes).map(|i| i as u8).collect();
+        let code = |i: usize| ((i * 7 + 3) % 64) as u32;
+        let sup = [0.5f32, 0.001, 3.25, 0.0];
+        let mut pl = q.clone();
+        for u in 0..8 {
+            let v = (0..4).fold(0u32, |a, e| a | code(u * 4 + e) << (6 * e));
+            pl.extend_from_slice(&v.to_le_bytes()[..3]);
+        }
+        sup.iter().for_each(|&s| pl.extend_from_slice(&half::f16::from_f32(s).to_le_bytes()));
+        let out = p.expand_sub6(&shape, &pl).unwrap();
+        assert_eq!(out.len() as u64, p.plain().layout(&shape).unwrap().total);
+        assert_eq!(&out[..q.len()], &q[..]);
+        for i in 0..32 {
+            let want = half::f16::from_f32(code(i) as f32 * half::f16::from_f32(sup[i / 8]).to_f32());
+            assert_eq!(out[q.len() + 2 * i..q.len() + 2 * i + 2], want.to_le_bytes(), "scale {i}");
+        }
+        assert!(p.expand_sub6(&shape, &pl[1..]).is_err());
+        assert!(QuantParams { bits: 5, symmetric: true, group_size: 128, sub6: true, uneven: false }.layout(&[1, 256]).is_err());
+        assert!(QuantParams { bits: 8, symmetric: true, group_size: 32, sub6: true, uneven: false }.layout(&[1, 256]).is_err());
+        assert!(QuantParams { bits: 5, symmetric: true, group_size: 32, sub6: true, uneven: false }.layout(&[1, 128]).is_err());
     }
 }

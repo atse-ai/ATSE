@@ -409,6 +409,8 @@ pub struct DeviceBuffer {
     ctx: Context,
     ptr: u64,
     bytes: u64,
+    /// 12-19: a part of another allocation (not freed on drop; keeps the whole alive)
+    whole: Option<Arc<DeviceBuffer>>,
 }
 
 /// A bounds-checked window into a [`DeviceBuffer`].
@@ -450,6 +452,13 @@ impl DView {
 }
 
 impl DeviceBuffer {
+    /// 12-19: bytes [offset, offset + len) of `whole` as a buffer of its own. Parts may overlap: the caller uses
+    /// overlapping parts only in work that never needs both at once.
+    pub fn part(whole: &Arc<DeviceBuffer>, offset: u64, len: u64) -> Result<DeviceBuffer> {
+        let w = whole.view().slice(offset, len)?;
+        Ok(DeviceBuffer { ctx: whole.ctx.clone(), ptr: w.ptr, bytes: w.bytes, whole: Some(whole.clone()) })
+    }
+
     pub fn view(&self) -> DView {
         DView { ptr: self.ptr, bytes: self.bytes }
     }
@@ -472,6 +481,9 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
+        if self.whole.is_some() {
+            return;
+        }
         let api = &self.ctx.0.cuda.api;
         unsafe { (api.free)(self.ctx.0.raw, self.ptr) };
     }
@@ -527,6 +539,26 @@ impl PinnedBuffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
     }
 
+    /// 12-20: enqueue a copy between this buffer at `off` and device memory, in the context's order; `save` = from the
+    /// device. The bytes must not be looked at before [`Self::as_mut_slice`], which waits.
+    pub fn copy_queued(&mut self, ctx: &Context, off: usize, dev: DView, save: bool) -> Result<()> {
+        let n = dev.bytes() as usize;
+        if off.checked_add(n).is_none_or(|end| end > self.len) {
+            return Err(bad("copy_queued: outside the pinned buffer"));
+        }
+        // SAFETY: the range was checked; the memory lives until `drop`, which waits for the context (`pending`).
+        unsafe {
+            let p = self.ptr.add(off);
+            ctx.check(if save {
+                (ctx.api().memcpy_d2h)(ctx.raw(), p.cast(), dev.ptr, dev.bytes())
+            } else {
+                (ctx.api().memcpy_h2d)(ctx.raw(), dev.ptr, p.cast(), dev.bytes())
+            })?;
+        }
+        self.pending = Some(ctx.clone());
+        Ok(())
+    }
+
     /// Enqueue an asynchronous copy of the first `dst.bytes()` bytes to the
     /// device. The buffer cannot be written until the copy completes
     /// (enforced by [`Self::as_mut_slice`]).
@@ -571,10 +603,17 @@ impl Context {
         self.0.device
     }
 
+    /// ATSE_ALLOC_LOG=1 prints every device allocation with its source line (VRAM accounting).
+    #[track_caller]
     pub fn alloc(&self, bytes: u64) -> Result<DeviceBuffer> {
         let mut ptr = 0u64;
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG.get_or_init(|| std::env::var("ATSE_ALLOC_LOG").is_ok_and(|v| v.starts_with('1'))) {
+            let l = std::panic::Location::caller();
+            eprintln!("[alloc] {bytes} {}:{}", l.file(), l.line());
+        }
         self.check(unsafe { (self.api().malloc)(self.raw(), bytes, &mut ptr) })?;
-        Ok(DeviceBuffer { ctx: self.clone(), ptr, bytes })
+        Ok(DeviceBuffer { ctx: self.clone(), ptr, bytes, whole: None })
     }
 
     /// Allocate and upload in one step.
@@ -649,6 +688,14 @@ impl Context {
         let mut bytes = vec![0u8; n * 4];
         self.d2h(&mut bytes, v.ptr)?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    }
+
+    /// 12-19: as [`Self::download_f32`], into a buffer the caller keeps (no allocation).
+    pub fn download_f32_into(&self, v: DView, out: &mut [f32]) -> Result<()> {
+        v.need(out.len() as u64 * F32, "download_f32_into")?;
+        // SAFETY: the bytes of an f32 slice; every bit pattern is a valid f32 (device and host are little-endian)
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
+        self.d2h(bytes, v.ptr)
     }
 
     pub fn download_i32(&self, v: DView, n: usize) -> Result<Vec<i32>> {
@@ -1585,6 +1632,38 @@ impl Context {
         })
     }
 
+    /// 12-20: this DLL and device run [`Self::hyb_attn_prefill`] for that many query / KV heads.
+    pub fn has_hyb_attn_prefill(&self, heads: usize, kv_heads: usize) -> bool {
+        let a = self.api();
+        match (a.hyb_attn_prefill_ok, a.hyb_attn_prefill) {
+            // SAFETY: a live context; the function only reads device attributes
+            (Some(ok), Some(_)) => unsafe { ok(self.raw(), heads as i32, kv_heads as i32) != 0 },
+            _ => false,
+        }
+    }
+
+    /// 12-20: causal attention of `tokens` queries (consecutive positions, already stored) over f16 K / V
+    /// [kv_heads][max_tokens][256], tensor cores, no scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyb_attn_prefill(&self, q: DView, k: DView, v: DView, positions: DView, out: DView, tokens: usize, heads: usize,
+                            kv_heads: usize, max_tokens: usize, host_positions: &[i32]) -> Result<()> {
+        let f = self.api().hyb_attn_prefill.ok_or_else(|| bad("hyb_attn_prefill: not in this CUDA backend build"))?;
+        q.need((tokens * heads * 256) as u64 * F32, "hyb_attn_prefill q")?;
+        out.need((tokens * heads * 256) as u64 * F32, "hyb_attn_prefill out")?;
+        k.need((kv_heads * max_tokens * 256 * 2) as u64, "hyb_attn_prefill k")?;
+        v.need((kv_heads * max_tokens * 256 * 2) as u64, "hyb_attn_prefill v")?;
+        positions.need(tokens as u64 * I32, "hyb_attn_prefill positions")?;
+        check_positions(host_positions, tokens, max_tokens)?;
+        if host_positions.windows(2).any(|w| w[1] != w[0] + 1) {
+            return Err(bad("hyb_attn_prefill: positions must be consecutive"));
+        }
+        // SAFETY: sizes checked above; the library validates the shape, the alignment and the device.
+        self.check(unsafe {
+            f(self.raw(), q.ptr, k.ptr, v.ptr, positions.ptr, out.ptr, i32c(tokens)?, i32c(heads)?, i32c(kv_heads)?,
+              i32c(max_tokens)?)
+        })
+    }
+
     /// Causal attention of `tokens` queries (consecutive positions, already stored) on the packed cache, tensor
     /// cores, no scratch.
     #[allow(clippy::too_many_arguments)]
@@ -2034,6 +2113,23 @@ impl Context {
     /// X5 (2026-12-14): true when the device MoE kernels skip table entries with bits 0 (cold experts on the CPU).
     pub fn has_moe_cold_skip(&self) -> bool {
         self.has_moe_dev() && self.api().moe_cold_skip.map_or(false, |f| unsafe { f() } == 1)
+    }
+
+    /// 12-19: the MoE kernels read two-level scales as stored (expert table group code 3).
+    pub fn has_moe_sub6(&self) -> bool {
+        self.has_moe_dev() && self.api().moe_sub6.map_or(false, |f| unsafe { f() } == 1)
+    }
+
+    /// 12-21: the MoE kernels read 5-bit codes with uneven levels (expert table format 21).
+    pub fn has_moe_uneven5(&self) -> bool {
+        self.has_moe_dev() && self.api().moe_uneven5.map_or(false, |f| unsafe { f() } == 1)
+    }
+
+    /// 12-19: smallest prompt piece (tokens) the tensor-core expert kernels take on this GPU; None: not available.
+    pub fn moe_gemm_min_t(&self) -> Option<usize> {
+        // SAFETY: live context; the call only reads the device's compute capability.
+        let n = self.api().moe_gemm.map_or(0, |f| unsafe { f(self.raw()) });
+        usize::try_from(n).ok().filter(|n| *n > 0)
     }
 
     /// Scratch bytes of [`Self::moe_b4_decode`] for t tokens, k experts each, hidden H, expert width I.

@@ -177,6 +177,9 @@ api! {
         moe_b4_scratch: "atse_cuda_moe_b4_scratch" => fn(i32, i32, i32, i32) -> i64;
         moe_tab_words: "atse_cuda_moe_tab_words" => fn() -> i32;
         moe_cold_skip: "atse_cuda_moe_cold_skip" => fn() -> i32;
+        moe_sub6: "atse_cuda_moe_sub6" => fn() -> i32;
+        moe_uneven5: "atse_cuda_moe_uneven5" => fn() -> i32;
+        moe_gemm: "atse_cuda_moe_gemm" => fn(Ctx) -> i32;
         side_h2d: "atse_cuda_side_h2d" => fn(Ctx, u64, *const c_void, u64) -> i32;
         side_join: "atse_cuda_side_join" => fn(Ctx) -> i32;
         moe_route: "atse_cuda_moe_route" => fn(Ctx, u64, u64, i32, i32, i32, i32, u64, u64, u64) -> i32;
@@ -221,6 +224,8 @@ api! {
         hyb_kvq_decode_scratch_bytes: "atse_cuda_hyb_kvq_decode_scratch_bytes" => fn(i32, i32) -> u64;
         hyb_kvq_store: "atse_cuda_hyb_kvq_store" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32) -> i32;
         hyb_kvq_attn_decode: "atse_cuda_hyb_kvq_attn_decode" => fn(Ctx, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
+        hyb_attn_prefill_ok: "atse_cuda_hyb_attn_prefill_ok" => fn(Ctx, i32, i32) -> i32;
+        hyb_attn_prefill: "atse_cuda_hyb_attn_prefill" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32, i32) -> i32;
         hyb_kvq_attn_prefill: "atse_cuda_hyb_kvq_attn_prefill" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         hyb_kvq_dequant: "atse_cuda_hyb_kvq_dequant" => fn(Ctx, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
         hyb_kvq_reopen: "atse_cuda_hyb_kvq_reopen" => fn(Ctx, u64, i32, i32, i32, i32) -> i32;

@@ -126,10 +126,20 @@ class Engine:
     # ---- continuous batching (many users on one engine; docs/SERVING_PLAN.md step 4)
     def batch_submit(self, prompt_ids: Sequence[int], max_new_tokens: int = 256, *, temperature: float = 0.0,
                      top_k: int = 0, top_p: float = 1.0, min_p: float = 0.0, presence_penalty: float = 0.0,
-                     seed: int = 0, stop: Sequence[int] | None = None) -> int:
-        """Queue a request; returns its id. Tokens arrive from `batch_step`. `stop` defaults to the EOS ids."""
+                     seed: int = 0, stop: Sequence[int] | None = None, schema: Optional[str] = None,
+                     schema_after: Optional[int] = None) -> int:
+        """Queue a request; returns its id. Tokens arrive from `batch_step`. `stop` defaults to the EOS ids. `schema`:
+        the answer is JSON that follows this JSON schema, from the first token or from token `schema_after` on."""
         return self._e.batch_submit(list(prompt_ids), max_new_tokens, temperature, top_k, top_p, min_p,
-                                    presence_penalty, seed, list(stop) if stop is not None else None)
+                                    presence_penalty, seed, list(stop) if stop is not None else None, schema, schema_after)
+
+    def set_tokenizer(self, tokenizer_json: str, stop: Sequence[int]) -> None:
+        """The model's tokenizer.json and the tokens that end an answer: needed once, before `schema` is used."""
+        self._e.set_tokenizer(tokenizer_json, list(stop))
+
+    def check_schema(self, schema: str) -> None:
+        """Raises ValueError when this JSON schema cannot be used."""
+        self._e.check_schema(schema)
 
     def batch_step(self) -> list[tuple[int, int | None, str | None]]:
         """One step for every active request: [(id, new token or None, "stop" / "length" or None)]."""
@@ -145,10 +155,12 @@ class Engine:
     def batch_active(self) -> int:
         return self._e.batch_active()
 
-    def batch_prefix_cache(self, cap: Optional[int] = None, min_len: Optional[int] = None) -> tuple:
-        """Prompt-prefix cache: states kept at most (0 = off) and the shortest shared prefix kept. Returns
+    def batch_prefix_cache(self, cap: Optional[int] = None, min_len: Optional[int] = None,
+                           turn_token: Optional[int] = None) -> tuple:
+        """Prompt-prefix cache: states kept at most (0 = off), the shortest shared prefix kept, and the token that opens
+        a chat turn (a chat's state is then kept where its next turn continues). Returns
         (cap, min_len, states kept, prompt tokens served from the cache so far)."""
-        return self._e.batch_prefix_cache(cap, min_len)
+        return self._e.batch_prefix_cache(cap, min_len, turn_token)
 
     def batch_spec(self, k: Optional[int] = None, max_users: Optional[int] = None) -> tuple:
         """A7: MTP speculative decoding in the scheduler (k drafts per user and step, 0 = off; drafting while at most

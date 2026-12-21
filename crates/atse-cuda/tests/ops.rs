@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use atse_core::DType;
-use atse_cuda::{Context, Cuda};
+use atse_cuda::{Context, Cuda, DeviceBuffer, NraSpec};
 use atse_format::QuantParams;
 use half::bf16;
 
@@ -103,6 +103,14 @@ fn gemm_bf16_matches_reference() {
                 ctx.gemv_bf16(dxf.view(), dw.view(), dy.view(), m, n, k).unwrap();
                 let y = ctx.download_f32(dy.view(), m * n).unwrap();
                 assert!(max_rel(&y, &r) < 1e-5, "gemv {m}x{n}x{k}: {}", max_rel(&y, &r));
+                // 12-19 (U0): verify steps run up to 8 rows in one launch; each row must equal its own m = 1 launch
+                for r in 0..m.min(8) {
+                    let one = ctx.alloc((n * 4) as u64).unwrap();
+                    let xr = dxf.view().slice((r * k * 4) as u64, (k * 4) as u64).unwrap();
+                    ctx.gemv_bf16(xr, dw.view(), one.view(), 1, n, k).unwrap();
+                    let o = ctx.download_f32(one.view(), n).unwrap();
+                    assert!(o.iter().zip(&y[r * n..(r + 1) * n]).all(|(a, b)| a.to_bits() == b.to_bits()), "gemv row {r} of {m}");
+                }
             }
         }
     }
@@ -279,7 +287,7 @@ fn quantized_kernels_match_cpu_quantizer() {
             let (n, k) = (96usize, 512usize);
             let w = rnd(n * k, 11, 0.05);
             let raw = atse_compression::quant::from_f32(DType::BF16, &w).unwrap();
-            let p = QuantParams { bits, symmetric: sym, group_size: group };
+            let p = QuantParams { bits, symmetric: sym, group_size: group, sub6: false, uneven: false };
             let q = atse_compression::quant::quantize(DType::BF16, &[n as u64, k as u64], &raw, p).unwrap();
             let deq_cpu = atse_compression::quant::dequantize_f32(&[n as u64, k as u64], p, &q.payload).unwrap();
             let dp = ctx.upload(&q.payload).unwrap();
@@ -389,5 +397,183 @@ fn gemm_bf16_ldc_writes_column_blocks() {
         assert!(ctx.gemm_bf16_ldc(dx.view(), dw.view(), dy.view(), m, n, k, n - 1, 0.0).is_err(), "ldc < n");
         let short = dy.view().slice(0, ((m - 1) * n * 4) as u64).unwrap();
         assert!(ctx.gemm_bf16_ldc(dx.view(), dw.view(), short, m, n, k, n, 0.0).is_err(), "y bounds");
+    }
+}
+
+/// 12-19: 5- and 6-bit experts with two-level scales read as stored (table group code 3) give the same bits as with the scales
+/// expanded to one f16 per group of 32 (code 2): decode (t = 1), verify (4) and tiled prompt steps (64).
+#[test]
+fn moe_two_level_scales_match_expanded() {
+    let half = |v: f32| half::f16::from_f32(v);
+    for (_, ctx) in devices() {
+        if !ctx.has_moe_sub6() {
+            eprintln!("skipped: the CUDA library has no two-level scales");
+            continue;
+        }
+        let (h, i, ne, k) = (256usize, 512usize, 4usize, 3usize);
+        let mut s = 12345u64;
+        let mut r = move || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
+        let (mut keep, mut two, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        for e in 0..ne {
+            let (bgu, bd) = [(5usize, 5usize), (6, 6), (5, 6), (6, 5)][e % 4];   // gate / up and down widths
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for (n, c, bits) in [(i, h, bgu), (i, h, bgu), (h, i, bd)] {
+                let codes: Vec<u8> = (0..n * c * bits / 8).map(|_| r() as u8).collect();
+                let g = n * c / 32;
+                let sc: Vec<u32> = (0..g).map(|_| r() % 64).collect();
+                let sup: Vec<half::f16> = (0..n * c / 256).map(|_| half(1e-4 + (r() % 1000) as f32 * 3e-6)).collect();
+                let mut packed: Vec<u8> = sc.chunks_exact(4)
+                    .flat_map(|q| (q[0] | q[1] << 6 | q[2] << 12 | q[3] << 18).to_le_bytes()[..3].to_vec()).collect();
+                packed.extend(sup.iter().flat_map(|v| v.to_le_bytes()));
+                let exp: Vec<u8> = (0..g).flat_map(|j| half(sc[j] as f32 * sup[j / 8].to_f32()).to_le_bytes()).collect();
+                let (dc, dp, de) = (ctx.upload(&codes).unwrap(), ctx.upload(&packed).unwrap(), ctx.upload(&exp).unwrap());
+                a.extend([dc.view().ptr(), dp.view().ptr()]);
+                b.extend([dc.view().ptr(), de.view().ptr()]);
+                keep.push((dc, dp, de));
+            }
+            let fmt = (bgu | bd << 8) as u64;
+            a.push(fmt | 3 << 16 | 3 << 24);
+            b.push(fmt | 2 << 16 | 2 << 24);
+            two.extend(a);
+            plain.extend(b);
+        }
+        let up = |t: &[u64]| ctx.upload(&t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let (two, plain) = (up(&two), up(&plain));
+        for t in [1usize, 4, 64] {
+            let x = ctx.upload_f32(&rnd(t * h, 7, 1.0)).unwrap();
+            let idx: Vec<u8> = (0..t * k).flat_map(|j| (((j / k + j % k) % ne) as i32).to_le_bytes()).collect();
+            let idx = ctx.upload(&idx).unwrap();
+            let w = ctx.upload_f32(&vec![1.0 / k as f32; t * k]).unwrap();
+            let scr = ctx.alloc(ctx.moe_b4_scratch(t, k, h, i).unwrap()).unwrap();
+            let run = |tab: &DeviceBuffer| {
+                let out = ctx.alloc((t * h * 4) as u64).unwrap();
+                let spec = NraSpec { kind: 2, bits: 4, group: 128 };
+                ctx.moe_b4_decode(x.view(), tab.view(), idx.view(), w.view(), t, k, h, i, spec, scr.view(), None, None, out.view()).unwrap();
+                ctx.download_f32(out.view(), t * h).unwrap()
+            };
+            let (a, b) = (run(&two), run(&plain));
+            assert!(a.iter().any(|v| *v != 0.0) && a.iter().all(|v| v.is_finite()), "t {t}: empty output");
+            assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "t {t}: layouts differ");
+        }
+    }
+}
+
+/// 12-19: a long prompt chunk (the 32 x 32 expert kernels, t >= 128) gives what the same tokens give one at a time (the
+/// per-slot decode kernels), for 3-, 4-, 5-, 6-bit and bf16 experts mixed in one table.
+#[test]
+fn moe_prompt_chunk_matches_single_tokens() {
+    for (_, ctx) in devices() {
+        let (h, i, k) = (256usize, 512usize, 3usize);
+        let fmts: [(usize, usize); 7] = [(5, 5), (6, 6), (4, 4), (5, 6), (3, 3), (16, 16), (4, 5)];
+        let mut s = 99u64;
+        let mut r = move || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
+        let (mut keep, mut tab) = (Vec::new(), Vec::<u64>::new());
+        for (bgu, bd) in fmts {
+            for (n, c, bits) in [(i, h, bgu), (i, h, bgu), (h, i, bd)] {
+                let f32s = |v: Vec<f32>| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                let (codes, aux): (Vec<u8>, Vec<u8>) = match bits {
+                    16 => ((0..n * c).flat_map(|_| half::bf16::from_f32((r() % 2001) as f32 * 1e-5 - 0.01).to_le_bytes()).collect(),
+                           vec![0u8; 16]),
+                    5 | 6 => ((0..n * c * bits / 8).map(|_| r() as u8).collect(),
+                              (0..n * c / 128).flat_map(|_| half::f16::from_f32(1e-4 + (r() % 1000) as f32 * 1e-6).to_le_bytes()).collect()),
+                    _ => {
+                        let mods = n * ((c / 128) * 4).div_ceil(32) * 4;
+                        let nlev = 1usize << bits;
+                        let mut a: Vec<f32> = (0..n + c).map(|_| 0.05 + (r() % 1000) as f32 * 5e-5).collect();
+                        a.extend((0..nlev).map(|q| q as f32 - (nlev as f32 - 1.0) / 2.0));
+                        a.extend((0..16).map(|q| 0.5 + q as f32 / 16.0));
+                        ((0..n * c * bits / 8 + mods).map(|_| r() as u8).collect(), f32s(a))
+                    }
+                };
+                let (dc, da) = (ctx.upload(&codes).unwrap(), ctx.upload(&aux).unwrap());
+                tab.extend([dc.view().ptr(), da.view().ptr()]);
+                keep.push((dc, da));
+            }
+            tab.push((bgu | bd << 8) as u64);
+        }
+        let tab = ctx.upload(&tab.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let spec = || NraSpec { kind: 2, bits: 4, group: 128 };
+        // 331 tokens: full, partial and single-slot tiles; 128: the threshold
+        for t in [128usize, 331] {
+            let xs = rnd(t * h, 11, 1.0);
+            let ids: Vec<i32> = (0..t * k).map(|j| { let (a, q) = (j / k, j % k);
+                if a == 0 { q as i32 } else { (if q == 0 { a * a % 3 } else if q == 1 { 3 + a % 2 } else { 5 + (a % 9 == 0) as usize }) as i32 } }).collect();
+            let wt: Vec<f32> = (0..t * k).map(|j| 0.1 + (j % 7) as f32 * 0.1).collect();
+            let run = |x: &[f32], id: &[i32], w: &[f32]| {
+                let t = id.len() / k;
+                let x = ctx.upload_f32(x).unwrap();
+                let id = ctx.upload(&id.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                let w = ctx.upload_f32(w).unwrap();
+                let scr = ctx.alloc(ctx.moe_b4_scratch(t, k, h, i).unwrap()).unwrap();
+                let out = ctx.alloc((t * h * 4) as u64).unwrap();
+                ctx.moe_b4_decode(x.view(), tab.view(), id.view(), w.view(), t, k, h, i, spec(), scr.view(), None, None, out.view()).unwrap();
+                ctx.download_f32(out.view(), t * h).unwrap()
+            };
+            let all = run(&xs, &ids, &wt);
+            for a in 0..t {
+                let one = run(&xs[a * h..(a + 1) * h], &ids[a * k..(a + 1) * k], &wt[a * k..(a + 1) * k]);
+                let m = one.iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert!(m > 0.0 && m.is_finite(), "t {t} token {a}: empty");
+                // silu_mul + int8 re-quantization between the two products: a rounding step of one code can differ
+                let e = one.iter().zip(&all[a * h..]).fold(0f32, |e, (p, q)| e.max((p - q).abs()));
+                assert!(e <= 2e-3 * m, "t {t} token {a}: max difference {e} of {m}");
+            }
+        }
+        drop(keep);
+    }
+}
+
+/// 12-21: experts with uneven 5-bit levels (table format 21) give what the same weights give as bf16 experts (format 16), in every
+/// path: decode (t = 1), verify (4), tiled (64) and tensor-core (331) steps. Scales are powers of two, so bf16 holds the weights exactly.
+#[test]
+fn moe_uneven_levels_match_bf16() {
+    use atse_format::QuantParams;
+    for (_, ctx) in devices() {
+        if !ctx.has_moe_uneven5() {
+            eprintln!("skipped: the CUDA library has no uneven levels");
+            continue;
+        }
+        let (h, i, ne, k) = (256usize, 512usize, 4usize, 3usize);
+        let mut s = 4242u64;
+        let mut r = move || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
+        let (mut keep, mut a, mut b) = (Vec::new(), Vec::<u64>::new(), Vec::<u64>::new());
+        for _ in 0..ne {
+            for (n, c) in [(i, h), (i, h), (h, i)] {
+                let codes: Vec<u8> = (0..n * c / 8 * 5).map(|_| r() as u8).collect();
+                let sc: Vec<u8> = (0..n * c / 32).flat_map(|_| half::f16::from_f32(1.0 / (1u32 << (9 + r() % 4)) as f32).to_le_bytes()).collect();
+                let p = QuantParams { bits: 5, symmetric: true, group_size: 32, sub6: false, uneven: true };
+                let w = atse_compression::quant::dequantize_f32(&[n as u64, c as u64], p, &[codes.clone(), sc.clone()].concat()).unwrap();
+                assert_eq!(w, round_bf16(&w), "the weights are exact in bf16");
+                let (dc, ds, dw) = (ctx.upload(&codes).unwrap(), ctx.upload(&sc).unwrap(), ctx.upload(&to_bf16_bytes(&w)).unwrap());
+                a.extend([dc.view().ptr(), ds.view().ptr()]);
+                b.extend([dw.view().ptr(), dw.view().ptr()]);
+                keep.push((dc, ds, dw));
+            }
+            a.push(21 | 2 << 16 | 2 << 24);
+            b.push(16);
+        }
+        let up = |t: &[u64]| ctx.upload(&t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let (a, b) = (up(&a), up(&b));
+        for t in [1usize, 4, 64, 331] {
+            let x = ctx.upload_f32(&rnd(t * h, 7, 1.0)).unwrap();
+            let idx: Vec<u8> = (0..t * k).flat_map(|j| (((j / k + j % k) % ne) as i32).to_le_bytes()).collect();
+            let idx = ctx.upload(&idx).unwrap();
+            let w = ctx.upload_f32(&vec![1.0 / k as f32; t * k]).unwrap();
+            let scr = ctx.alloc(ctx.moe_b4_scratch(t, k, h, i).unwrap()).unwrap();
+            let run = |tab: &DeviceBuffer| {
+                let out = ctx.alloc((t * h * 4) as u64).unwrap();
+                let spec = NraSpec { kind: 2, bits: 4, group: 128 };
+                ctx.moe_b4_decode(x.view(), tab.view(), idx.view(), w.view(), t, k, h, i, spec, scr.view(), None, None, out.view()).unwrap();
+                ctx.download_f32(out.view(), t * h).unwrap()
+            };
+            let (p, q) = (run(&a), run(&b));
+            for tok in 0..t {
+                let (p, q) = (&p[tok * h..(tok + 1) * h], &q[tok * h..(tok + 1) * h]);
+                let m = q.iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert!(m > 0.0 && m.is_finite(), "t {t}: empty output");
+                let e = p.iter().zip(q).fold(0f32, |e, (p, q)| e.max((p - q).abs()));
+                assert!(e <= 2e-3 * m, "t {t} token {tok}: max difference {e} of {m}");
+            }
+        }
     }
 }

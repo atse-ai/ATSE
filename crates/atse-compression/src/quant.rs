@@ -224,6 +224,10 @@ pub fn quantize(dtype: DType, shape: &[u64], raw: &[u8], params: QuantParams) ->
 
 /// Reconstruct f32 values from a quantized payload.
 pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Result<Vec<f32>> {
+    if params.sub6 {
+        let p = params.expand_sub6(shape, payload).map_err(|e| CompressionError::Corrupt { codec: "quant", detail: e.to_string() })?;
+        return dequantize_f32(shape, params.plain(), &p);
+    }
     let layout = params.layout(shape).map_err(|e| CompressionError::Quantize(e.to_string()))?;
     if payload.len() as u64 != layout.total {
         return Err(CompressionError::Corrupt { codec: "quant", detail: format!("payload {} bytes, expected {}", payload.len(), layout.total) });
@@ -247,6 +251,14 @@ pub fn dequantize_f32(shape: &[u64], params: QuantParams, payload: &[u8]) -> Res
                     let qrow = &q[r * q_row..(r + 1) * q_row];
                     for gi in 0..gpr {
                         let s = read_f16(sbytes, r * gpr + gi);
+                        if params.uneven {   // 12-21: sign + index of a level (atse_format::UNEVEN5)
+                            for j in gi * g..(gi + 1) * g {
+                                let (b, i) = (&qrow[(j / 32) * 20..(j / 32) * 20 + 20], j % 32);
+                                let v = f32::from(atse_format::UNEVEN5[usize::from((b[i / 2] >> (4 * (i % 2))) & 15)]) * s;
+                                orow[j] = if (b[16 + i / 8] >> (i % 8)) & 1 == 1 { -v } else { v };
+                            }
+                            continue;
+                        }
                         let m = if sym { 0.0 } else { read_f16(mbytes, r * gpr + gi) };
                         for j in gi * g..(gi + 1) * g {
                             let c = match bits {
@@ -313,7 +325,7 @@ mod tests {
         let orig = to_f32(DType::BF16, &raw).unwrap();
         let mut errs = vec![];
         for (bits, sym, g) in [(8, true, 0), (8, true, 64), (4, false, 64), (4, true, 64), (4, false, 0), (6, true, 64)] {
-            let p = QuantParams { bits, symmetric: sym, group_size: g };
+            let p = QuantParams { bits, symmetric: sym, group_size: g, sub6: false, uneven: false };
             let qz = quantize(DType::BF16, &shape, &raw, p).unwrap();
             assert_eq!(qz.payload.len() as u64, qz.layout.total);
             let back = dequantize_f32(&shape, p, &qz.payload).unwrap();
@@ -337,7 +349,7 @@ mod tests {
     fn int8_symmetric_is_exact_on_representable_values() {
         let shape = [2u64, 4];
         let w = [127.0f32, -127.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let p = QuantParams { bits: 8, symmetric: true, group_size: 4 };
+        let p = QuantParams { bits: 8, symmetric: true, group_size: 4, sub6: false, uneven: false };
         let qz = quantize(DType::F32, &shape, &from_f32(DType::F32, &w).unwrap(), p).unwrap();
         assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap(), w);
         assert_eq!(qz.error.mse, 0.0);
@@ -349,7 +361,7 @@ mod tests {
         // Q3 (2026-12-15): every code 0..31 at every position of a 32-block reconstructs exactly
         let shape = [1u64, 128];
         let w: Vec<f32> = (0..128).map(|i| ((i * 7 + i / 32) % 31) as f32 - 15.0).collect();
-        let p = QuantParams { bits: 5, symmetric: true, group_size: 128 };
+        let p = QuantParams { bits: 5, symmetric: true, group_size: 128, sub6: false, uneven: false };
         let qz = quantize(DType::F32, &shape, &from_f32(DType::F32, &w).unwrap(), p).unwrap();
         assert_eq!(qz.payload.len(), 128 * 5 / 8 + 2);
         assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap(), w);
@@ -357,20 +369,20 @@ mod tests {
         let shape = [64u64, 256];
         let raw = bf16_bytes(&weights(64 * 256, 3));
         let rel = |bits| {
-            let p = QuantParams { bits, symmetric: true, group_size: 128 };
+            let p = QuantParams { bits, symmetric: true, group_size: 128, sub6: false, uneven: false };
             let qz = quantize(DType::BF16, &shape, &raw, p).unwrap();
             assert_eq!(dequantize_f32(&shape, p, &qz.payload).unwrap().len(), 64 * 256);
             qz.error.rel_l2
         };
         let (r4, r5, r6) = (rel(4), rel(5), rel(6));
         assert!(r6 < r5 && r5 < r4, "{r4} {r5} {r6}");
-        assert!(QuantParams { bits: 5, symmetric: true, group_size: 16 }.layout(&[1, 64]).is_err());
-        assert!(QuantParams { bits: 5, symmetric: false, group_size: 32 }.layout(&[1, 64]).is_err());
+        assert!(QuantParams { bits: 5, symmetric: true, group_size: 16, sub6: false, uneven: false }.layout(&[1, 64]).is_err());
+        assert!(QuantParams { bits: 5, symmetric: false, group_size: 32, sub6: false, uneven: false }.layout(&[1, 64]).is_err());
     }
 
     #[test]
     fn rejects_bad_inputs() {
-        let p = QuantParams { bits: 4, symmetric: false, group_size: 32 };
+        let p = QuantParams { bits: 4, symmetric: false, group_size: 32, sub6: false, uneven: false };
         assert!(quantize(DType::F32, &[4, 30], &vec![0u8; 480], p).is_err(), "indivisible");
         assert!(quantize(DType::I32, &[1, 32], &[0u8; 128], p).is_err(), "int dtype");
         let nan = from_f32(DType::F32, &[f32::NAN; 32]).unwrap();

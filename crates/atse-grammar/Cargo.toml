@@ -1,0 +1,12 @@
+[package]
+name = "atse-grammar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Answers that must follow a JSON schema: which tokens may come next (llguidance)."
+
+[dependencies]
+atse-runtime.workspace = true
+serde_json.workspace = true
+llguidance = { version = "1.11", default-features = false }
+toktrie = "1.11"

@@ -171,6 +171,12 @@ impl File {
             q.set_item("bits", p.bits)?;
             q.set_item("symmetric", p.symmetric)?;
             q.set_item("group_size", p.group_size)?;
+            if p.sub6 {
+                q.set_item("sub6", true)?;
+            }
+            if p.uneven {
+                q.set_item("uneven", true)?;
+            }
             if let Ok(l) = p.layout(&t.shape) {
                 q.set_item("bits_per_element", l.bits_per_element())?;
             }
@@ -423,11 +429,11 @@ impl Writer {
     }
 
     /// Add a group-quantized tensor (lossy; FORMAT_SPEC §4.5.2). `payload` =
-    /// codes, f16 scales, f16 mins (asymmetric only).
-    #[pyo3(signature = (name, dtype, shape, bits, symmetric, group, payload))]
+    /// codes, f16 scales, f16 mins (asymmetric only). `sub6`: two-level scales (6-bit codes, one f16 per 256 elements).
+    #[pyo3(signature = (name, dtype, shape, bits, symmetric, group, payload, sub6=false, uneven=false))]
     #[allow(clippy::too_many_arguments)]
     fn add_quant_tensor(&self, py: Python<'_>, name: &str, dtype: &str, shape: Vec<u64>, bits: u8, symmetric: bool,
-                        group: u32, payload: &Bound<'_, PyAny>) -> PyResult<()> {
+                        group: u32, payload: &Bound<'_, PyAny>, sub6: bool, uneven: bool) -> PyResult<()> {
         let dt = DType::from_name(dtype).ok_or_else(|| PyValueError::new_err(format!("unknown dtype '{dtype}'")))?;
         let buf = PyBuffer::<u8>::get(payload)?;
         if !buf.is_c_contiguous() {
@@ -435,7 +441,7 @@ impl Writer {
         }
         // SAFETY: as in add_tensor: contiguous u8 buffer kept alive by `buf`, read only.
         let bytes = unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) };
-        let params = atse_format::QuantParams { bits, symmetric, group_size: group };
+        let params = atse_format::QuantParams { bits, symmetric, group_size: group, sub6, uneven };
         let mut guard = self.inner.lock().map_err(|_| PyRuntimeError::new_err("writer lock poisoned"))?;
         let w = guard.as_mut().ok_or_else(|| AtseError::new_err("writer already finished"))?;
         py.detach(|| w.add_quantized_tensor(name, dt, &shape, params, bytes)).map_err(to_py)
@@ -593,6 +599,16 @@ struct Engine {
     inner: Mutex<atse_runtime::Engine>,
     /// Continuous-batching scheduler (batch_submit / batch_step); locked before `inner`, never the other way round.
     sched: Mutex<atse_runtime::Scheduler>,
+    /// 12-20: the model's vocabulary for answers that must follow a JSON schema (set_tokenizer)
+    grammars: Mutex<Option<atse_grammar::Grammars>>,
+}
+
+impl Engine {
+    fn schema(&self, schema: &str) -> PyResult<Box<dyn atse_runtime::TokenConstraint>> {
+        let g = self.grammars.lock().map_err(|_| AtseError::new_err("grammar lock poisoned"))?;
+        let g = g.as_ref().ok_or_else(|| PyValueError::new_err("a schema needs the tokenizer: call set_tokenizer first"))?;
+        Ok(Box::new(g.schema(schema).map_err(|e| PyValueError::new_err(format!("JSON schema: {e}")))?))
+    }
 }
 
 #[pymethods]
@@ -651,7 +667,7 @@ impl Engine {
         };
         let e = py.detach(|| atse_runtime::Engine::load(&path, opts)).map_err(runtime_err)?;
         let chunk = e.prefill_chunk();
-        Ok(Engine { inner: Mutex::new(e), sched: Mutex::new(atse_runtime::Scheduler::new(chunk, atse_runtime::MAX_BATCH)) })
+        Ok(Engine { inner: Mutex::new(e), grammars: Mutex::new(None), sched: Mutex::new(atse_runtime::Scheduler::new(chunk, atse_runtime::MAX_BATCH)) })
     }
 
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -823,14 +839,30 @@ impl Engine {
         })
     }
 
+    /// 12-20: the model's tokenizer.json and the tokens that end an answer, needed for `schema`.
+    fn set_tokenizer(&self, py: Python<'_>, tokenizer_json: String, stop: Vec<u32>) -> PyResult<()> {
+        let vocab = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?.vocab();
+        let g = py.detach(|| atse_grammar::Grammars::new(&tokenizer_json, vocab, &stop)).map_err(PyValueError::new_err)?;
+        *self.grammars.lock().map_err(|_| AtseError::new_err("grammar lock poisoned"))? = Some(g);
+        Ok(())
+    }
+
+    /// 12-20: raises ValueError when `schema` (JSON text) cannot be used.
+    fn check_schema(&self, py: Python<'_>, schema: String) -> PyResult<()> {
+        py.detach(|| self.schema(&schema).map(|_| ()))
+    }
+
     /// Multi-user step 4 (2026-12-12): queue a request for continuous batching; returns its id. Generation runs in
     /// `batch_step`. `stop`: token ids that end the reply (default: the model's EOS ids). temperature <= 0 is greedy.
+    /// `schema` (12-20): the answer is JSON that follows it; from token `schema_after` on (the end of the thinking), if given.
     #[pyo3(signature = (prompt, max_new = 256, temperature = 0.0, top_k = 0, top_p = 1.0, min_p = 0.0,
-                        presence_penalty = 0.0, seed = 0, stop = None))]
+                        presence_penalty = 0.0, seed = 0, stop = None, schema = None, schema_after = None))]
     #[allow(clippy::too_many_arguments)]
     fn batch_submit(&self, py: Python<'_>, prompt: Vec<u32>, max_new: usize, temperature: f32, top_k: usize, top_p: f32,
-                    min_p: f32, presence_penalty: f32, seed: u64, stop: Option<Vec<u32>>) -> PyResult<u64> {
+                    min_p: f32, presence_penalty: f32, seed: u64, stop: Option<Vec<u32>>, schema: Option<String>,
+                    schema_after: Option<u32>) -> PyResult<u64> {
         py.detach(|| {
+            let con = schema.map(|s| self.schema(&s)).transpose()?;
             let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
             let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
             let params = atse_runtime::GenParams {
@@ -839,7 +871,11 @@ impl Engine {
                 stop: stop.unwrap_or_else(|| e.config.eos_token_ids.clone()),
                 anti_loop: e.anti_loop().clone(),
             };
-            sc.submit(&e, prompt, params).map_err(runtime_err)
+            let id = sc.submit(&e, prompt, params).map_err(runtime_err)?;
+            if let Some(c) = con {
+                sc.constrain(id, c, schema_after);
+            }
+            Ok(id)
         })
     }
 
@@ -884,7 +920,7 @@ impl Engine {
             sc.prefill_budget = b.max(1);
         }
         if let Some(m) = max_batch {
-            sc.max_batch = m.clamp(1, atse_runtime::MAX_BATCH);
+            sc.max_batch = m.clamp(1, atse_runtime::MAX_USERS);
         }
         Ok((sc.prefill_budget, sc.max_batch))
     }
@@ -911,10 +947,15 @@ impl Engine {
     }
 
     /// Prompt-prefix cache of the scheduler: states kept at most (0 = off) and the shortest shared prefix kept.
+    /// `turn_token` (12-20): the token that opens a chat turn; a chat's state is then kept where its next turn continues.
     /// Returns (cap, min_len, states kept now, prompt tokens served from the cache so far).
-    #[pyo3(signature = (cap = None, min_len = None))]
-    fn batch_prefix_cache(&self, cap: Option<usize>, min_len: Option<usize>) -> PyResult<(usize, usize, usize, u64)> {
+    #[pyo3(signature = (cap = None, min_len = None, turn_token = None))]
+    fn batch_prefix_cache(&self, cap: Option<usize>, min_len: Option<usize>, turn_token: Option<u32>)
+                          -> PyResult<(usize, usize, usize, u64)> {
         let mut sc = self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?;
+        if turn_token.is_some() {
+            sc.turn_token = turn_token;
+        }
         if let Some(c) = cap {
             sc.prefix_cap = c;
             if c == 0 {
@@ -932,6 +973,22 @@ impl Engine {
     fn trim_memory(&self) -> PyResult<()> {
         let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
         e.context().pool_trim().map_err(|x| AtseError::new_err(x.to_string()))
+    }
+
+    /// 12-20: lend VRAM that no user's cache needs to more experts of a split MoE model (on), or take it back (off).
+    /// `single`: one request at a time (all but ~192 MiB of the free VRAM may be lent; handed back when it runs low).
+    /// Returns (experts lent a place, bytes).
+    /// `on` = None: only report.
+    #[pyo3(signature = (on = None, single = false))]
+    fn moe_loans(&self, on: Option<bool>, single: bool) -> PyResult<(usize, u64)> {
+        let e = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?;
+        let Some(on) = on else { return Ok(e.moe_loans_now()) };
+        e.moe_loans_set(on, single).map_err(|x| AtseError::new_err(x.to_string()))
+    }
+
+    /// 12-20: tokens routed so far per (MoE layer, expert), layer by layer ([] when usage is not recorded).
+    fn moe_use_counts(&self) -> PyResult<Vec<u64>> {
+        Ok(self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?.moe_use_counts())
     }
 
     /// Drop every state of the prompt-prefix cache.
@@ -992,20 +1049,25 @@ impl Engine {
                         presence_penalty = 0.0, seed = 0, stop = None, think_end = None, think_budget = None,
                         think_force = None, think_start = None, think_open = false, on_token = None,
                         speculative = None, history = None, ngram_max = 3, ngram_min = 1, drafter = "ngram",
-                        async_callback = false))]
+                        async_callback = false, schema = None, schema_after = None))]
     #[allow(clippy::too_many_arguments)]
     fn continue_generate<'py>(&self, py: Python<'py>, keep: usize, tokens: Vec<u32>, max_new_tokens: usize,
                               temperature: f32, top_k: usize, top_p: f32, min_p: f32, presence_penalty: f32, seed: u64,
                               stop: Option<Vec<u32>>, think_end: Option<u32>, think_budget: Option<usize>,
                               think_force: Option<Vec<u32>>, think_start: Option<u32>, think_open: bool,
                               on_token: Option<Py<PyAny>>, speculative: Option<usize>, history: Option<Vec<u32>>,
-                              ngram_max: usize, ngram_min: usize, drafter: &str, async_callback: bool)
+                              ngram_max: usize, ngram_min: usize, drafter: &str, async_callback: bool,
+                              schema: Option<String>, schema_after: Option<u32>)
                               -> PyResult<(Vec<u32>, Bound<'py, PyDict>)> {
         let use_mtp = match drafter {
             "ngram" => false,
             "mtp" => true,
             other => return Err(PyValueError::new_err(format!("drafter {other:?}: ngram or mtp"))),
         };
+        if schema.is_some() && speculative.is_some() {
+            return Err(PyValueError::new_err("a schema cannot be combined with speculative decoding"));
+        }
+        let mut con = schema.map(|s| self.schema(&s)).transpose()?;
         let sampling = atse_runtime::Sampling::Nucleus { temperature, top_k, top_p, min_p, presence_penalty, seed };
         let stop = stop.unwrap_or_default();
         let think = think_end.map(|end| atse_runtime::ThinkBudget {
@@ -1033,6 +1095,9 @@ impl Engine {
         };
         let res = py.detach(|| {
             let mut e = self.inner.lock().map_err(|_| atse_runtime::RuntimeError::Input("engine lock poisoned".into()))?;
+            if let Some(c) = con.take() {
+                e.constrain_next(c, schema_after);
+            }
             match (&on_token, async_callback) {
                 // T2 (2026-12-16): the engine never waits for the GIL. Tokens go through a channel to a dispatcher
                 // thread that calls Python; a false return (or an exception) stops generation at the engine's next

@@ -28,7 +28,7 @@ fn q6_dequant_and_gemv_match_cpu() {
     let (n, k, g) = (96usize, 512usize, 128usize);
     let w = rnd(n * k, 3);
     let raw: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let p = QuantParams { bits: 6, symmetric: true, group_size: g as u32 };
+    let p = QuantParams { bits: 6, symmetric: true, group_size: g as u32, sub6: false, uneven: false };
     let q = quantize(DType::F32, &[n as u64, k as u64], &raw, p).unwrap();
     let cpu = dequantize_f32(&[n as u64, k as u64], p, &q.payload).unwrap();
     let rel_w: f32 = {

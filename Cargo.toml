@@ -12,12 +12,13 @@ members = [
     "crates/atse-nra",
     "crates/atse-runtime",
     "crates/atse-optimizer",
+    "crates/atse-grammar",
     "crates/atse-python",
     "crates/atse-launcher",
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -34,6 +35,7 @@ atse-runtime = { path = "crates/atse-runtime" }
 atse-optimizer = { path = "crates/atse-optimizer" }
 atse-nf = { path = "crates/atse-nf" }
 atse-nra = { path = "crates/atse-nra" }
+atse-grammar = { path = "crates/atse-grammar" }
 zstd = "0.13"
 lz4_flex = "0.11"
 half = "2"

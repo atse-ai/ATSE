@@ -118,8 +118,8 @@ fn hyb_linear_attention_matches_cpu_reference() {
         let state = ctx.upload_f32(&vec![0f32; nv * dv * 128]).unwrap();
         let mut cpu_conv = vec![0f32; 3 * c];
         let mut cpu_s = vec![0f32; nv * 128 * dv];
-        // chunks of 7, 1, 1, 20 tokens: prefill, two decode steps, a second prefill
-        for (ci, &t) in [7usize, 1, 1, 20].iter().enumerate() {
+        // chunks of 7, 1, 1, 20 tokens: prefill, two decode steps, a second prefill; 100 and 64: the prompt kernel (12-20)
+        for (ci, &t) in [7usize, 1, 1, 20, 100, 64, 1].iter().enumerate() {
             let x = rnd(t * c, 100 + ci as u32, 1.0);
             let ab = rnd(t * 2 * nv, 200 + ci as u32, 2.0);
             let z = rnd(t * vd, 300 + ci as u32, 2.0);
@@ -236,7 +236,7 @@ fn embed_quant_matches_reference_dequantization() {
     for dev in 0..cuda.device_count().unwrap() {
         let ctx = cuda.context(dev).unwrap();
         for (bits, sym) in [(4u8, false), (4, true), (8, true)] {
-            let p = QuantParams { bits, symmetric: sym, group_size: 128 };
+            let p = QuantParams { bits, symmetric: sym, group_size: 128, sub6: false, uneven: false };
             let q = atse_compression::quant::quantize(DType::BF16, &[vocab as u64, hidden as u64], &raw, p).unwrap();
             let deq = atse_compression::quant::dequantize_f32(&[vocab as u64, hidden as u64], p, &q.payload).unwrap();
             let pb = ctx.upload(&q.payload).unwrap();
@@ -267,7 +267,7 @@ fn q8_i4_gemv_matches_float_product() {
     for dev in 0..cuda.device_count().unwrap() {
         let ctx = cuda.context(dev).unwrap();
         for (sym, group) in [(false, 128usize), (true, 128), (false, 96)] {
-            let p = QuantParams { bits: 4, symmetric: sym, group_size: group as u32 };
+            let p = QuantParams { bits: 4, symmetric: sym, group_size: group as u32, sub6: false, uneven: false };
             let q = atse_compression::quant::quantize(DType::BF16, &[n as u64, k as u64], &raw, p).unwrap();
             let deq = atse_compression::quant::dequantize_f32(&[n as u64, k as u64], p, &q.payload).unwrap();
             let want: Vec<f32> = (0..n).map(|r| (0..k).map(|j| deq[r * k + j] as f64 * x[j] as f64).sum::<f64>() as f32).collect();
@@ -318,6 +318,47 @@ fn hyb_attn_decode_matches_generic_attention() {
                 let e = max_rel(&got, &want);
                 eprintln!("dev {dev} heads {heads}/{kvh} position {p}: max error / max |value| = {e:.2e}");
                 assert!(e < 1e-4, "heads {heads} p {p}: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hyb_attn_prefill_matches_generic_attention() {
+    let Ok(cuda) = Cuda::load() else {
+        eprintln!("SKIP: ATSE CUDA backend not built");
+        return;
+    };
+    let (d, mt) = (256usize, 1024usize);
+    for dev in 0..cuda.device_count().unwrap() {
+        let ctx = cuda.context(dev).unwrap();
+        for (heads, kvh) in [(16usize, 2usize), (16, 4), (4, 2), (2, 2)] {
+            if !ctx.has_hyb_attn_prefill(heads, kvh) {
+                eprintln!("dev {dev}: no hyb_attn_prefill for {heads} / {kvh}");
+                continue;
+            }
+            // positions past the chunk hold NaN: they must not reach the output
+            for (t, p0) in [(16usize, 0usize), (37, 0), (100, 29), (300, 211), (512, 512)] {
+                let n = p0 + t;
+                let half = |seed: u32, amp: f32| -> Vec<u8> {
+                    let x = rnd(kvh * mt * d, seed, amp);
+                    x.iter().enumerate().flat_map(|(i, &v)| {
+                        half::f16::from_f32(if i / d % mt < n { v } else { f32::NAN }).to_le_bytes()
+                    }).collect()
+                };
+                let (kc, vc) = (ctx.upload(&half(3, 1.5)).unwrap(), ctx.upload(&half(4, 1.0)).unwrap());
+                let q = ctx.upload_f32(&rnd(t * heads * d, 5, 1.5)).unwrap();
+                let pos: Vec<i32> = (p0 as i32..n as i32).collect();
+                let pb = ctx.upload_i32(&pos).unwrap();
+                let (o1, o2) = (ctx.alloc((t * heads * d * 4) as u64).unwrap(), ctx.alloc((t * heads * d * 4) as u64).unwrap());
+                let scr = ctx.alloc(atse_cuda::Context::attention_scratch_bytes(t, heads, d, n)).unwrap();
+                ctx.attention(q.view(), kc.view(), vc.view(), pb.view(), o1.view(), scr.view(), t, heads, kvh, d, mt, &pos,
+                              None, true).unwrap();
+                ctx.hyb_attn_prefill(q.view(), kc.view(), vc.view(), pb.view(), o2.view(), t, heads, kvh, mt, &pos).unwrap();
+                let (a, b) = (ctx.download_f32(o1.view(), t * heads * d).unwrap(), ctx.download_f32(o2.view(), t * heads * d).unwrap());
+                let e = max_rel(&b, &a);
+                eprintln!("dev {dev} heads {heads} / {kvh} t {t} p0 {p0}: {e:.2e}");
+                assert!(b.iter().all(|x| x.is_finite()) && e < 5e-3, "heads {heads} / {kvh} t {t} p0 {p0}: {e}");
             }
         }
     }

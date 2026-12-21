@@ -9,6 +9,7 @@
 //! Activations are stored per 32-block in the order the AVX2 code decoder produces (`perm`), so a block needs no
 //! shuffle of the codes: b3 = four 8-code windows shifted per 32-bit lane and packed, b4 = low / high nibbles.
 
+use atse_format::UNEVEN5;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -39,6 +40,9 @@ impl<T: Copy> HBuf<T> {
     unsafe fn pin_to(&mut self, dst: *mut u8) {
         let n = self.len();
         unsafe { std::ptr::copy_nonoverlapping(self.as_ptr(), dst.cast::<T>(), n) };
+        if let HBuf::Own(v) = self {
+            release_resident(v.as_ptr().cast());
+        }
         *self = HBuf::Pin(dst.cast::<T>(), n);
     }
 }
@@ -206,6 +210,7 @@ impl HostExpert {
                         // codes without the host padding (the slot's next part is readable)
                         let mut c = HBuf::Own(x.codes[..a].to_vec());
                         c.pin_to(p);
+                        release_resident(x.codes.as_ptr().cast());
                         x.codes = c;
                         x.scales16.pin_to(p.add(al(a)));
                     }
@@ -265,7 +270,7 @@ impl HostMat {
     }
 
     pub fn dev_bits(&self) -> u8 {
-        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => m.bits, HostMat::Bf16(_) => 16 }
+        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => if m.uneven { crate::engine::MOE_FMT_Q5U } else { m.bits }, HostMat::Bf16(_) => 16 }
     }
 
     /// X5c: the two device parts' bytes (see dev_parts).
@@ -364,6 +369,7 @@ impl HostBf16 {
 /// Symmetric 6-bit matrix, groups of 128 (FORMAT_SPEC 4.5.2: codes q + 32 packed 4 per 3 bytes little-endian, code e
 /// of a 16-code unit at bit 6e; then f16 scales [n][k / 128]). Q3 (2026-12-15): or 5-bit (bits = 5: per 32-block
 /// 16 bytes of low nibbles, codes j and j + 16 in byte j, then a little-endian u32 of high bits; codes q + 16).
+/// 12-21: or 5-bit with uneven levels (atse_format::UNEVEN5).
 pub struct HostQ6 {
     /// n * k * bits / 8 bytes + 32 bytes of padding (the 6-bit AVX2 unpack reads 16 bytes from byte 12 of each block)
     codes: HBuf<u8>,
@@ -374,6 +380,8 @@ pub struct HostQ6 {
     pub k: usize,
     /// 5 or 6
     pub bits: u8,
+    /// 12-21: 5-bit codes with uneven levels
+    pub uneven: bool,
     /// 12-17: columns per scale: 128 (the released files), 64 or 32
     pub group: usize,
     /// log2(group / 32): scale of 32-block b is scales[i * (k / group) + (b >> gsh)]
@@ -387,6 +395,14 @@ impl HostQ6 {
 
     /// 12-17: as `new`, with groups of 32, 64 or 128 columns per scale.
     pub fn with_group(payload: &[u8], n: usize, k: usize, bits: u8, group: usize) -> Result<HostQ6, String> {
+        Self::with_levels(payload, n, k, bits, group, false)
+    }
+
+    /// 12-21: as `with_group`; `uneven`: 5-bit codes of atse_format::UNEVEN5.
+    pub fn with_levels(payload: &[u8], n: usize, k: usize, bits: u8, group: usize, uneven: bool) -> Result<HostQ6, String> {
+        if uneven && bits != 5 {
+            return Err(format!("host {bits}-bit matrix: uneven levels are 5-bit"));
+        }
         let cb = n * k * bits as usize / 8;
         if !matches!(group, 32 | 64 | 128) {
             return Err(format!("host {bits}-bit matrix: group {group} (32, 64 or 128)"));
@@ -402,7 +418,7 @@ impl HostQ6 {
         let scales: Vec<f32> = payload[cb..].chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect();
         keep_resident(codes.as_ptr(), codes.len());
         keep_resident(scales.as_ptr().cast(), scales.len() * 4);
-        Ok(HostQ6 { codes: HBuf::Own(codes), scales, scales16: HBuf::Own(payload[cb..].to_vec()), n, k, bits, group,
+        Ok(HostQ6 { codes: HBuf::Own(codes), scales, scales16: HBuf::Own(payload[cb..].to_vec()), n, k, bits, uneven, group,
                     gsh: (group / 32).trailing_zeros() })
     }
 
@@ -428,6 +444,13 @@ impl HostQ6 {
             let p = (i * self.k + b * 32) / 32 * 20;
             let c = &self.codes[p..p + 20];
             let hi = u32::from_le_bytes([c[16], c[17], c[18], c[19]]);
+            if self.uneven {
+                for (j, d) in out.iter_mut().enumerate() {
+                    let v = UNEVEN5[usize::from((c[j / 2] >> (4 * (j % 2))) & 15)] as i8;
+                    *d = if (hi >> j) & 1 == 1 { -v } else { v };
+                }
+                return out;
+            }
             for (j, d) in out.iter_mut().enumerate() {
                 *d = (((c[j % 16] >> (4 * (j / 16))) & 15) | (((hi >> j) & 1) as u8) << 4) as i8 - 16;
             }
@@ -449,7 +472,7 @@ impl HostQ6 {
         if simd() {
             // SAFETY: AVX2 checked at run time (simd()); codes are padded for the 16-byte loads
             unsafe {
-                if self.bits == 5 { q5_rows_tile_avx2(self, r0, r1, xs, y) } else { q6_rows_tile_avx2(self, r0, r1, xs, y) }
+                if self.uneven { q5u_rows_tile_avx2(self, r0, r1, xs, y) } else if self.bits == 5 { q5_rows_tile_avx2(self, r0, r1, xs, y) } else { q6_rows_tile_avx2(self, r0, r1, xs, y) }
             };
             return;
         }
@@ -547,6 +570,45 @@ unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
     }
 }
 
+/// 12-21: 5-bit rows with uneven levels: the index picks a magnitude (<= 127, so the 16-bit pair sums cannot overflow), the sign bit
+/// goes to the activation.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q5u_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
+    let nib = _mm_set1_epi8(15);
+    // high bit j -> byte j: broadcast the u32, byte j takes byte j / 8 of it, then test bit j % 8
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let ones = _mm256_set1_epi16(1);
+    let lev = _mm256_broadcastsi128_si256(_mm_loadu_si128(UNEVEN5.as_ptr().cast()));
+    for i in r0..r1 {
+        let mut acc = [0f32; TILE];
+        for b in 0..kb {
+            let p = m.codes.as_ptr().add((i * m.k + b * 32) / 32 * 20);
+            let v = _mm_loadu_si128(p.cast());
+            let (e, o) = (_mm_and_si128(v, nib), _mm_and_si128(_mm_srli_epi16::<4>(v), nib));
+            let wa = _mm256_shuffle_epi8(lev, _mm256_set_m128i(_mm_unpackhi_epi8(e, o), _mm_unpacklo_epi8(e, o)));
+            let hb = (p.add(16) as *const u32).read_unaligned();
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(hb as i32), spread);
+            let neg = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bitm), bitm);
+            let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
+            for (j, (q, s)) in xs.iter().enumerate() {
+                let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
+                let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sub_epi8(_mm256_xor_si256(xv, neg), neg)), ones);
+                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
+                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
+                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+            }
+        }
+        for j in 0..xs.len() {
+            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        }
+    }
+}
+
 /// v per 32-block in natural order: s = max|v| / 127, q = rn(v / s) (the input of a 6-bit matrix).
 fn quant_plain(x: &[f32], q: &mut [i8], s: &mut [f32]) {
     for b in 0..x.len() / 32 {
@@ -572,6 +634,7 @@ extern "system" {
     fn GetProcessWorkingSetSize(h: isize, min: *mut usize, max: *mut usize) -> i32;
     fn SetProcessWorkingSetSizeEx(h: isize, min: usize, max: usize, flags: u32) -> i32;
     fn VirtualLock(p: *const std::ffi::c_void, n: usize) -> i32;
+    fn VirtualUnlock(p: *const std::ffi::c_void, n: usize) -> i32;
     fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
 }
 
@@ -587,6 +650,21 @@ struct MemStatus {
     total_virt: u64,
     avail_virt: u64,
     avail_ext: u64,
+}
+
+/// 12-20: how much memory may be page-locked for the GPU: Windows refuses past about half of the RAM less 1.3 GB, and the
+/// driver needs some of that itself (with 0.8 GB left kernel launches failed, with 1.4 GB they ran). No such limit elsewhere.
+pub fn pin_limit() -> u64 {
+    #[cfg(windows)]
+    {
+        let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, load: 0, total_phys: 0, avail_phys: 0,
+                                total_page: 0, avail_page: 0, total_virt: 0, avail_virt: 0, avail_ext: 0 };
+        // SAFETY: m is a properly sized MEMORYSTATUSEX
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            return (m.total_phys / 2).saturating_sub(5 << 29);
+        }
+    }
+    u64::MAX
 }
 
 /// Bytes of physical memory available now (None when unknown).
@@ -611,6 +689,34 @@ pub fn avail_phys() -> Option<u64> {
 #[cfg(unix)]
 extern "C" {
     fn mlock(p: *const std::ffi::c_void, n: usize) -> i32;
+    fn munlock(p: *const std::ffi::c_void, n: usize) -> i32;
+}
+
+/// The buffers keep_resident locked: address -> bytes.
+static RESIDENT: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// 12-20: undo keep_resident for a buffer about to be freed (its expert moved to a page-locked block). Without it the
+/// process's minimum working set still counted the old copy: Windows refused to page-lock more once old + new copies
+/// reached ~24 of 32 GB, and the load of a split with > 12 GB of cold experts failed.
+fn release_resident(p: *const u8) {
+    let Some(n) = RESIDENT.lock().unwrap_or_else(|e| e.into_inner()).remove(&(p as usize)) else { return };
+    #[cfg(windows)]
+    // SAFETY: plain Win32 calls on this process and a live buffer of n bytes
+    unsafe {
+        VirtualUnlock(p.cast(), n);
+        let h = GetCurrentProcess();
+        let (mut lo, mut hi) = (0usize, 0usize);
+        if GetProcessWorkingSetSize(h, &mut lo, &mut hi) != 0 {
+            SetProcessWorkingSetSizeEx(h, lo.saturating_sub(n + 65536).max(1 << 20), hi, 0);
+        }
+    }
+    #[cfg(unix)]
+    // SAFETY: munlock on a live buffer of n bytes
+    unsafe {
+        munlock(p.cast(), n);
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = n;
 }
 
 /// 1a (2026-12-14): keep an expert buffer in physical memory. Windows trims a process's working set (the 35B Quality
@@ -654,6 +760,7 @@ fn keep_resident(p: *const u8, n: usize) {
     let ok = true;
     if ok {
         LOCKED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        RESIDENT.lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, n);
     } else if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!("[atse] MoE experts in system RAM could not be locked in memory ({}); the CPU expert step may be \
                    slower when the OS pages them out", std::io::Error::last_os_error());
@@ -1363,6 +1470,65 @@ fn experts_f32(pool: &Pool, x: &[f32], h: usize, inter: usize, slots: &[(usize, 
     });
 }
 
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 12-19 (U0): a buffer of the expert step, kept for the next one instead of freed. The step needs five of 30-100 KB per
+/// layer; with some heap layouts Windows gives such blocks back to the system and commits them again each time (page
+/// faults, ~70 us per allocation, ~150 us per layer), which made MTP verify steps 1.6x slower on some files. The content is
+/// initialized but unspecified (what the previous step left).
+pub struct Scratch(Vec<f32>);
+
+/// Larger buffers (long prompt chunks) are freed: 4 MB.
+const SCRATCH_KEEP: usize = 1 << 20;
+
+impl Scratch {
+    pub fn f32(n: usize) -> Scratch {
+        let mut v = SCRATCH.with(|s| s.borrow_mut().pop()).unwrap_or_default();
+        v.resize(n, 0.0);
+        Scratch(v)
+    }
+
+    /// At least n bytes, read and written as i8 ([`Scratch::as_i8`]).
+    fn bytes(n: usize) -> Scratch {
+        Self::f32(n.div_ceil(4))
+    }
+
+    fn as_i8(&self) -> &[i8] {
+        // SAFETY: i8 has alignment 1 and no invalid bit patterns; the range is the buffer's own memory
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 4) }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() <= SCRATCH_KEEP {
+            // try_with: the thread may be exiting
+            let _ = SCRATCH.try_with(|s| {
+                let mut s = s.borrow_mut();
+                if s.len() < 16 {
+                    s.push(v);
+                }
+            });
+        }
+    }
+}
+
 /// out[t][h] = sum over `slots` (token, expert, routing weight) of w * down(silu(gate x) * up x). out is overwritten
 /// (zero for tokens without a slot). x: [t][h]. Slots are grouped by expert, so a prompt step decodes each weight
 /// block once per TILE tokens routed to that expert.
@@ -1406,12 +1572,20 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     let ph0 = std::time::Instant::now();
     // phase 1: x * c quantized per (slot, part) -> xq[slot][part]
     let kb = h / 32;
-    let mut xq = vec![0i8; ns * 2 * h];
-    let mut xsc = vec![0f32; ns * 2 * kb];
+    let mut xq = Scratch::bytes(ns * 2 * h);
+    let mut xsc = Scratch::f32(ns * 2 * kb);
+    let dbg = std::env::var("ATSE_MOE_CPU_PHASES").is_ok();
+    let ph0a = std::time::Instant::now();
+    let tmax: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();   // U0: per phase: slowest task, last start
+    let note = |ph: usize, t0: std::time::Instant, base: std::time::Instant| {
+        tmax[ph * 2].fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        tmax[ph * 2 + 1].fetch_max((t0 - base).as_nanos() as u64, Ordering::Relaxed);
+    };
     {
         let (qp, sp) = (SyncPtr(xq.as_mut_ptr().cast()), SyncPtr(xsc.as_mut_ptr()));
         let (qp, sp) = (&qp, &sp);
         run_small(ns * 2, &|task| {
+            let tt = std::time::Instant::now();
             let (s, part) = (task / 2, task % 2);
             let (tok, ex, _) = slots[s];
             let m = if part == 0 { &ex.g } else { &ex.u };
@@ -1419,16 +1593,19 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
             let q = unsafe { std::slice::from_raw_parts_mut((qp.0 as *mut i8).add(task * h), h) };
             let sc = unsafe { std::slice::from_raw_parts_mut(sp.0.add(task * kb), kb) };
             m.quant_act(&x[tok * h..(tok + 1) * h], q, sc);
+            if dbg { note(0, tt, ph0a); }
         });
     }
     let ph1 = std::time::Instant::now();
     // phase 2: gate / up rows per (tile, part, row chunk) -> gu[slot][part][inter]
-    let mut gu = vec![0f32; ns * 2 * inter];
+    let mut gu = Scratch::f32(ns * 2 * inter);
     let gch = inter.div_ceil(GU_ROWS);
+    let ph1a = std::time::Instant::now();
     {
         let gp = SyncPtr(gu.as_mut_ptr());
-        let (gp, xq, xsc, tiles) = (&gp, &xq, &xsc, &tiles);
+        let (gp, xq, xsc, tiles) = (&gp, xq.as_i8(), &xsc, &tiles);
         pool.run(tiles.len() * 2 * gch, &|task| {
+            let tt = std::time::Instant::now();
             let (ti, rest) = (task / (2 * gch), task % (2 * gch));
             let (part, ch) = (rest / gch, rest % gch);
             let tile = tiles[ti];
@@ -1445,13 +1622,14 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
                 let dst = unsafe { std::slice::from_raw_parts_mut(gp.0.add((s * 2 + part) * inter + r0), r1 - r0) };
                 dst.copy_from_slice(&y[j * (r1 - r0)..(j + 1) * (r1 - r0)]);
             }
+            if dbg { note(1, tt, ph1a); }
         });
     }
     let ph2 = std::time::Instant::now();
     // phase 3: a = silu(g) u w, quantized for the down matrix -> aq[slot]
     let ib = inter / 32;
-    let mut aq = vec![0i8; ns * inter];
-    let mut asc = vec![0f32; ns * ib];
+    let mut aq = Scratch::bytes(ns * inter);
+    let mut asc = Scratch::f32(ns * ib);
     {
         let (qp, sp) = (SyncPtr(aq.as_mut_ptr().cast()), SyncPtr(asc.as_mut_ptr()));
         let (qp, sp, gu) = (&qp, &sp, &gu);
@@ -1470,7 +1648,7 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     // phase 4: down rows per row chunk, every tile; summed into out[token]
     let dch = h.div_ceil(DN_ROWS);
     let op = SyncPtr(out.as_mut_ptr());
-    let (op, aq, asc, tiles) = (&op, &aq, &asc, &tiles);
+    let (op, aq, asc, tiles) = (&op, aq.as_i8(), &asc, &tiles);
     pool.run(dch, &|ch| {
         let (r0, r1) = (ch * DN_ROWS, ((ch + 1) * DN_ROWS).min(h));
         let w = r1 - r0;
@@ -1501,6 +1679,10 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
         let e = ph3.elapsed().as_secs_f64() * 1e6;
         eprintln!("phases us: slots {ns} quant {:.1} gu {:.1} act {:.1} down {e:.1}", (ph1 - ph0).as_secs_f64() * 1e6,
                   (ph2 - ph1).as_secs_f64() * 1e6, (ph3 - ph2).as_secs_f64() * 1e6);
+        let q = slots.iter().filter(|s| matches!(s.1.g, HostMat::Q6(_))).count();
+        let us = |i: usize| tmax[i].load(Ordering::Relaxed) as f64 / 1e3;
+        eprintln!("phase2 us: t {t} tiles {} q5gate {q} alloc1 {:.1} alloc2 {:.1} task1 {:.1} start1 {:.1} task2 {:.1} start2 {:.1}",
+                  tiles.len(), (ph0a - ph0).as_secs_f64() * 1e6, (ph1a - ph1).as_secs_f64() * 1e6, us(0), us(1), us(2), us(3));
     }
 }
 
@@ -1753,6 +1935,32 @@ mod tests {
         q_rows_match_dense_g(bits, 128);
     }
 
+    // 12-19 (U0): the expert step reuses its buffers; what an earlier, larger step left in them must not change a result
+    #[test]
+    fn expert_step_ignores_old_scratch() {
+        let (n, k) = (128, 256);
+        let mk = |seed: u64| {
+            let m = |a: usize, b: usize, s: u64| HostMat::Q6(HostQ6::with_group(&q5_payload_g(&matrix(a, b, s), a, b, 64).0, a, b, 5, 64).unwrap());
+            HostExpert { g: m(n, k, seed), u: m(n, k, seed + 1), d: m(k, n, seed + 2) }
+        };
+        let (e0, e1) = (mk(1), mk(11));
+        let pool = Pool::new(3);
+        let x = matrix(4, k, 99);
+        let small = [(0usize, &e0, 0.7f32), (0, &e1, 0.3)];
+        let big: Vec<(usize, &HostExpert, f32)> = (0..4).flat_map(|t| [(t, &e0, 0.6f32), (t, &e1, 0.4), (t, &e0, 0.2)]).collect();
+        let run = |slots: &[(usize, &HostExpert, f32)]| {
+            let mut y = vec![f32::NAN; 4 * k];
+            experts(&pool, &x, k, n, 4, slots, &mut y);
+            y.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+        };
+        let first = run(&small);
+        let b1 = run(&big);
+        drop(Scratch(vec![f32::NAN; 1 << 16]));
+        assert_eq!(first, run(&small));
+        assert_eq!(b1, run(&big));
+        assert!(b1.iter().all(|b| f32::from_bits(*b).is_finite()));
+    }
+
     // 12-17: groups of 64 / 32 (scale of 32-block b = scales[i * (k / g) + (b >> gsh)]), SIMD == scalar == dense
     #[test]
     fn q_rows_small_groups_match_dense() {
@@ -1771,6 +1979,41 @@ mod tests {
         assert!(err(32) < err(64) && err(64) < err(128));
         assert!(HostQ6::with_group(&q5_payload_g(&w, n, k, 64).0, n, k, 5, 48).is_err());
         assert!(HostQ6::with_group(&q5_payload_g(&w, n, k, 64).0, n, k, 5, 128).is_err(), "wrong size for g128");
+    }
+
+    // 12-21: uneven 5-bit levels: SIMD == scalar == the file decoder's values, and extreme codes cannot overflow
+    #[test]
+    fn q5_uneven_rows_match_dense() {
+        for (gs, full) in [(32usize, false), (64, false), (32, true)] {
+            let (n, k) = (40usize, 512usize);
+            let mut r = 77u64;
+            let mut payload: Vec<u8> = (0..n * k / 8 * 5).map(|_| { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                                                    if full { 0xFF } else { (r >> 33) as u8 } }).collect();
+            payload.extend((0..n * k / gs).flat_map(|j| half::f16::from_f32(1e-3 + j as f32 * 1e-6).to_le_bytes()));
+            let p = atse_format::QuantParams { bits: 5, symmetric: true, group_size: gs as u32, sub6: false, uneven: true };
+            let deq = atse_compression::quant::dequantize_f32(&[n as u64, k as u64], p, &payload).unwrap();
+            let m = HostQ6::with_levels(&payload, n, k, 5, gs, true).unwrap();
+            for i in 0..n {
+                for b in 0..k / 32 {
+                    let (c, s) = (m.block_scalar(i, b), m.scales[i * (k / gs) + b / (gs / 32)]);
+                    for e in 0..32 {
+                        assert_eq!(f32::from(c[e]) * s, deq[i * k + b * 32 + e]);
+                    }
+                }
+            }
+            let q: Vec<i8> = (0..k).map(|j| if full { -127 } else { ((j * 37) % 255) as i32 as i16 as i8 }).map(|v| v.max(-127)).collect();
+            let sx: Vec<f32> = (0..k / 32).map(|b| 0.01 + b as f32 * 1e-3).collect();
+            let mut y = vec![0f32; n];
+            let want: Vec<f32> = (0..n).map(|i| (0..k / 32).fold(0f32, |a, b| {
+                let isum: i32 = m.block_scalar(i, b).iter().zip(&q[b * 32..]).map(|(&c, &v)| i32::from(c) * i32::from(v)).sum();
+                a + m.scales[i * (k / gs) + b / (gs / 32)] * sx[b] * isum as f32
+            })).collect();
+            HostMat::Q6(m).rows_tile(0, n, &[(&q, &sx)], &mut y);
+            for (a, b) in y.iter().zip(&want) {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "simd {a} vs scalar {b}");
+            }
+        }
+        assert!(HostQ6::with_levels(&[0; 8], 1, 128, 6, 32, true).is_err());
     }
 
     #[test]

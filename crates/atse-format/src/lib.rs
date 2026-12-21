@@ -24,7 +24,7 @@ pub use index::{
     BlockEntry, Codec, Encoding, Index, TensorEntry, BLOCK_HASH_SIZE, BLOCK_RECORD_SIZE, INDEX_MAGIC,
     MAX_METADATA_KEY_LEN, MAX_METADATA_VALUE_LEN, MAX_NAME_LEN,
 };
-pub use quant::{quantizable_dtype, QuantLayout, QuantParams, QUANT_PARAMS_LEN};
+pub use quant::{UNEVEN5, quantizable_dtype, QuantLayout, QuantParams, QUANT_PARAMS_LEN};
 pub use nra::{ecsq_header_bytes, NraKind, NraLayout, NraParams, ECSQ_LANES, NRA_PARAMS_LEN, NRA_PARAMS_VERSION,
              NRA_PARAMS_VERSION_LANES};
 pub use validate::validate;

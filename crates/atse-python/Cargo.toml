@@ -20,5 +20,7 @@ atse-runtime.workspace = true
 atse-cuda.workspace = true
 atse-optimizer.workspace = true
 atse-nra.workspace = true
+atse-grammar.workspace = true
 pyo3 = "0.30"
 half.workspace = true
+serde_json.workspace = true

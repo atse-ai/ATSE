@@ -725,7 +725,8 @@ pub struct GenerateStats {
 
 enum Weights {
     Bf16(DeviceBuffer),
-    Quant { p: DeviceBuffer, group: usize, bits: u8, sym: bool, fused_ok: bool },
+    /// sub6 (12-19): 5- / 6-bit expert matrices whose two-level scales stay as stored (only the MoE kernels read them)
+    Quant { p: DeviceBuffer, group: usize, bits: u8, sym: bool, fused_ok: bool, sub6: bool, uneven: bool },
     /// Vector codebook (FORMAT_SPEC §4.5.3), executed without decompression
     /// at decode when `fused_ok` (dim 4 / 8, 8-bit indices, 1..4 residual stages).
     Vq { p: DeviceBuffer, q: atse_cuda::VqSpec, fused_ok: bool },
@@ -828,8 +829,8 @@ struct Mtp {
     cap: usize,
     /// [hidden] f32: the MTP output (after its norm) of the last row it ran, the hidden input of a chained draft
     oh: DeviceBuffer,
-    /// [MAX_BATCH, vocab] f32 logits and [MAX_BATCH] i32 argmax of drafts
-    logits: DeviceBuffer,
+    /// [rows, vocab] f32 logits (MTP_LOGIT_ROWS rows, grown when more users draft at once) and [MAX_BATCH] i32 argmax
+    logits: RefCell<DeviceBuffer>,
     am: DeviceBuffer,
     /// tokens per position (same ring)
     tok: Vec<u32>,
@@ -888,7 +889,70 @@ struct MoeLayer {
     /// on that GPU listing only them (zero entries are skipped by the kernels); `on_peer[e]` marks them
     peer: Option<(DeviceBuffer, DeviceBuffer)>,
     on_peer: Vec<bool>,
+    /// 12-20: cold experts that live in the staging arenas between prompts (moe_guest_build); the CPU skips them
+    guest: Vec<std::cell::Cell<bool>>,
+    /// 12-20: cold experts lent a place in VRAM that no user's cache needs now (Engine::moe_loans_fill)
+    loan: Vec<std::cell::Cell<bool>>,
 }
+
+/// 12-20: one block of lent VRAM and the cold experts (layer, expert) in it.
+struct MoeLoan {
+    buf: DeviceBuffer,
+    ex: Vec<MoePlace>,
+}
+
+/// 12-20: a place in VRAM (in a lent block or a staging arena) and the cold expert in it: layer, expert, byte offset, room.
+#[derive(Clone, Copy)]
+struct MoePlace {
+    l: usize,
+    e: usize,
+    off: u64,
+    cap: u64,
+}
+
+/// 12-20: tokens of use a conversation starts with (the model's routing statistics), so a short prompt does not decide alone.
+const MOE_FOLLOW_PRIOR: f64 = 100.0;
+/// Tokens of a staged prompt chunk whose routing is kept for Engine::moe_follow.
+const MOE_FOLLOW_T: usize = 1024;
+
+/// A cold expert's device table entry for its copy at address `to`: the staged entry with its addresses moved, the
+/// format word as is.
+fn moe_place_entry(staged: &[u8], e: usize, from: u64, to: u64) -> [u8; 56] {
+    let mut out = [0u8; 56];
+    out.copy_from_slice(&staged[e * 56..(e + 1) * 56]);
+    for w in out[..48].chunks_exact_mut(8) {
+        let x = u64::from_le_bytes((&*w).try_into().expect("8 bytes"));
+        w.copy_from_slice(&(x - from + to).to_le_bytes());
+    }
+    out
+}
+
+/// Share of its layer's use per (MoE layer, expert), from the model's routing statistics and, once it covers 2,000 tokens,
+/// this user's own (ATSE_MOE_USER_MIX, as moe_split_plan); None without statistics.
+fn moe_use_prior(path: &Path, nl: usize, ne: usize) -> Option<Vec<f64>> {
+    let route = std::env::var("ATSE_MOE_ROUTE").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| Some(path.with_extension("route.json")).filter(|p| p.is_file()))
+        .or_else(|| path.parent().map(|d| d.join("route.json")).filter(|p| p.is_file()))?;
+    let share = |c: Vec<u64>| -> Vec<f64> {
+        c.chunks_exact(ne).flat_map(|r| {
+            let t = (r.iter().sum::<u64>() as f64).max(1.0);
+            r.iter().map(move |&x| x as f64 / t).collect::<Vec<_>>()
+        }).collect()
+    };
+    let mut pr = share(read_route(&route, nl, ne)?.1);
+    let mix: f64 = std::env::var("ATSE_MOE_USER_MIX").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    if mix > 0.0 {
+        if let Some((_, c, _)) = read_route(&user_route_path(path), nl, ne).filter(|u| u.2 >= 2000 * nl as u64) {
+            pr.iter_mut().zip(share(c)).for_each(|(a, b)| *a = (1.0 - mix) * *a + mix * b);
+        }
+    }
+    Some(pr)
+}
+
+/// A lent block's size: ~35 experts of the 35B model, ~3 ms to copy.
+const MOE_LOAN_BLOCK: u64 = 64 << 20;
+/// Free VRAM kept above the margin when blocks are lent (graphs, logits and other buffers without a VRAM check).
+const MOE_LOAN_SLACK: u64 = 160 << 20;
 
 /// M1 (2026-12-16): the overflow GPU of a split MoE engine: its context and decode scratch for up to `PEER_T` tokens
 /// (input rows, expert ids and weights in; routed sum out), with page-locked host staging for both directions.
@@ -1029,16 +1093,94 @@ const Q6_MT_MAX: usize = 16;
 
 /// Most sequences one batched decode step takes ([`Engine::decode_batch`]; also bounded by `prefill_chunk`).
 pub const MAX_BATCH: usize = 128;
+/// 12-19: rows of the draft head's logits at load (MAX_BATCH rows were 121 MiB on a 248K vocabulary).
+const MTP_LOGIT_ROWS: usize = 4;
 
 /// S2: tokens of a verify step whose following states are kept for rollback (verify steps of up to TOK_SNAP + 1
 /// tokens: 7 drafts; S2.3 lookup drafts are up to 7 long). 9B hybrid model: ~224 MB, allocated on the first verify step.
 const TOK_SNAP: usize = 7;
 
+/// 12-19: snapshot rows per linear-attention layer: the 3 drafts MTP uses at most on a MoE model (each row is 1 MiB of
+/// state per layer, memory its experts need; longer n-gram drafts save and re-run), 7 otherwise. ATSE_TOK_SNAP sets it.
+fn tok_snap_n(c: &ModelConfig) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("ATSE_TOK_SNAP").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(if c.moe.is_some() { 3 } else { TOK_SNAP }).clamp(1, TOK_SNAP)
+}
+
+/// 12-19: index of linear-attention layer `li` among the linear-attention layers (its snapshot rows).
+fn lin_ord(hy: &crate::config::Hybrid, li: usize) -> usize {
+    hy.full[..li].iter().filter(|&&f| !f).count()
+}
+
+/// 12-19: one block for work buffers that are never live together (a MoE model split between GPU and RAM: every MiB
+/// holds experts). Every step runs its layers' stages in order on one stream: a full-attention mixer (q, qc, k, v, the
+/// attention scores), a linear-attention mixer (lqkv..lgb), the routed experts' scratch, the draft head's input. The
+/// dequant tiles are live with a linear's input / output of any of them, but never with the attention scores.
+struct WorkShare {
+    parts: Vec<(&'static str, u64, u64)>,
+    total: u64,
+    /// bytes of the same buffers allocated one by one (with the caller's attention block)
+    apart: u64,
+}
+
+/// Attention rows per block with the shared work block (64 -> 32 costs ~1% of prompt speed, saves 129 MiB at 32K).
+const SHARE_ATTN_BLOCK: usize = 32;
+
+fn work_share_env() -> bool {
+    std::env::var("ATSE_WORK_SHARE").map_or(true, |v| v.trim() != "0")
+}
+
+impl WorkShare {
+    fn plan(ctx: &Context, c: &ModelConfig, opts: &EngineOptions, mtp: bool) -> Option<WorkShare> {
+        let (hy, m) = (c.hybrid.as_ref()?, c.moe.as_ref()?);
+        let (t, d) = (opts.prefill_chunk, c.head_dim);
+        let (qd, kvd) = (c.heads * d, c.kv_heads * d);
+        let (kd, vd) = (hy.k_heads * hy.k_dim, hy.v_heads * hy.v_dim);
+        let cc = 2 * kd + vd;
+        let f = |n: usize| (t * n * 4) as u64;
+        let scores = |b: usize| Context::attention_scratch_bytes(t.min(b.max(1)), c.heads, d, opts.max_tokens);
+        let cap = if moe_dev_prefill() { moe_piece(ctx) } else { MOE_DEV_MAX };
+        let moe = ctx.moe_b4_scratch(t.min(cap), m.top_k, c.hidden, m.inter).ok()?;
+        let deq = opts.dequant_scratch_bytes.max(4096) as u64;
+        // buffers live at the same time follow each other, the groups start at 0
+        let groups: [Vec<(&'static str, u64)>; 4] = [
+            vec![("q", f(2 * qd)), ("qc", f(qd)), ("k", f(kvd)), ("v", f(kvd))],
+            vec![("lqkv", f(cc)), ("lconv", f(cc)), ("lz", f(vd)), ("lb", f(hy.v_heads)), ("la", f(hy.v_heads)), ("lgb", f(2 * hy.v_heads))],
+            vec![("moe", moe)],
+            if mtp { vec![("cat", (t.max(MAX_BATCH) * 2 * c.hidden * 4) as u64)] } else { Vec::new() },
+        ];
+        let up = |x: u64| x.div_ceil(4096) * 4096;
+        let (mut parts, mut base, mut apart) = (Vec::new(), 0u64, 0u64);
+        for g in &groups {
+            let mut off = 0;
+            for &(n, b) in g {
+                parts.push((n, off, b));
+                off += up(b);
+                apart += b;
+            }
+            base = base.max(off);
+        }
+        let sc = scores(opts.attention_block.min(SHARE_ATTN_BLOCK));
+        parts.push(("scores", base, sc));
+        parts.push(("deq", base, deq));
+        parts.push(("ytile", base + up(deq), deq));
+        Some(WorkShare { parts, total: base + sc.max(up(deq) + deq), apart: apart + scores(opts.attention_block) + 2 * deq })
+    }
+
+    fn get(&self, whole: &std::sync::Arc<DeviceBuffer>, name: &str) -> Result<DeviceBuffer> {
+        let &(_, off, len) = self.parts.iter().find(|p| p.0 == name).expect("a planned part");
+        Ok(DeviceBuffer::part(whole, off, len)?)
+    }
+}
+
 /// S2 / T1 (2026-12-16): bytes of the per-token snapshot buffers (conv, delta state) for `layers` layers: the size the
 /// split plan reserves and `ensure_tok_snap` allocates (35B-A3B: 26 + 280 MiB).
-fn tok_snap_bytes(hy: &crate::config::Hybrid, layers: usize) -> (u64, u64) {
+fn tok_snap_bytes(c: &ModelConfig, hy: &crate::config::Hybrid) -> (u64, u64) {
+    // 12-19: rows only for the linear-attention layers (full attention rolls back by length)
+    let layers = hy.full.iter().filter(|&&f| !f).count();
     let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
-    let n = layers as u64 * TOK_SNAP as u64;
+    let n = layers as u64 * tok_snap_n(c) as u64;
     (n * (3 * cc * 4) as u64, n * Context::hyb_state_bytes(hy.v_heads, hy.v_dim))
 }
 
@@ -1215,18 +1357,18 @@ fn expert_of(name: &str) -> Option<(usize, usize)> {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, free: Option<u64>, margin: u64,
                   ok: bool, stage: Option<(f64, usize)>, peer: Option<u64>)
-                  -> Result<(u64, Option<Vec<Vec<bool>>>, Option<usize>, Option<Vec<Vec<bool>>>)> {
+                  -> Result<(u64, Option<Vec<Vec<bool>>>, Option<usize>, Option<Vec<Vec<bool>>>, Vec<(usize, usize)>)> {
     let all: u64 = exp.iter().flatten().sum();
-    let Some(m) = c.moe.as_ref().filter(|_| !exp.is_empty()) else { return Ok((all, None, None, None)) };
+    let Some(m) = c.moe.as_ref().filter(|_| !exp.is_empty()) else { return Ok((all, None, None, None, Vec::new())) };
     let mode = std::env::var("ATSE_MOE_GPU_EXPERTS").unwrap_or_default().trim().to_ascii_lowercase();
     if mode == "all" || !ok {
-        return Ok((all, None, None, None));
+        return Ok((all, None, None, None, Vec::new()));
     }
     let forced: Option<usize> = mode.parse().ok();
     let budget = match (forced, free) {
         (Some(_), _) => u64::MAX,
         (None, Some(f)) if rest + all + margin > f => f.saturating_sub(rest + margin),
-        _ => return Ok((all, None, None, None)),
+        _ => return Ok((all, None, None, None, Vec::new())),
     };
     // ranking
     let route = std::env::var("ATSE_MOE_ROUTE").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
@@ -1322,7 +1464,7 @@ fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, fre
     }
     let total = nl * m.experts;
     if nhot == total {
-        return Ok((all, None, None, None));
+        return Ok((all, None, None, None, Vec::new()));
     }
     let cold_b: u64 = all - used;
     eprintln!(
@@ -1360,7 +1502,9 @@ fn moe_split_plan(c: &ModelConfig, path: &Path, exp: &[Vec<u64>], rest: u64, fre
             peer_sel = Some(sel);
         }
     }
-    Ok((used, Some(cold), min_t, peer_sel))
+    // 12-20: the cold experts, most used first (moe_guest_build)
+    let rank = score.iter().filter(|x| cold[x.1][x.2]).map(|x| (x.1, x.2)).collect();
+    Ok((used, Some(cold), min_t, peer_sel, rank))
 }
 
 /// The MLP of decoder layer `l` (`base` = "<prefix>layers.<l>."): dense gate / up / down, or for a routed MoE layer
@@ -1425,7 +1569,7 @@ fn load_mlp(ld: &Loader<'_>, c: &ModelConfig, base: &str, l: usize) -> Result<(V
             }
             Ok((gu, dn, Some(MoeLayer { router, corr, experts, n_host, layer: l - m.first_dense, sgate, dev, mask,
                                          stab: None, soff: Vec::new(), pin: None, spar: 0, peer: None,
-                                         on_peer: Vec::new() })))
+                                         on_peer: Vec::new(), guest: Vec::new(), loan: Vec::new() })))
         }
         None => Ok((ld.projection(&[(&p("mlp.gate_proj.weight"), i), (&p("mlp.up_proj.weight"), i)], h)?,
                     ld.linear(&p("mlp.down_proj.weight"), h, i)?, None)),
@@ -1442,6 +1586,31 @@ fn moe_bf16_env() -> bool {
 /// NRA matrices and files before 12-18 have 0). The kernels read it as moe_gu_gsh / moe_down_gsh (nra.cu).
 pub(crate) fn moe_gcode(group: usize) -> u64 {
     match group { 64 => 1, 32 => 2, _ => 0 }
+}
+
+/// 12-21: the expert table's format of 5-bit codes with uneven levels (5 + 16; 16 alone = bf16).
+pub(crate) const MOE_FMT_Q5U: u8 = 21;
+
+fn moe_fmt(bits: u8, uneven: bool) -> u8 {
+    if uneven { MOE_FMT_Q5U } else { bits }
+}
+
+/// 12-19: as [`moe_gcode`] with two-level scales kept as stored (groups of 32): code 3.
+fn moe_gcode2(group: usize, sub6: bool) -> u64 {
+    if sub6 { 3 } else { moe_gcode(group) }
+}
+
+/// Scale bytes of a [n, k] 5- / 6-bit matrix in GPU memory.
+fn moe_scale_bytes(n: usize, k: usize, group: usize, sub6: bool) -> u64 {
+    (if sub6 { n * (k / 32) / 4 * 3 + n * (k / 256) * 2 } else { n * (k / group) * 2 }) as u64
+}
+
+/// 12-19: does this routed expert's matrix (5- / 6-bit, groups of 32) keep its two-level scales in GPU memory? Only the MoE
+/// kernels read that layout; the other GPU paths refuse such a matrix (fused_ok = false, error in the dequantizing path).
+/// ATSE_MOE_SUB6_DEV=0: expand at load.
+fn keep_sub6(ctx: &Context, name: &str, p: &QuantParams) -> bool {
+    p.sub6 && (p.bits == 5 || p.bits == 6) && p.group_size == 32 && expert_of(name).is_some() && ctx.has_moe_sub6()
+        && std::env::var("ATSE_MOE_SUB6_DEV").map_or(true, |v| v.trim() != "0")
 }
 
 /// MoE step X2: the device expert table of one layer (gate words, gate aux, up words, up aux, down words, down aux
@@ -1484,11 +1653,11 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
             }
             // R (12-18): bf16 experts (the lossless files): table format 16, rows [gate | up] as stored, no scales
             let (gb, gcode_gu) = match &gu.w {
-                Weights::Quant { p, group: gg @ (32 | 64 | 128), bits: gb @ (5 | 6), sym: true, .. } => {
-                    let (cb, sb) = (qcodes(*gb, inter, h), (inter * (h / *gg) * 2) as u64);
+                Weights::Quant { p, group: gg @ (32 | 64 | 128), bits: gb @ (5 | 6), sym: true, sub6, uneven, .. } => {
+                    let (cb, sb) = (qcodes(*gb, inter, h), moe_scale_bytes(inter, h, *gg, *sub6));
                     let cp = p.view().ptr();
                     tab.extend([cp, cp + 2 * cb, cp + cb, cp + 2 * cb + sb]);
-                    (*gb, moe_gcode(*gg))
+                    (moe_fmt(*gb, *uneven), moe_gcode2(*gg, *sub6))
                 }
                 Weights::Bf16(p) if moe_bf16_env() => {
                     let cp = p.view().ptr();
@@ -1505,10 +1674,10 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
             }
             let mut gcode_d = 0u64;
             let df = match &d.w {
-                Weights::Quant { p, group: dg @ (32 | 64 | 128), bits: db @ (5 | 6), sym: true, .. } => {
+                Weights::Quant { p, group: dg @ (32 | 64 | 128), bits: db @ (5 | 6), sym: true, sub6, uneven, .. } => {
                     tab.extend([p.view().ptr(), p.view().ptr() + qcodes(*db, h, inter)]);
-                    gcode_d = moe_gcode(*dg);
-                    *db as u64
+                    gcode_d = moe_gcode2(*dg, *sub6);
+                    moe_fmt(*db, *uneven) as u64
                 }
                 Weights::Bf16(p) if moe_bf16_env() => {
                     tab.extend([p.view().ptr(), p.view().ptr()]);
@@ -1538,12 +1707,12 @@ fn moe_dev_table(ctx: &Context, experts: &[ExpertW], h: usize, inter: usize) -> 
                 return Ok(None);
             }
             match &l.w {
-                Weights::Quant { p, group: qg @ (32 | 64 | 128), bits: qb @ (5 | 6), sym: true, .. } => {
+                Weights::Quant { p, group: qg @ (32 | 64 | 128), bits: qb @ (5 | 6), sym: true, sub6, uneven, .. } => {
                     let cp = p.view().ptr();
                     tab.push(cp);
                     tab.push(cp + qcodes(*qb, n, k));
-                    fmt[m] = *qb;
-                    gc[m] = moe_gcode(*qg);
+                    fmt[m] = moe_fmt(*qb, *uneven);
+                    gc[m] = moe_gcode2(*qg, *sub6);
                 }
                 Weights::Bf16(p) if moe_bf16_env() => {
                     tab.push(p.view().ptr());
@@ -1659,6 +1828,8 @@ struct Work {
 }
 
 pub struct Engine {
+    /// 12-19: the work buffers share one block (WorkShare; a split MoE model)
+    work_shared: bool,
     ctx: Context,
     /// 2026-11-29: some linear has an int8-exact level table (g8): the MMQ residual table is skipped for those.
     any_table_exact: bool,
@@ -1725,8 +1896,10 @@ pub struct Engine {
     /// (chat edits / regeneration) instead of only to 0. Allocated on first use, at most `snap_cap` of them.
     snaps: Vec<HybSnap>,
     /// buffers of dropped snapshots, reused before allocating
-    snap_free: Vec<DeviceBuffer>,
+    snap_free: Vec<SnapBuf>,
     snap_cap: usize,
+    /// 12-20: see [`Engine::constrain_next`]
+    next_con: Option<Constrained>,
     snap_tick: u64,
     /// Hybrid speculative decoding (opt-in ATSE_HYB_SPEC=1): the recurrent state before the last verify step.
     spec_snap: Option<DeviceBuffer>,
@@ -1758,6 +1931,8 @@ pub struct Engine {
     /// [layers][TOK_SNAP][state]), written while `tok_snap_on`; a rejected draft rolls back by a copy, not a re-run.
     tok_snap: Option<(DeviceBuffer, DeviceBuffer)>,
     tok_snap_on: std::cell::Cell<bool>,
+    /// 12-19: the last spec_batch step wrote the snapshots (one user)
+    batch_snap: std::cell::Cell<bool>,
     /// T1 (2026-12-16): the snapshot buffers did not fit in GPU memory: verify steps save and re-run (not retried)
     tok_snap_off: bool,
     hyb_att_scratch: Option<DeviceBuffer>,
@@ -1765,6 +1940,9 @@ pub struct Engine {
     /// users); dropped when the attention scratch moves. `batch_graphs_off` after a failed capture.
     batch_graphs: BTreeMap<usize, Graph>,
     batch_graphs_off: bool,
+    /// 12-20: batched steps of a split MoE model: segment graphs per (users, attention bound); the users' caches are
+    /// read through hyb_tab, so one capture serves any users
+    batch_moe_segs: BTreeMap<(usize, usize), MoeSegGraph>,
     /// X2: every MoE layer has its device expert table (decode / batched / verify steps route on the device)
     moe_dev_all: bool,
     /// X5: device copy of one cold expert for the host-routed (prefill) path, reused for every staged expert
@@ -1779,6 +1957,32 @@ pub struct Engine {
     moe_hio: Option<(atse_cuda::PinnedBuffer, atse_cuda::PinnedBuffer, usize)>,
     /// X5c: the MoE layer whose page-locked block was last copied into each arena (copies are in flight or done)
     moe_arena_copy: std::cell::Cell<[usize; 2]>,
+    /// 12-20: the experts kept in the arenas while no prompt is staged (layer, expert, arena offset), and whether they
+    /// are there now (a staged chunk overwrites them; the next step through moe_host_step copies them back)
+    moe_guests: RefCell<Vec<MoePlace>>,
+    /// 12-20: the places above (arena guests and lent blocks) follow the conversation (moe_follow): tokens routed per (MoE
+    /// layer, expert) in it, the same from the model's statistics, and the routing of a staged prompt chunk's last tokens
+    /// (a device buffer [MoE layer][MOE_FOLLOW_T][top_k] and the tokens in it)
+    moe_conv: RefCell<Vec<f64>>,
+    /// the last step's routing: its first position, and per MoE layer the experts (moe_conv_commit)
+    moe_conv_step: RefCell<(usize, Vec<(usize, Vec<i32>)>)>,
+    moe_prior: Vec<f64>,
+    moe_conv_buf: Option<DeviceBuffer>,
+    moe_conv_n: std::cell::Cell<usize>,
+    /// one conversation runs: its routing is recorded and the places follow it
+    moe_conv_on: std::cell::Cell<bool>,
+    moe_guest_ok: std::cell::Cell<bool>,
+    /// 12-20: blocks of VRAM lent to more cold experts while several users may be served, the experts that can be lent a
+    /// place (most used first), how many of them the blocks hold, and whether lending is on
+    moe_loans: RefCell<Vec<MoeLoan>>,
+    moe_loan_rank: Vec<(usize, usize)>,
+    moe_loan_next: std::cell::Cell<usize>,
+    moe_loan_on: std::cell::Cell<bool>,
+    /// 12-20: free VRAM (bytes) below which blocks go back / that stays free when blocks are lent; steps since the check
+    moe_loan_lv: std::cell::Cell<(u64, u64)>,
+    moe_loan_tick: std::cell::Cell<u32>,
+    /// 12-20: prompt attention of the full-attention layers on kernels/hyb_prefill.cu (ATSE_HYB_ATTN_TC=0: cuBLAS)
+    hyb_attn_tc: bool,
     /// X5c: prompt chunks of at least this many tokens stage their cold experts (usize::MAX: never)
     moe_stage_t: usize,
     /// X5c: the MoE layer whose cold experts the arena holds, and which of them (pieces of one chunk run back to back
@@ -1838,7 +2042,28 @@ impl HostEmbedQ {
 struct HybSnap {
     pos: usize,
     tick: u64,
-    buf: DeviceBuffer,
+    buf: SnapBuf,
+}
+
+/// 12-20: where a state snapshot lies: in GPU memory, or (ATSE_HYB_SNAPSHOTS_HOST=1) in page-locked system RAM, for a
+/// model that leaves no room on the card.
+enum SnapBuf {
+    Gpu(DeviceBuffer),
+    Host(atse_cuda::PinnedBuffer),
+}
+
+impl SnapBuf {
+    fn gpu_bytes(&self) -> u64 {
+        match self {
+            SnapBuf::Gpu(b) => b.bytes(),
+            SnapBuf::Host(_) => 0,
+        }
+    }
+}
+
+fn snapshots_on_host() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_HYB_SNAPSHOTS_HOST").is_ok_and(|v| v == "1"))
 }
 
 /// Multi-user step 3: one row segment of a hybrid layer step: `rows` consecutive rows of one sequence, with that
@@ -1883,7 +2108,7 @@ pub struct SeqState {
     moe_seg_verify: BTreeMap<usize, MoeSegGraph>,
     verify_graphs: BTreeMap<usize, Graph>,
     snaps: Vec<HybSnap>,
-    snap_free: Vec<DeviceBuffer>,
+    snap_free: Vec<SnapBuf>,
     snap_tick: u64,
     spec_snap: Option<DeviceBuffer>,
     /// A7: this sequence's MTP cache (K, V) and its capacity, when the engine keeps one per sequence
@@ -1908,8 +2133,8 @@ impl SeqState {
     pub fn bytes(&self) -> u64 {
         let kv: u64 = self.kv.iter().map(|(k, v)| k.bytes() + v.bytes()).sum();
         let lin: u64 = self.lin.iter().flatten().map(|(c, s)| c.bytes() + s.bytes()).sum();
-        let snaps: u64 = self.snaps.iter().map(|s| s.buf.bytes()).sum::<u64>()
-            + self.snap_free.iter().map(DeviceBuffer::bytes).sum::<u64>()
+        let snaps: u64 = self.snaps.iter().map(|s| s.buf.gpu_bytes()).sum::<u64>()
+            + self.snap_free.iter().map(SnapBuf::gpu_bytes).sum::<u64>()
             + self.spec_snap.as_ref().map_or(0, DeviceBuffer::bytes);
         let mtp = self.mtp_kv.as_ref().map_or(0, |(k, v)| k.bytes() + v.bytes());
         kv + lin + snaps + mtp
@@ -1960,6 +2185,19 @@ const MOE_DEV_MAX: usize = 16;
 /// MOE_PREFILL_PIECE tokens (MoE is per token; the piece bounds the expert scratch: ~38 MB for 35B-A3B).
 /// ATSE_MOE_DEV_PREFILL=0: the host routing path for chunks.
 const MOE_PREFILL_PIECE: usize = 512;
+
+/// The prompt chunk the split plan's memory allowance was measured at (ATSE_VRAM_MARGIN_MIB, the shared work block).
+const PLAN_CHUNK: usize = 2048;
+
+/// 12-19: tokens per expert step of a prompt chunk: with the tensor-core expert kernels up to 4,096 (2,048 until 12-20: a
+/// 16K prompt of the 35B-A3B 3,783 -> 4,221 tok/s in chunks of 4,096; at most the chunk itself), else MOE_PREFILL_PIECE. ATSE_MOE_PIECE (a multiple of
+/// 256) overrides.
+fn moe_piece(ctx: &Context) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("ATSE_MOE_PIECE").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v >= 256 && *v % 256 == 0))
+        .unwrap_or_else(|| if ctx.moe_gemm_min_t().is_some() { 4096 } else { MOE_PREFILL_PIECE })
+}
 
 fn moe_dev_prefill() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2077,19 +2315,22 @@ struct MoeSegGraph {
 /// 12-17: tokens per step that moe_hio's page-locked copies cover (decode and verify steps, short prompt chunks).
 const MOE_HIO_T: usize = 256;
 
-fn moe_trace_add(v: [f64; 3], slots: usize) {
-    static S: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
+/// 12-19: kept apart by tokens per step (1 .. 8, more), since a mean over decode, verify and prompt steps hid the cause of a
+/// slow verify step: v = wait for the GPU, host copies + expert kernel launch + slot list, CPU experts, upload.
+fn moe_trace_add(t: usize, v: [f64; 4], slots: usize) {
+    static S: std::sync::Mutex<[([f64; 4], usize, usize); 10]> = std::sync::Mutex::new([([0.0; 4], 0, 0); 10]);
     let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..3 {
+    let g = &mut g[t.min(9)];
+    for i in 0..4 {
         g.0[i] += v[i];
     }
     g.1 += 1;
     g.2 += slots;
     if g.1 == 400 {
         let n = g.1 as f64;
-        eprintln!("[moe trace decode] per layer: wait+copy {:.0} us, cpu {:.0} us, upload {:.0} us, slots {:.2}",
-                  g.0[0] / n * 1e6, g.0[1] / n * 1e6, g.0[2] / n * 1e6, g.2 as f64 / n);
-        *g = ([0.0; 3], 0, 0);
+        eprintln!("[moe trace] t {t} per layer: wait {:.0} us, host {:.0} us, cpu {:.0} us, upload {:.0} us, slots {:.2}",
+                  g.0[0] / n * 1e6, g.0[1] / n * 1e6, g.0[2] / n * 1e6, g.0[3] / n * 1e6, g.2 as f64 / n);
+        *g = ([0.0; 4], 0, 0);
     }
 }
 
@@ -2129,6 +2370,9 @@ fn moe_stage_bytes(hx: &crate::moe_cpu::HostExpert) -> u64 {
     [&hx.g, &hx.u, &hx.d].iter().flat_map(|m| m.dev_parts()).map(|b| (b as u64 + 255) & !255).sum()
 }
 
+/// 12-20: page-locked memory held back while the cold experts are locked (moe_stage_build).
+const PIN_RESERVE: u64 = 256 << 20;
+
 /// X5c: the staging arena (the largest layer's cold experts) and each split layer's staged expert table. A layer whose
 /// cold experts the table cannot describe keeps the CPU path. None when no layer is split or the arena does not fit.
 fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Result<Option<(DeviceBuffer, u64, bool)>> {
@@ -2156,9 +2400,11 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
     // freed as the blocks fill, so the peak is one layer above the total.
     let all_cold: u64 = layers.iter().filter_map(|l| l.moe.as_ref()).filter(|m| !m.soff.is_empty())
         .flat_map(|m| m.experts.iter()).map(|ex| if let ExpertW::Host(hx) = ex { moe_stage_bytes(&hx.0) } else { 0 }).sum();
-    if pipe && crate::moe_cpu::avail_phys().is_some_and(|a| a < max + (3u64 << 30)) {
-        eprintln!("[atse] MoE split: cold experts not page-locked (< 3 GB of RAM would stay free): prompt chunks copy them \
-                   without overlap");
+    // ATSE_MOE_PIN_FLOOR_MIB: RAM that must stay free while the blocks are filled (default 512; 1024 until 12-21 left the lock off on an 8 GB card with 1.9 GB of RAM free)
+    let floor = std::env::var("ATSE_MOE_PIN_FLOOR_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20;
+    if pipe && crate::moe_cpu::avail_phys().is_some_and(|a| a < max + PIN_RESERVE + floor) {
+        eprintln!("[atse] MoE split: cold experts not page-locked ({:.1} GB of RAM free, too little would stay while loading): prompt chunks \
+                   copy them without overlap", crate::moe_cpu::avail_phys().unwrap_or(0) as f64 / 1e9);
         pipe = false;
     }
     let _ = all_cold;
@@ -2177,6 +2423,12 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
         }
     };
     let mut npin = (0usize, 0u64);
+    let mut pin_full = false;
+    let pin_limit = crate::moe_cpu::pin_limit();
+    let mut reserve = if pipe { ctx.pinned(PIN_RESERVE as usize).ok() } else { None };
+    if reserve.is_none() {
+        pin_full = pipe;
+    }
     let mut rank = 0usize;
     for l in layers.iter_mut() {
         let Some(m) = l.moe.as_mut().filter(|m| !m.soff.is_empty()) else { continue };
@@ -2221,7 +2473,16 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
         }
         let bytes: Vec<u8> = t.iter().flat_map(|x| x.to_le_bytes()).collect();
         m.stab = Some(ctx.upload(&bytes)?);
-        if pipe {
+        // 12-20: Windows lets a program page-lock about half of the RAM for the GPU, less what its other GPU memory takes
+        // (32 GB PC: refused past ~11.9 GB in this engine; then even a small copy fails and the load with it). A reserve
+        // held from the start goes back when a layer is refused, so small copies keep working; that layer and the
+        // remaining ones are copied from ordinary memory.
+        let cold_b: u64 = m.experts.iter().map(|ex| if let ExpertW::Host(hx) = ex { moe_stage_bytes(&hx.0) } else { 0 }).sum();
+        if pipe && npin.1 + cold_b > pin_limit {
+            pin_full = true;
+            reserve = None;
+        }
+        if pipe && !pin_full {
             let sz: u64 = m.experts.iter().map(|ex| if let ExpertW::Host(hx) = ex { moe_stage_bytes(&hx.0) } else { 0 }).sum();
             match ctx.pinned(sz as usize) {
                 Ok(mut pb) => {
@@ -2234,10 +2495,25 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
                         }
                     }
                     npin = (npin.0 + 1, npin.1 + sz);
+                    if moe_trace() {
+                        eprintln!("[moe pin] layer {} locked {:.0} MiB in all, RAM free {:.0} MiB, VRAM free {:.0} MiB", m.layer, npin.1 as f64 / 1048576.0,
+                                  crate::moe_cpu::avail_phys().unwrap_or(0) as f64 / 1048576.0, ctx.mem_info().map_or(0, |f| f.0) as f64 / 1048576.0);
+                    }
                     m.pin = Some(pb);
                 }
-                Err(e) => eprintln!("[atse] MoE layer {}: page-locked block ({:.0} MiB) refused ({e}): routed copies",
-                                    m.layer, sz as f64 / 1048576.0),
+                Err(_) => pin_full = true,
+            }
+            // the limit shows as a refused block or, after a block that just fitted, as a small copy that fails
+            if pin_full || tab.download(&mut raw).is_err() {
+                pin_full = true;
+                reserve = None;
+                // Windows takes a freed block back with a delay: wait until a small copy works again (2 s at most)
+                for _ in 0..40 {
+                    if tab.download(&mut raw).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
     }
@@ -2245,9 +2521,62 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize) -> Resul
               max as f64 / 1048576.0,
               if npin.0 > 0 { format!(", {} layers page-locked ({:.0} MiB), copies overlap the previous layer", npin.0,
                                       npin.1 as f64 / 1048576.0) } else { String::new() });
-    // the overlapped copies only when every split layer got its block
-    let all = layers.iter().filter_map(|l| l.moe.as_ref()).filter(|m| m.stab.is_some()).all(|m| m.pin.is_some());
-    Ok(Some((arena, max, pipe && all)))
+    // overlapped copies for the layers with a page-locked block; the others are copied when their turn comes
+    drop(reserve);
+    if pin_full {
+        eprintln!("[atse] MoE split: the system's limit for page-locked memory is reached: the other layers are copied without overlap");
+    }
+    Ok(Some((arena, max, pipe && npin.0 > 0)))
+}
+
+/// 12-20: the staging arenas are only used while a prompt chunk of `moe_stage_t`+ tokens runs. Between prompts they hold
+/// the next most used cold experts (`rank`: most used first): each gets a place in the two arenas and an entry in its
+/// layer's device table. Every step that reads that table with experts in RAM goes through moe_host_step, which copies
+/// them back first when a prompt has overwritten them (~550 MiB, ~20 ms).
+fn moe_guest_build(arena: DView, max: u64, layers: &mut [Layer], rank: &[(usize, usize)]) -> Result<Vec<MoePlace>> {
+    let mut out = Vec::new();
+    let mut tabs: BTreeMap<usize, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+    let mut off = 0u64;
+    for &(l, e) in rank {
+        let Some(m) = layers.get_mut(l).and_then(|x| x.moe.as_mut()) else { continue };
+        let n = match &m.experts[e] {
+            ExpertW::Host(hx) => moe_stage_bytes(&hx.0),
+            ExpertW::Gpu(_) => continue,
+        };
+        if m.on_peer.get(e).copied().unwrap_or(false) || m.pin.is_none() {
+            continue;
+        }
+        let (Some(stab), Some((tab, _))) = (m.stab.as_ref(), m.dev.as_ref()) else { continue };
+        if off + n > 2 * max {
+            break;
+        }
+        if let std::collections::btree_map::Entry::Vacant(v) = tabs.entry(l) {
+            let (mut a, mut b) = (vec![0u8; tab.bytes() as usize], vec![0u8; stab.bytes() as usize]);
+            tab.download(&mut a)?;
+            stab.download(&mut b)?;
+            v.insert((a, b));
+        }
+        let (t, st) = tabs.get_mut(&l).expect("just inserted");
+        let ent = moe_place_entry(st, e, m.spar as u64 * max + m.soff[e], off);
+        t[e * 56..(e + 1) * 56].copy_from_slice(&ent);
+        if m.guest.is_empty() {
+            m.guest = vec![std::cell::Cell::new(false); m.experts.len()];
+        }
+        m.guest[e].set(true);
+        out.push(MoePlace { l, e, off, cap: n });
+        off += n;
+    }
+    for (l, (t, _)) in &tabs {
+        if let Some((tab, _)) = layers[*l].moe.as_ref().and_then(|m| m.dev.as_ref()) {
+            tab.upload(t)?;
+        }
+    }
+    debug_assert!(off <= arena.bytes());
+    if !out.is_empty() {
+        eprintln!("[atse] MoE split: {} more experts ({:.0} MiB) on the GPU between prompts, in the staging arenas", out.len(),
+                  off as f64 / 1048576.0);
+    }
+    Ok(out)
 }
 
 /// X5: host-routed steps (prompt chunks) run the cold experts on the CPU (default) or upload each to the GPU
@@ -2580,9 +2909,12 @@ impl Loader<'_> {
             return Err(RuntimeError::Unsupported(format!(
                 "{name}: experts in system RAM take NRA or 5- / 6-bit symmetric matrices with groups of 32, 64 or 128")));
         }
-        let payload = f.tensor_data(name)?;
+        let mut payload = f.tensor_data(name)?;
         self.note_read(t.raw_size);
-        crate::moe_cpu::HostQ6::with_group(&payload, n, k, p.bits, p.group_size as usize).map(crate::moe_cpu::HostMat::Q6)
+        if p.sub6 {   // 12-19: two-level scales -> one f16 per group, as the kernels read them
+            payload = p.expand_sub6(&t.shape, &payload).map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))?.into();
+        }
+        crate::moe_cpu::HostQ6::with_levels(&payload, n, k, p.bits, p.group_size as usize, p.uneven).map(crate::moe_cpu::HostMat::Q6)
             .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))
     }
 
@@ -2799,12 +3131,18 @@ impl Loader<'_> {
                 Ok(Linear { w: Weights::Bf16(buf), n: n_total, k, parts: part_rows, q8_ok: true, res_on: true, mmq_res_on: true, mmq_actres_on: true, table_exact: false })
             }
             Encoding::Quant => {
-                let p = QuantParams::decode(&first.encoding_params).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                let stored = QuantParams::decode(&first.encoding_params).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                // 12-19: two-level scales stay as stored where the MoE kernels read them, else one f16 per group
+                let keep = entries.iter().all(|e| keep_sub6(&self.ctx, &e.0, &stored));
+                if stored.uneven && !self.ctx.has_moe_uneven5() {
+                    return Err(RuntimeError::Unsupported(format!("{}: 5-bit weights with uneven levels need a newer CUDA library", entries[0].0)));
+                }
+                let p = if keep { stored.clone() } else { stored.plain() };
                 let group = if p.group_size == 0 { k } else { p.group_size as usize };
                 // Q4b: 6-bit codes go 16 to 3 words through the GEMV
                 let per_word = match p.bits { 8 => 4, 6 => 16, _ => 8 };
                 // Q3: 5-bit (experts only) has no dense GEMV: the MoE kernels read it through the expert table
-                let fused_ok = self.fused_ok_bits && p.bits != 5 && k.is_multiple_of(8) && group.is_multiple_of(per_word);
+                let fused_ok = self.fused_ok_bits && p.bits != 5 && !keep && k.is_multiple_of(8) && group.is_multiple_of(per_word);
                 // The fused payload is [codes of all parts][scales of all parts][mins of all parts];
                 // upload each part's sections directly to their offsets.
                 let total = p.layout(&[n_total as u64, k as u64]).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
@@ -2812,6 +3150,15 @@ impl Loader<'_> {
                 let (mut q_off, mut s_off, mut m_off) = (0u64, total.q_bytes, total.q_bytes + total.scale_bytes);
                 for (name, n, f, _) in &entries {
                     let l = p.layout(&[*n as u64, k as u64]).map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                    if stored.sub6 && !keep {   // 12-19: two-level scales expanded on the host
+                        let x = stored.expand_sub6(&[*n as u64, k as u64], &f.tensor_data(name)?)
+                            .map_err(|e| RuntimeError::Unsupported(format!("{name}: {e}")))?;
+                        self.ctx.upload_into(buf.view().slice(q_off, l.q_bytes)?, &x[..l.q_bytes as usize])?;
+                        self.ctx.upload_into(buf.view().slice(s_off, l.scale_bytes)?, &x[l.q_bytes as usize..])?;
+                        q_off += l.q_bytes;
+                        s_off += l.scale_bytes;
+                        continue;
+                    }
                     // the stored payload is [codes][scales][mins]: each section streamed to its offset
                     self.stream_into(f, name, 0, l.q_bytes, buf.view().slice(q_off, l.q_bytes)?)?;
                     self.stream_into(f, name, l.q_bytes, l.scale_bytes, buf.view().slice(s_off, l.scale_bytes)?)?;
@@ -2823,7 +3170,7 @@ impl Loader<'_> {
                     m_off += l.min_bytes;
                 }
                 Ok(Linear {
-                    w: Weights::Quant { p: buf, group, bits: p.bits, sym: p.symmetric, fused_ok },
+                    w: Weights::Quant { p: buf, group, bits: p.bits, sym: p.symmetric, fused_ok, sub6: p.sub6, uneven: p.uneven },
                     n: n_total,
                     k,
                     parts: part_rows,
@@ -2882,6 +3229,7 @@ impl Engine {
         let mut peer_sel: Option<Vec<Vec<bool>>> = None;
         let mut ld = Loader { model: &model, ctx: &ctx, fused_ok_bits: true, ecsq_exec: opts.ecsq_exec, read: Default::default(), cold: None };
         let mut stage_min_t: Option<usize> = None;
+        let mut cold_rank: Vec<(usize, usize)> = Vec::new();
         let (h, d, qd, kvd, i) = (c.hidden, c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim, c.intermediate);
         // 2026-11-29 defaults (kvc8_env / prefill_tc_env): explicit switches win; unset = on where supported
         let kv8_env = std::env::var("ATSE_KV8").is_ok_and(|v| v.starts_with('1'));
@@ -2976,6 +3324,15 @@ impl Engine {
         // X6 (2026-12-14): the hybrid MoE's MTP layer has a routed MLP (loaded with load_mlp, always on the GPU)
         let mtp_on = hyb && ld.has("mtp.fc.weight") && mtp_env()
             && (c.moe.is_none() || ld.has("mtp.layers.0.mlp.gate.weight"));
+        // 12-19: a MoE file larger than the free GPU memory is split anyway: its quantized input embedding stays in
+        // system RAM (one row per token is read), the room goes to experts. ATSE_MOE_HOST_EMBED=0 keeps it on the GPU.
+        if hyb && c.moe.is_some() && embed_quantized && !opts.embedding_on_host
+            && std::env::var("ATSE_MOE_HOST_EMBED").map_or(true, |v| v.trim() != "0")
+            && std::fs::metadata(path).is_ok_and(|md| ctx.mem_info().is_ok_and(|f| md.len() > f.0)) {
+            opts.embedding_on_host = true;
+        }
+        let share = if hyb && work_share_env() && hyb_kvq.is_none() && moe_dev_env() && ctx.has_moe_dev()
+            && c.moe.as_ref().is_some_and(|m| m.softmax) { WorkShare::plan(&ctx, &c, &opts, mtp_on) } else { None };
         // One exact arena for every large persistent buffer (weights, KV cache):
         // separate cudaMallocs are rounded to 2 MiB each by the driver.
         {
@@ -2994,6 +3351,10 @@ impl Engine {
                 let b = match t.encoding {
                     Encoding::Dense => Context::arena_part(atse_core::checked_numel(&t.shape).unwrap_or(0) * 2),
                     Encoding::Nra => nra_device_bytes(&t).unwrap_or_else(|| Context::arena_part(t.raw_size)),
+                    // two-level scales take the plain layout's bytes in memory (unless the MoE kernels read them as stored)
+                    Encoding::Quant => Context::arena_part(QuantParams::decode(&t.encoding_params).ok()
+                        .filter(|p| p.sub6 && !keep_sub6(&ctx, name, p))
+                        .and_then(|p| p.plain().layout(&t.shape).ok()).map_or(t.raw_size, |l| l.total)),
                     _ => Context::arena_part(t.raw_size),
                 };
                 match expert_of(name).filter(|&(l, e)| l < exp_bytes.len() && e < exp_bytes[l].len()) {
@@ -3015,7 +3376,7 @@ impl Engine {
             // allocated lazily, they ran out of memory at 32K context on the split file)
             if mtp_on && spec_snap_env() && ctx.has_hyb_snap() {
                 if let Some(hy) = c.hybrid.as_ref() {
-                    let (cb, sb) = tok_snap_bytes(hy, c.layers);
+                    let (cb, sb) = tok_snap_bytes(&c, hy);
                     need += Context::pool_round(cb) + Context::pool_round(sb);
                 }
             }
@@ -3026,6 +3387,31 @@ impl Engine {
                 // save, draft head and verify segment graphs come at the first speculative steps (the per-token
                 // snapshots are in `need` since T1; ATSE_MTP_MEM=1 prints what the rest takes: trim this from that)
                 let margin = margin + if mtp_on { 448 << 20 } else { 0 };
+                // 12-19: expert scratch of the larger prompt pieces, and room the caller needs after the load (the server:
+                // the caches of --parallel users); both only move experts to system RAM, the load check stays the same
+                let margin = margin + c.moe.as_ref().filter(|_| ctx.has_moe_dev()).map_or(0, |m| {
+                    let s = |t: usize| ctx.moe_b4_scratch(t.min(opts.prefill_chunk.min(PLAN_CHUNK)), m.top_k, c.hidden, m.inter).unwrap_or(0);
+                    s(moe_piece(&ctx)).saturating_sub(s(MOE_PREFILL_PIECE))
+                }) + (std::env::var("ATSE_VRAM_RESERVE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) << 20);
+                // 12-19: what the shared work block and the small draft logits no longer take of the allowance
+                // 12-20: the saving at the chunk the allowance was measured at; what a larger chunk needs on top is added
+                // (before, its larger "saving" put more experts on the card: 8,192 overfilled it, ~650 tok/s)
+                let base = share.as_ref().and_then(|_| WorkShare::plan(&ctx, &c,
+                    &EngineOptions { prefill_chunk: opts.prefill_chunk.min(PLAN_CHUNK), ..opts.clone() }, mtp_on));
+                let margin = margin + share.as_ref().zip(base.as_ref()).zip(c.moe.as_ref()).map_or(0, |((s, b), m)| {
+                    let vd = c.hybrid.as_ref().map_or(0, |hy| hy.v_heads * hy.v_dim).max(c.heads * c.head_dim);
+                    // Work / MoeWork rows outside the shared block: x xn o mx mo, attn, g u, router logits + top-k; xb
+                    let row = 4 * (5 * c.hidden + vd + 2 * m.shared_inter + m.experts + 2 * m.top_k + 8)
+                        + 9 * c.hidden.max(vd).max(m.shared_inter) / 4;
+                    s.total.saturating_sub(b.total) + (opts.prefill_chunk.saturating_sub(PLAN_CHUNK) * row) as u64
+                });
+                let margin = margin.saturating_sub(base.as_ref().map_or(0, |s| s.apart.saturating_sub(s.total)
+                    + if mtp_on { ((MAX_BATCH - MTP_LOGIT_ROWS) * c.vocab * 4) as u64 } else { 0 }));
+                // room kept free past the allowance: with a card filled to ~16,000 of 16,303 MiB (desktop included) Windows
+                // moved part of the engine's memory to system RAM in 2 of 3 server starts and every speed halved
+                let margin = margin + if share.is_some() {
+                    std::env::var("ATSE_VRAM_ROOM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) << 20
+                } else { 0 };
                 let split_ok = c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_cold_skip();
                 // X5c: the host-to-GPU copy bandwidth decides whether prompt chunks stage cold experts (measured before
                 // the free memory is read; its test buffer goes back to the driver)
@@ -3043,9 +3429,10 @@ impl Engine {
                     let pm = std::env::var("ATSE_MOE_PEER_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(384) << 20;
                     f.saturating_sub(pm)
                 });
-                let (hot, cold, smt, psel) = moe_split_plan(&c, path, &exp_bytes, need, free, margin, split_ok, stage,
+                let (hot, cold, smt, psel, rank) = moe_split_plan(&c, path, &exp_bytes, need, free, margin, split_ok, stage,
                                                             peer_budget)?;
                 stage_min_t = smt;
+                cold_rank = rank;
                 need += hot;
                 ld.cold = cold;
                 peer_sel = psel;
@@ -3291,6 +3678,26 @@ impl Engine {
                 nra_k = nra_k.max(lin.k);
             }
         }
+        let block = match &share {
+            Some(s) => {
+                opts.attention_block = opts.attention_block.min(SHARE_ATTN_BLOCK);
+                Some(std::sync::Arc::new(ctx.alloc(s.total)?))
+            }
+            None => None,
+        };
+        // a part of the shared block, or a buffer of its own
+        let sh = |name: &str, n: usize| -> Result<DeviceBuffer> {
+            match (&share, &block) {
+                (Some(s), Some(b)) => {
+                    let p = s.get(b, name)?;
+                    if p.bytes() < (n * 4) as u64 {
+                        return Err(RuntimeError::Unsupported(format!("shared work block: {name} planned too small")));
+                    }
+                    Ok(p)
+                }
+                _ => Ok(f(n)?),
+            }
+        };
         let work = Work {
             x: f(t * h)?,
             xn: f(t * h)?,
@@ -3303,9 +3710,9 @@ impl Engine {
             } else {
                 ((t * widest * 2) as u64).max(Context::nra_mmq_scratch_bytes(t, widest))
             })?,
-            q: f(t * qr)?,
-            k: f(t * kvd)?,
-            v: f(t * kvd)?,
+            q: sh("q", t * qr)?,
+            k: sh("k", t * kvd)?,
+            v: sh("v", t * kvd)?,
             // Hybrid linear layers write their value_dim-wide output here too
             attn: f(t * qd.max(c.hybrid.as_ref().map_or(0, |hy| hy.v_heads * hy.v_dim)))?,
             o: f(t * h)?,
@@ -3318,13 +3725,15 @@ impl Engine {
             // 2026-11-30 (step H): with tc prefill every multi-token attention skips this scratch; single-token
             // steps (decode, verify, split partials) need one query's worth: heads x (2 n_ctx + 256) floats
             // packed hybrid cache: only the decode kernel's split partials (prompt attention needs no scratch)
-            scores: ctx.alloc(match hyb_kvq {
+            scores: if block.is_some() { sh("scores", 0)? } else { ctx.alloc(match hyb_kvq {
                 Some(_) if !hyb_kvq_ref() => ctx.hyb_kvq_decode_scratch_bytes(c.heads, hyb_kvq_nsplit(opts.max_tokens))
                     .ok_or_else(|| RuntimeError::Unsupported("hyb_kvq: no decode scratch size".into()))?,
                 _ => Context::attention_scratch_bytes(if attn_tc { 1 } else { t.min(opts.attention_block.max(1)) }, c.heads, d, opts.max_tokens),
-            })?,
-            deq: if max_quant > 0 { Some(ctx.alloc((max_quant * 2).min(opts.dequant_scratch_bytes.max(4096)) as u64)?) } else { None },
-            ytile: if max_quant * 2 > opts.dequant_scratch_bytes.max(4096) {
+            })? },
+            deq: if max_quant > 0 && block.is_some() { Some(sh("deq", 0)?) } else if max_quant > 0 { Some(ctx.alloc((max_quant * 2).min(opts.dequant_scratch_bytes.max(4096)) as u64)?) } else { None },
+            ytile: if max_quant * 2 > opts.dequant_scratch_bytes.max(4096) && block.is_some() {
+                Some(sh("ytile", 0)?)
+            } else if max_quant * 2 > opts.dequant_scratch_bytes.max(4096) {
                 Some(ctx.alloc(opts.dequant_scratch_bytes.max(4096) as u64)?)
             } else {
                 None
@@ -3364,8 +3773,9 @@ impl Engine {
                     glog: f(t)?,
                     sg: f(t)?,
                     dev_scratch: if moe_dev_env() && ctx.has_moe_dev() && layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.dev.is_some())) {
-                        let cap = if moe_dev_prefill() { MOE_PREFILL_PIECE } else { MOE_DEV_MAX };
-                        Some(ctx.alloc(ctx.moe_b4_scratch(t.min(cap), m.top_k, h, m.inter)?)?)
+                        let cap = if moe_dev_prefill() { moe_piece(&ctx) } else { MOE_DEV_MAX };
+                        let b = ctx.moe_b4_scratch(t.min(cap), m.top_k, h, m.inter)?;
+                        Some(if block.is_some() { sh("moe", b.div_ceil(4) as usize)? } else { ctx.alloc(b)? })
                     } else {
                         None
                     },
@@ -3453,13 +3863,13 @@ impl Engine {
                 let (kd, vd) = (hy.k_heads * hy.k_dim, hy.v_heads * hy.v_dim);
                 let cc = 2 * kd + vd;
                 Some(HybWork {
-                    lqkv: f(t * cc)?,
-                    lconv: f(t * cc)?,
-                    lz: f(t * vd)?,
-                    lb: f(t * hy.v_heads)?,
-                    la: f(t * hy.v_heads)?,
-                    lgb: f(t * 2 * hy.v_heads)?,
-                    qc: f(t * qd)?,
+                    lqkv: sh("lqkv", t * cc)?,
+                    lconv: sh("lconv", t * cc)?,
+                    lz: sh("lz", t * vd)?,
+                    lb: sh("lb", t * hy.v_heads)?,
+                    la: sh("la", t * hy.v_heads)?,
+                    lgb: sh("lgb", t * 2 * hy.v_heads)?,
+                    qc: sh("qc", t * qd)?,
                 })
             }
             None => None,
@@ -3472,8 +3882,8 @@ impl Engine {
             Some((fc, pre_e, pre_h, layer, norm)) if embed.is_some() || embed_q.is_some() || host_embed.is_some()
                 || host_embed_q.is_some() => {
                 let ring = t + 8;
-                Some(Mtp { fc, pre_e, pre_h, layer, norm, cat: f(t.max(MAX_BATCH) * 2 * h)?, hid: f(ring.max(MAX_BATCH) * h)?,
-                           ring, cap: opts.max_tokens, oh: f(h)?, logits: f(MAX_BATCH * c.vocab)?, am: f(MAX_BATCH)?, tok: vec![0; ring], lo: 0, hi: 0, len: 0, track: false,
+                Some(Mtp { fc, pre_e, pre_h, layer, norm, cat: sh("cat", t.max(MAX_BATCH) * 2 * h)?, hid: f(ring.max(MAX_BATCH) * h)?,
+                           ring, cap: opts.max_tokens, oh: f(h)?, logits: RefCell::new(f(MTP_LOGIT_ROWS * c.vocab)?), am: f(MAX_BATCH)?, tok: vec![0; ring], lo: 0, hi: 0, len: 0, track: false,
                            drafted: 0 })
             }
             _ => None,
@@ -3494,6 +3904,30 @@ impl Engine {
             }
             _ => None,
         };
+        let moe_guests = match &moe_arena {
+            Some((a, max, true)) if std::env::var("ATSE_MOE_GUESTS").map_or(true, |v| v.trim() != "0") => {
+                moe_guest_build(a.view(), *max, &mut layers, &cold_rank)?
+            }
+            _ => Vec::new(),
+        };
+        let moe_loan_rank: Vec<(usize, usize)> = cold_rank.iter().copied().filter(|&(l, e)| {
+            layers.get(l).and_then(|x| x.moe.as_ref()).is_some_and(|m| {
+                matches!(m.experts[e], ExpertW::Host(_)) && m.pin.is_some() && m.stab.is_some() && m.dev.is_some()
+                    && !m.on_peer.get(e).copied().unwrap_or(false)
+            })
+        }).collect();
+        let follow = !moe_loan_rank.is_empty() && std::env::var("ATSE_MOE_FOLLOW").map_or(true, |v| v.trim() != "0");
+        let moe_prior = match c.moe.as_ref().filter(|_| follow) {
+            Some(m) => moe_use_prior(path, c.layers - m.first_dense, m.experts).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let moe_conv_buf = match c.moe.as_ref().filter(|_| !moe_prior.is_empty() && moe_arena.is_some()) {
+            Some(m) => Some(ctx.alloc(((c.layers - m.first_dense) * MOE_FOLLOW_T * m.top_k * 4) as u64)?),
+            None => None,
+        };
+        for m in layers.iter_mut().filter_map(|l| l.moe.as_mut()).filter(|m| m.n_host > 0) {
+            m.loan = vec![std::cell::Cell::new(false); m.experts.len()];
+        }
         // X2: every MoE layer routed on the device (decode steps): CUDA graphs as asked
         let moe_dev_all = c.moe.is_some() && c.moe.as_ref().is_some_and(|m| m.softmax) && moe_dev_env() && ctx.has_moe_dev()
             && layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.dev.is_some()))
@@ -3519,6 +3953,7 @@ impl Engine {
             _ => None,
         };
         let mut engine = Engine {
+            work_shared: share.is_some(),
             moe_dev_all,
             moe_seg_graphs,
             moe_seg: None,
@@ -3532,6 +3967,22 @@ impl Engine {
             moe_stage_t: stage_min_t.unwrap_or(usize::MAX),
             moe_arena_held: RefCell::new((usize::MAX, Vec::new())),
             moe_arena_copy: std::cell::Cell::new([usize::MAX; 2]),
+            moe_guests: RefCell::new(moe_guests),
+            moe_conv: RefCell::new(vec![0.0; moe_prior.len()]),
+            moe_conv_step: RefCell::new((0, Vec::new())),
+            moe_prior,
+            moe_conv_buf,
+            moe_conv_n: std::cell::Cell::new(0),
+            moe_conv_on: std::cell::Cell::new(false),
+            moe_guest_ok: std::cell::Cell::new(false),
+            moe_loans: RefCell::new(Vec::new()),
+            moe_loan_rank,
+            moe_loan_next: std::cell::Cell::new(0),
+            moe_loan_on: std::cell::Cell::new(false),
+            moe_loan_lv: std::cell::Cell::new((0, 0)),
+            moe_loan_tick: std::cell::Cell::new(0),
+            hyb_attn_tc: hyb && c.head_dim == 256 && std::env::var("ATSE_HYB_ATTN_TC").map_or(true, |v| v.trim() != "0")
+                && ctx.has_hyb_attn_prefill(c.heads, c.kv_heads),
             moe_learn: (layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.n_host > 0))
                 && std::env::var("ATSE_MOE_LEARN").map_or(true, |v| v != "0"))
                 .then(|| c.moe.as_ref().map(|m| RefCell::new(MoeLearn::new(path, c.layers - m.first_dense, m.experts))))
@@ -3571,6 +4022,7 @@ impl Engine {
             hyb: hyb_work,
             snaps: Vec::new(),
             snap_free: Vec::new(),
+            next_con: None,
             snap_cap: if hyb { hyb_snapshots_env() } else { 0 },
             snap_tick: 0,
             hyb_tab: None,
@@ -3582,10 +4034,12 @@ impl Engine {
             draft_ids: Vec::new(),
             tok_snap: None,
             tok_snap_on: std::cell::Cell::new(false),
+            batch_snap: std::cell::Cell::new(false),
             tok_snap_off: false,
             hyb_att_scratch: None,
             batch_graphs: BTreeMap::new(),
             batch_graphs_off: false,
+            batch_moe_segs: BTreeMap::new(),
             spec_snap: None,
             batch_segs: RefCell::new(None),
             hyb_kv8,
@@ -3903,14 +4357,290 @@ impl Engine {
         Ok(ctx.copy_2d(dv, c1u * row, sv, c0u * row, n * row, kh)?)
     }
 
+    /// 12-19: a split MoE model planned its work buffers and has them: only the room Windows needs stays free.
+    fn vram_margin(&self) -> u64 {
+        let dflt = if self.work_shared { 300 } else { 768 };
+        (std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(dflt) << 20) + Self::vram_keep()
+    }
+
+    /// 12-21: ATSE_VRAM_KEEP_MIB: VRAM that users' caches and lent experts leave free for other programs, on top of the
+    /// margin (default 0; the load itself follows ATSE_VRAM_ROOM_MIB). Also makes a large card stand for a small one.
+    fn vram_keep() -> u64 {
+        std::env::var("ATSE_VRAM_KEEP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    }
+
+    /// 12-20: lend the VRAM that users' caches do not need now to the most used experts still in RAM (a split MoE
+    /// model served to several users keeps room for their caches, mostly unused while few or short chats run). Off
+    /// until [`Self::moe_loans_set`]; ATSE_MOE_LOANS=0 keeps it off. Also hands blocks back when another program left
+    /// less than the margin free. Returns the experts lent a place now.
+    pub fn moe_loans_fill(&self) -> Result<usize> {
+        if !self.moe_loan_on.get() {
+            return Ok(0);
+        }
+        self.moe_loans_low()?;
+        let high = self.moe_loan_lv.get().1;
+        let Ok((mut free, _)) = self.ctx.mem_info() else { return Ok(self.moe_loan_next.get()) };
+        let held = self.moe_guests.borrow().len();
+        while free >= high + MOE_LOAN_BLOCK && self.moe_loan_next.get() + held < self.moe_loan_rank.len() {
+            let Ok(buf) = self.ctx.alloc(MOE_LOAN_BLOCK) else { break };
+            let (mut off, mut ex) = (0u64, Vec::new());
+            for &(l, e) in &self.moe_loan_rank {
+                let m = self.layers[l].moe.as_ref().expect("a lent expert's layer");
+                if m.guest.get(e).is_some_and(|c| c.get()) || m.loan[e].get() {
+                    continue;
+                }
+                let ExpertW::Host(hx) = &m.experts[e] else { break };
+                let n = moe_stage_bytes(&hx.0);
+                if off + n > MOE_LOAN_BLOCK {
+                    break;
+                }
+                let tab = &m.dev.as_ref().expect("expert table").0;
+                let ent = self.ctx.download_i32(m.stab.as_ref().expect("staged table").view().slice((e * 56) as u64, 56)?, 14)?;
+                let ent: Vec<u8> = ent.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let (arena, amax, _) = self.moe_arena.as_ref().expect("a pinned block's arena");
+                let ent = moe_place_entry(&ent, 0, arena.view().ptr() + m.spar as u64 * amax + m.soff[e], buf.view().ptr() + off);
+                self.moe_place_copy(m, e, n, buf.view().slice(off, n)?)?;
+                self.ctx.upload_into(tab.view().slice((e * 56) as u64, 56)?, &ent)?;
+                m.loan[e].set(true);
+                ex.push(MoePlace { l, e, off, cap: n });
+                off += n;
+            }
+            if ex.is_empty() {
+                break;
+            }
+            self.moe_loan_next.set(self.moe_loan_next.get() + ex.len());
+            self.moe_loans.borrow_mut().push(MoeLoan { buf, ex });
+            free = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+        }
+        Ok(self.moe_loan_next.get())
+    }
+
+    /// A cold expert's bytes from its layer's page-locked block to a place in VRAM, in stream order, without waiting.
+    fn moe_place_copy(&self, m: &MoeLayer, e: usize, n: u64, dst: DView) -> Result<()> {
+        let pb = m.pin.as_ref().expect("a placed expert's page-locked block");
+        debug_assert!(m.soff[e] + n <= pb.len() as u64);
+        // SAFETY: the expert's slot of the layer's page-locked block, owned by the layer, never written after load
+        let src = unsafe { std::slice::from_raw_parts(pb.as_ptr().cast::<u8>().add(m.soff[e] as usize), n as usize) };
+        Ok(unsafe { self.ctx.upload_into_nowait(dst, src)? })
+    }
+
+    /// 12-20: a request starts that keeps `keep` of the cached tokens. Less than half of them: a new conversation, which
+    /// starts from the places of the model's statistics, so that the same request gives the same text whatever ran before
+    /// (an expert that moves between the CPU and the GPU changes the rounding). Otherwise the recorded use goes on.
+    fn moe_conv_start(&self, keep: usize) -> Result<()> {
+        if self.moe_prior.is_empty() {
+            return Ok(());
+        }
+        self.moe_conv_commit();
+        if keep * 2 < self.seq_len || keep == 0 {
+            self.moe_follow_reset()?;
+            self.moe_conv_on.set(true);
+            return Ok(());
+        }
+        self.moe_conv_on.set(true);
+        self.moe_conv_n.set(0);
+        Ok(())
+    }
+
+    /// The last step's routing joins the conversation's use, without the tokens that were dropped again (rejected drafts),
+    /// so that drafts and plain decoding record the same.
+    fn moe_conv_commit(&self) {
+        let (p0, v) = std::mem::take(&mut *self.moe_conv_step.borrow_mut());
+        let k = self.config.moe.as_ref().map_or(1, |m| m.top_k);
+        let n = self.seq_len.saturating_sub(p0) * k;
+        v.iter().for_each(|(ml, ix)| self.moe_conv_add(*ml, &ix[..n.min(ix.len())]));
+    }
+
+    fn moe_conv_add(&self, ml: usize, ix: &[i32]) {
+        let mut cv = self.moe_conv.borrow_mut();
+        let ne = self.config.moe.as_ref().map_or(0, |m| m.experts);
+        if let Some(row) = cv.get_mut(ml * ne..(ml + 1) * ne) {
+            ix.iter().filter_map(|&e| usize::try_from(e).ok()).for_each(|e| if e < ne { row[e] += 1.0 });
+        }
+    }
+
+    /// 12-20: several users (no single conversation to follow) or a new conversation: the places go back to the most used
+    /// experts of the model's statistics, in the order lending uses, and nothing is recorded until a conversation starts.
+    pub fn moe_follow_reset(&self) -> Result<()> {
+        self.moe_conv.borrow_mut().fill(0.0);
+        self.moe_conv_step.borrow_mut().1.clear();
+        self.moe_conv_n.set(0);
+        self.moe_conv_on.set(false);
+        self.moe_follow()
+    }
+
+    /// 12-20: between a prompt and its answer: the places outside the fixed set (arena guests, lent blocks) go to the cold
+    /// experts this conversation uses most, so the CPU has fewer to run. Never during an answer (see moe_loans_low).
+    /// On since 12-21 (one user, 4 starts each: +7 % first answers, +10 % second ones, first token of a new conversation
+    /// +28 ms); ATSE_MOE_FOLLOW=0: the places keep the experts of the model's statistics.
+    fn moe_follow(&self) -> Result<()> {
+        let Some(mc) = self.config.moe.as_ref().filter(|_| !self.moe_prior.is_empty()) else { return Ok(()) };
+        let (mut guests, mut loans) = (self.moe_guests.borrow_mut(), self.moe_loans.borrow_mut());
+        let places = guests.len() + loans.iter().map(|b| b.ex.len()).sum::<usize>();
+        if places == 0 {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let (fd, ne, k) = (mc.first_dense, mc.experts, mc.top_k);
+        self.moe_conv_commit();
+        let n = self.moe_conv_n.take();
+        if let (Some(b), true) = (&self.moe_conv_buf, n > 0) {
+            let row = MOE_FOLLOW_T * k;
+            let ix = self.ctx.download_i32(b.view(), (self.config.layers - fd) * row)?;
+            ix.chunks_exact(row).enumerate().for_each(|(ml, r)| self.moe_conv_add(ml, &r[..n * k]));
+        }
+        let cv = self.moe_conv.borrow();
+        let w = MOE_FOLLOW_PRIOR * k as f64;
+        let mut order: Vec<(f64, usize)> = self.moe_loan_rank.iter().enumerate()
+            .map(|(i, &(l, e))| (w * self.moe_prior[(l - fd) * ne + e] + cv[(l - fd) * ne + e], i)).collect();
+        if self.moe_conv_on.get() {
+            order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
+        order.truncate(places);
+        let want: std::collections::HashSet<(usize, usize)> = order.iter().map(|&(_, i)| self.moe_loan_rank[i]).collect();
+        // the wanted experts without a place, most used first, with their bytes (formats differ, so sizes do)
+        let mut incoming: std::collections::VecDeque<(usize, usize, u64)> = order.iter().filter_map(|&(_, i)| {
+            let (l, e) = self.moe_loan_rank[i];
+            let m = self.layers[l].moe.as_ref().expect("a ranked expert's layer");
+            match &m.experts[e] {
+                ExpertW::Host(hx) if !(m.guest.get(e).is_some_and(|c| c.get()) || m.loan[e].get()) => {
+                    Some((l, e, moe_stage_bytes(&hx.0)))
+                }
+                _ => None,
+            }
+        }).collect();
+        let (arena, amax, _) = self.moe_arena.as_ref().expect("a placed expert's arena");
+        let ok = self.moe_guest_ok.get();
+        let mut tabs: BTreeMap<usize, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+        let mut load = |l: usize, tabs: &mut BTreeMap<usize, (Vec<u8>, Vec<u8>)>| -> Result<()> {
+            if let std::collections::btree_map::Entry::Vacant(v) = tabs.entry(l) {
+                let m = self.layers[l].moe.as_ref().expect("a ranked expert's layer");
+                let get = |b: &DeviceBuffer| -> Result<Vec<u8>> {
+                    Ok(self.ctx.download_i32(b.view(), ne * 14)?.iter().flat_map(|x| x.to_le_bytes()).collect())
+                };
+                v.insert((get(&m.dev.as_ref().expect("expert table").0)?, get(m.stab.as_ref().expect("staged table"))?));
+            }
+            Ok(())
+        };
+        let mut moved = 0usize;
+        let mut swap = |p: &mut MoePlace, base: DView, guest: bool| -> Result<()> {
+            if want.contains(&(p.l, p.e)) {
+                return Ok(());
+            }
+            // 12-21: the most used one that fits; one too large for this place waits for a larger place
+            let Some(at) = incoming.iter().position(|x| x.2 <= p.cap) else { return Ok(()) };
+            let (l, e, n) = incoming.remove(at).expect("found above");
+            let m = self.layers[l].moe.as_ref().expect("a ranked expert's layer");
+            load(p.l, &mut tabs)?;
+            load(l, &mut tabs)?;
+            let old = self.layers[p.l].moe.as_ref().expect("a placed expert's layer");
+            // a cold expert's entry: no addresses, format 0 (moe_dev_table)
+            tabs.get_mut(&p.l).expect("loaded").0[p.e * 56..(p.e + 1) * 56].fill(0);
+            if guest { old.guest[p.e].set(false) } else { old.loan[p.e].set(false) }
+            let (t, st) = tabs.get_mut(&l).expect("loaded");
+            let ent = moe_place_entry(st, e, arena.view().ptr() + m.spar as u64 * amax + m.soff[e], base.ptr() + p.off);
+            t[e * 56..(e + 1) * 56].copy_from_slice(&ent);
+            if guest { m.guest[e].set(true) } else { m.loan[e].set(true) }
+            // the arenas were overwritten by a prompt: moe_guests_load copies every guest before the next step
+            if !guest || ok {
+                self.moe_place_copy(m, e, n, base.slice(p.off, n)?)?;
+            }
+            (p.l, p.e) = (l, e);
+            moved += 1;
+            Ok(())
+        };
+        for b in loans.iter_mut() {
+            let v = b.buf.view();
+            b.ex.iter_mut().try_for_each(|p| swap(p, v, false))?;
+        }
+        guests.iter_mut().try_for_each(|p| swap(p, arena.view(), true))?;
+        for (l, (t, _)) in &tabs {
+            self.ctx.upload_into(self.layers[*l].moe.as_ref().and_then(|m| m.dev.as_ref()).expect("expert table").0.view(), t)?;
+        }
+        if moe_trace() {
+            eprintln!("[moe follow] {moved} of {places} places changed, {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(())
+    }
+
+    /// 12-20: blocks back while less VRAM is free than the low mark. Called during answers, which never lend more: an
+    /// expert that moves between the CPU and the GPU changes the rounding, and drafts would no longer give exactly the
+    /// text of plain decoding.
+    pub fn moe_loans_low(&self) -> Result<()> {
+        if !self.moe_loan_on.get() || self.moe_loans.borrow().is_empty() {
+            return Ok(());
+        }
+        while self.ctx.mem_info().is_ok_and(|(f, _)| f < self.moe_loan_lv.get().0) && self.moe_loan_return()? {}
+        Ok(())
+    }
+
+    /// 12-20: tokens routed so far per (MoE layer, expert), layer by layer; empty unless experts are split GPU / RAM and
+    /// usage is recorded (ATSE_MOE_LEARN, on by default).
+    pub fn moe_use_counts(&self) -> Vec<u64> {
+        self.moe_learn.as_ref().map(|l| l.borrow().cnt.clone()).unwrap_or_default()
+    }
+
+    /// Experts lent a place now, and the blocks' bytes.
+    pub fn moe_loans_now(&self) -> (usize, u64) {
+        (self.moe_loan_next.get(), self.moe_loans.borrow().len() as u64 * MOE_LOAN_BLOCK)
+    }
+
+    /// The last lent block back to the driver (its experts run on the CPU again); false when none is lent.
+    fn moe_loan_return(&self) -> Result<bool> {
+        let Some(loan) = self.moe_loans.borrow_mut().pop() else { return Ok(false) };
+        for &MoePlace { l, e, .. } in &loan.ex {
+            let m = self.layers[l].moe.as_ref().expect("a lent expert's layer");
+            // a cold expert's entry: no addresses, format 0 (moe_dev_table)
+            self.ctx.upload_into(m.dev.as_ref().expect("expert table").0.view().slice((e * 56) as u64, 56)?, &[0u8; 56])?;
+            m.loan[e].set(false);
+        }
+        self.moe_loan_next.set(self.moe_loan_next.get() - loan.ex.len());
+        self.ctx.synchronize()?;
+        drop(loan);
+        self.ctx.pool_trim()?;
+        Ok(true)
+    }
+
+    /// 12-20: one user's loops call this every step: every 32nd looks at the free VRAM. When a browser or a video needs
+    /// more of it, CUDA's free figure reaches 0 ~300 MiB before Windows moves the engine's memory to system RAM (which
+    /// halves the speed), so blocks go back in time.
+    fn moe_loans_tick(&self) -> Result<()> {
+        let n = self.moe_loan_tick.get().wrapping_add(1);
+        self.moe_loan_tick.set(n);
+        if n % 32 == 0 {
+            self.moe_loans_low()?;
+        }
+        Ok(())
+    }
+
+    /// Turn lending on (and lend now) or off (every block back); returns (experts lent a place, blocks' bytes).
+    /// `single`: one request at a time, whose caches exist already: blocks may take all but ~192 MiB of what CUDA calls
+    /// free. Otherwise the VRAM margin for new users' caches stays free.
+    pub fn moe_loans_set(&self, on: bool, single: bool) -> Result<(usize, u64)> {
+        let m = self.vram_margin();
+        self.moe_loan_lv.set(if single { (Self::vram_keep() + (48 << 20), Self::vram_keep() + (192 << 20)) } else { (m, m + MOE_LOAN_SLACK) });
+        let env = std::env::var("ATSE_MOE_LOANS").map_or(true, |v| v.trim() != "0");
+        self.moe_loan_on.set(on && env && !self.moe_loan_rank.is_empty());
+        if self.moe_loan_on.get() {
+            self.ctx.pool_trim()?;
+            self.moe_loans_fill()?;
+        } else {
+            while self.moe_loan_return()? {}
+        }
+        Ok(self.moe_loans_now())
+    }
+
     /// VRAM check before allocating `need` bytes (ATSE_VRAM_MARGIN_MIB allowance; ended users' pooled memory is
     /// handed back first).
     fn vram_check(&self, need: u64, what: &str) -> Result<()> {
         if let Ok((mut free, _total)) = self.ctx.mem_info() {
-            let margin: u64 =
-                std::env::var("ATSE_VRAM_MARGIN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768) << 20;
+            let margin = self.vram_margin();
             if need + margin > free && self.ctx.pool_stats().is_ok_and(|p| p.cached_bytes > 0) {
                 self.ctx.pool_trim()?;
+                free = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(free);
+            }
+            // 12-20: lent blocks come back before anything is refused
+            while need + margin > free && self.moe_loan_return()? {
                 free = self.ctx.mem_info().map(|(f, _)| f).unwrap_or(free);
             }
             if need + margin > free {
@@ -3932,10 +4662,22 @@ impl Engine {
         if tokens > self.opts.max_tokens || !self.kv_growable() {
             return Err(RuntimeError::Input(format!("grow_seq: {tokens} positions exceed max_tokens {}", self.opts.max_tokens)));
         }
-        let cap = self.kv_cap_for(tokens.max(s.cap.saturating_mul(2)));
-        let (kb, vb) = self.kv_layer_bytes(cap);
         let full = self.layers.iter().filter(|l| l.lin.is_none()).count() as u64 + s.mtp_kv.is_some() as u64;
-        self.vram_check(full * (kb + vb), "a longer sequence cache")?;
+        let (ok, ov) = self.kv_layer_bytes(s.cap);
+        let mut cap = self.kv_cap_for(tokens.max(s.cap.saturating_mul(2)));
+        let (mut kb, mut vb) = self.kv_layer_bytes(cap);
+        // 12-19: short of memory, the old caches go back to the driver layer by layer (the growth plus one layer is
+        // enough), and the caches grow by what is needed now instead of doubling
+        let mut tight = false;
+        if self.vram_check(full * (kb + vb), "a longer sequence cache").is_err() {
+            tight = true;
+            let need = |kb: u64, vb: u64| full * (kb + vb).saturating_sub(ok + ov) + kb + vb;
+            if self.vram_check(need(kb, vb), "a longer sequence cache").is_err() {
+                cap = self.kv_cap_for(tokens);
+                (kb, vb) = self.kv_layer_bytes(cap);
+                self.vram_check(need(kb, vb), "a longer sequence cache")?;
+            }
+        }
         for (l, (k, v)) in self.layers.iter().zip(s.kv.iter_mut()) {
             if l.lin.is_some() {
                 continue;
@@ -3944,6 +4686,10 @@ impl Engine {
             self.copy_kv(k.view(), v.view(), s.cap, nk.view(), nv.view(), cap)?;
             *k = nk;
             *v = nv;
+            if tight {
+                self.ctx.synchronize()?;
+                self.ctx.pool_trim()?;
+            }
         }
         if let Some((k, v)) = s.mtp_kv.as_mut() {
             let (nk, nv) = (self.ctx.alloc(kb)?, self.ctx.alloc(vb)?);
@@ -3966,6 +4712,16 @@ impl Engine {
     pub fn new_seq_cap(&self, cap: usize) -> Result<SeqState> {
         let cap = self.kv_cap_for(cap);
         self.vram_check(self.seq_bytes_cap(cap) + self.mtp_seq_bytes(cap), "another sequence")?;
+        self.alloc_seq_cap(cap)
+    }
+
+    /// 12-20: the smallest empty sequence, without the VRAM check: it replaces the caches of a user that gives way
+    /// (they are freed right after; the margin covers the few MiB in between).
+    pub fn new_seq_small(&self) -> Result<SeqState> {
+        self.alloc_seq_cap(self.kv_cap_for(1))
+    }
+
+    fn alloc_seq_cap(&self, cap: usize) -> Result<SeqState> {
         let mtp_kv = match self.mtp.as_ref().filter(|_| self.mtp_seqs) {
             Some(_) => {
                 let (kb, vb) = self.mtp_kv_bytes(cap);
@@ -4383,6 +5139,13 @@ impl Engine {
     fn dequant_into(&self, lin: &Linear, deq: DView, r0: usize, rows: usize) -> Result<()> {
         match &lin.w {
             Weights::Bf16(_) => unreachable!("dense weights are not tiled"),
+            Weights::Quant { sub6: true, .. } => {
+                return Err(RuntimeError::Unsupported("expert matrix with two-level scales outside the MoE kernels \
+                                                      (ATSE_MOE_SUB6_DEV=0 expands them at load)".into()));
+            }
+            Weights::Quant { uneven: true, .. } => {
+                return Err(RuntimeError::Unsupported("weights with uneven 5-bit levels outside the MoE kernels".into()));
+            }
             Weights::Quant { p, group, bits, sym, .. } => {
                 self.ctx.dequant_bf16_rows(p.view(), deq, lin.n, lin.k, *group, *bits, *sym, r0, rows)?
             }
@@ -4561,7 +5324,7 @@ impl Engine {
                 Ok(r?)
             }
             Weights::Quant { p, group, bits: 8, sym: true, .. } => Ok(ctx.q8_i8_gemv_mt(x, spec.q.view(), p.view(), y, n, k, *group, m)?),
-            Weights::Quant { p, group, bits: 6, sym, fused_ok: true } => Ok(ctx.qgemv(x, p.view(), y, m, n, k, *group, 6, *sym)?),
+            Weights::Quant { p, group, bits: 6, sym, fused_ok: true, .. } => Ok(ctx.qgemv(x, p.view(), y, m, n, k, *group, 6, *sym)?),
             // S3.4: int4 RTN (e.g. a 4-bit head) when the single-token path is q8_i4_gemv: weights read once
             Weights::Quant { p, group, bits: 4, sym, .. }
                 if decode_q8() && lin.q8_ok && group % 32 == 0 && ctx.has_q8_i4_mt()
@@ -4571,7 +5334,10 @@ impl Engine {
             {
                 Ok(ctx.q8_i4_gemv_mt(x, spec.q.view(), p.view(), y, n, k, *group, *sym, m)?)
             }
-            // any other linear (bf16, int4 RTN, VQ ...; hybrid since 2026-12-05, every architecture since 12-12 for
+            // 12-19 (U0): bf16 (the shared expert of the Quality files): up to 4 rows per pass over the weights, the same
+            // sums per row as m = 1; one launch per row read the weights 4 times and cost ~2-4 ms per verify step
+            Weights::Bf16(w) if k.is_multiple_of(8) => Ok(ctx.gemv_bf16(x, w.view(), y, m, n, k)?),
+            // any other linear (int4 RTN, VQ ...; hybrid since 2026-12-05, every architecture since 12-12 for
             // multi-user batches) runs once per row with the decode step's single-token path, so each row keeps the
             // decode step's arithmetic
             _ => self.linear_rows(lin, x, y, m),
@@ -4888,7 +5654,7 @@ impl Engine {
         // 1c: experts split GPU / CPU: segment graphs between the per-layer host steps
         if t == 1 && scoring.is_none() && self.moe_seg_graphs && self.prof.is_none() {
             if self.moe_seg.is_none() {
-                match self.moe_seg_capture(&ids, &pos) {
+                match self.moe_seg_capture(&ids, &pos, self.kv_cap) {
                     Ok(g) => self.moe_seg = Some(g),
                     Err(e) => {
                         self.graph_error = Some(format!("MoE segment graphs: {e}"));
@@ -5064,10 +5830,10 @@ impl Engine {
                         // S2: a verify step of the active sequence keeps the state after each token for rollback
                         let snap = match &self.tok_snap {
                             Some((cs, ss)) if self.tok_snap_on.get() && mode == 1 && segs.len() == 1 && n >= 2
-                                && n - 1 <= TOK_SNAP && li < self.layers.len() => {
+                                && n - 1 <= tok_snap_n(c) && li < self.layers.len() => {
                                 let (cb, sb) = ((3 * cc * 4) as u64, Context::hyb_state_bytes(nv, hy.v_dim));
-                                Some((cs.view().slice(li as u64 * TOK_SNAP as u64 * cb, (n - 1) as u64 * cb)?,
-                                      ss.view().slice(li as u64 * TOK_SNAP as u64 * sb, (n - 1) as u64 * sb)?))
+                                let j = (lin_ord(hy, li) * tok_snap_n(c)) as u64;
+                                Some((cs.view().slice(j * cb, (n - 1) as u64 * cb)?, ss.view().slice(j * sb, (n - 1) as u64 * sb)?))
                             }
                             _ => None,
                         };
@@ -5307,6 +6073,12 @@ impl Engine {
             };
             let qb = if verify { 1 } else { self.opts.attention_block.max(1).min(t) };
             let mut s0 = 0;
+            // 12-20: prompt chunks on the tensor-core kernel (f16 K / V of any capacity, consecutive positions)
+            if !verify && t >= 16 && d == 256 && self.hyb_attn_tc {
+                let stride = if kv8 { self.opts.max_tokens } else { sg.cap };
+                ctx.hyb_attn_prefill(qc, kcv, vcv, posv, attn, t, c.heads, c.kv_heads, stride, pos)?;
+                s0 = t;
+            }
             while s0 < t {
                 let n = qb.min(t - s0);
                 let qs = qc.slice((s0 * qd * 4) as u64, (n * qd * 4) as u64)?;
@@ -5329,7 +6101,30 @@ impl Engine {
     /// X5 / 1c: the host part of a split MoE layer, after its routing and input were copied to the logits buffer
     /// (packed) or are still in their own buffers: download, the GPU's hot experts, the CPU's cold experts, their sum
     /// added to o. Runs eagerly, also between the segment graphs of a split decode step.
+    /// 12-20: the guests back into the staging arenas after a prompt used them (moe_guest_build).
+    fn moe_guests_load(&self) -> Result<()> {
+        if self.moe_guest_ok.get() || self.moe_guests.borrow().is_empty() {
+            return Ok(());
+        }
+        let Some((arena, _, _)) = &self.moe_arena else { return Ok(()) };
+        self.op("moe.guests", || {
+            // the last staged layer started copying the first layer's block for a next chunk: after that copy
+            self.ctx.side_join()?;
+            self.moe_arena_copy.set([usize::MAX; 2]);
+            for &MoePlace { l, e, off, .. } in self.moe_guests.borrow().iter() {
+                let m = self.layers[l].moe.as_ref().expect("a guest's layer");
+                let ExpertW::Host(hx) = &m.experts[e] else { continue };
+                let n = moe_stage_bytes(&hx.0);
+                self.moe_place_copy(m, e, n, arena.view().slice(off, n)?)?;
+            }
+            Ok(())
+        })?;
+        self.moe_guest_ok.set(true);
+        Ok(())
+    }
+
     fn moe_host_step(&self, m: &MoeLayer, xn: DView, o: DView, t: usize) -> Result<()> {
+        self.moe_guests_load()?;
         let c = &self.config;
         let mc = c.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without a MoE config".into()))?;
         let ctx = &self.ctx;
@@ -5342,25 +6137,34 @@ impl Engine {
         let sg = v(&mw.sg, t * 4)?;
         let (iv, wv) = (v(&mw.idx, t * k * 4)?, v(&mw.w, t * k * 4)?);
         let td0 = std::time::Instant::now();
+        let mut tw = 0f64; // U0 trace: until the GPU's results are here
         let pk = t * h + 2 * t * k;
         let hio = self.moe_hio.as_ref().filter(|io| t <= io.2);
-        let (ix, wt, xh) = if mw.logits.bytes() >= (pk * 4) as u64 {
-            let mut all = if let Some((hin, _, _)) = hio {
+        let (ix, wt, all) = if mw.logits.bytes() >= (pk * 4) as u64 {
+            let all = if let Some((hin, _, _)) = hio {
                 // SAFETY: hin holds MOE_HIO_T * (h + 2k) f32 >= pk; nothing else reads or writes it, and the copy is
                 // complete after the synchronize (which also waits for the previous step's upload out of hout)
                 unsafe { ctx.download_into_nowait(hin.as_mut_ptr(), mw.logits.view(), (pk * 4) as u64)? };
                 ctx.synchronize()?;
-                unsafe { std::slice::from_raw_parts(hin.as_ptr().cast::<f32>(), pk) }.to_vec()
+                tw = td0.elapsed().as_secs_f64();
+                let mut b = crate::moe_cpu::Scratch::f32(pk);
+                b.copy_from_slice(unsafe { std::slice::from_raw_parts(hin.as_ptr().cast::<f32>(), pk) });
+                b
             } else {
-                ctx.download_f32(mw.logits.view(), pk)?
+                let mut b = crate::moe_cpu::Scratch::f32(pk);
+                ctx.download_f32_into(mw.logits.view(), &mut b)?;
+                tw = td0.elapsed().as_secs_f64();
+                b
             };
             let ix: Vec<i32> = all[t * h + t * k..].iter().map(|f| f.to_bits() as i32).collect();
             let wt = all[t * h..t * h + t * k].to_vec();
-            all.truncate(t * h);
             (ix, wt, all)
         } else {
-            (ctx.download_i32(iv, t * k)?, ctx.download_f32(wv, t * k)?, ctx.download_f32(xn, t * h)?)
+            let mut b = crate::moe_cpu::Scratch::f32(t * h);
+            ctx.download_f32_into(xn, &mut b)?;
+            (ctx.download_i32(iv, t * k)?, ctx.download_f32(wv, t * k)?, b)
         };
+        let xh = &all[..t * h];
         // M1 (2026-12-16): the overflow GPU's experts first (copies + kernel queued on its stream, no wait), so it works
         // while this GPU runs the hot experts and the CPU the rest
         let peer = match (&self.moe_peer, &m.peer) {
@@ -5400,9 +6204,22 @@ impl Engine {
         if let Some(lr) = &self.moe_learn {
             lr.borrow_mut().add(m.layer, ix.iter().zip(&wt).map(|(&e, &w)| (e as usize, w)));
         }
+        if self.moe_conv_on.get() && m.layer + mc.first_dense < c.layers {
+            let mut st = self.moe_conv_step.borrow_mut();
+            if st.1.last().is_none_or(|x| x.0 >= m.layer) {
+                drop(st);
+                self.moe_conv_commit();
+                st = self.moe_conv_step.borrow_mut();
+                st.0 = self.seq_len;
+            }
+            st.1.push((m.layer, ix.clone()));
+        }
         let mut slots = Vec::new();
         for (s, (&e, &wgt)) in ix.iter().zip(&wt).enumerate() {
             if peer.is_some() && m.on_peer.get(e as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if m.guest.get(e as usize).is_some_and(|c| c.get()) || m.loan.get(e as usize).is_some_and(|c| c.get()) {
                 continue;
             }
             if let Some(ExpertW::Host(hx)) = m.experts.get(e as usize) {
@@ -5412,11 +6229,12 @@ impl Engine {
         if slots.is_empty() && peer.is_none() {
             return Ok(());
         }
-        let mut out = vec![0f32; t * h];
+        let mut out = crate::moe_cpu::Scratch::f32(t * h);
+        out.fill(0.0);
         let td1 = std::time::Instant::now();
         if !slots.is_empty() {
             self.op("moe.cpu", || {
-                crate::moe_cpu::experts(crate::moe_cpu::pool(), &xh, h, mc.inter, t, &slots, &mut out);
+                crate::moe_cpu::experts(crate::moe_cpu::pool(), xh, h, mc.inter, t, &slots, &mut out[..]);
                 Ok(())
             })?;
         }
@@ -5443,7 +6261,7 @@ impl Engine {
             ctx.upload_into(cb, bytes)?;
         }
         if moe_trace() {
-            moe_trace_add([(td1 - td0).as_secs_f64(), (td2 - td1).as_secs_f64(), td2.elapsed().as_secs_f64()], slots.len());
+            moe_trace_add(t, [tw, (td1 - td0).as_secs_f64() - tw, (td2 - td1).as_secs_f64(), td2.elapsed().as_secs_f64()], slots.len());
         }
         self.op("moe.cpu", || Ok(ctx.add(o, cb, t * h)?))
     }
@@ -5465,9 +6283,10 @@ impl Engine {
         let dev_t = t <= MOE_DEV_MAX
             || (moe_dev_prefill() && moe_stats_path().is_none() && moe_dump_dir().is_none()
                 && (m.n_host == 0 || moe_prefill_cpu()));
-        if dev_t && t > MOE_PREFILL_PIECE && m.dev.is_some() && mc.softmax && mw.dev_scratch.is_some() {
-            for s0 in (0..t).step_by(MOE_PREFILL_PIECE) {
-                let n = MOE_PREFILL_PIECE.min(t - s0);
+        let piece = if t > MOE_DEV_MAX { moe_piece(ctx) } else { MOE_PREFILL_PIECE };
+        if dev_t && t > piece && m.dev.is_some() && mc.softmax && mw.dev_scratch.is_some() {
+            for s0 in (0..t).step_by(piece) {
+                let n = piece.min(t - s0);
                 let (a, b) = (((s0 * h) * 4) as u64, ((n * h) * 4) as u64);
                 self.moe_mlp(l, m, xn.slice(a, b)?, o.slice(a, b)?, n)?;
             }
@@ -5510,10 +6329,25 @@ impl Engine {
                         let mut cp = self.moe_arena_copy.get();
                         let copy = |mm: &MoeLayer, cp: &mut [usize; 2]| -> Result<()> {
                             if cp[mm.spar] != mm.layer {
-                                let pb = mm.pin.as_ref().expect("pinned block");
-                                let dst = arena.view().slice(mm.spar as u64 * amax, pb.len() as u64)?;
-                                // SAFETY: the block is page-locked, owned by the layer and never written after load
-                                unsafe { ctx.side_h2d(dst, pb.as_ptr(), pb.len() as u64)? };
+                                self.moe_guest_ok.set(false);
+                                if let Some(pb) = mm.pin.as_ref() {
+                                    let dst = arena.view().slice(mm.spar as u64 * amax, pb.len() as u64)?;
+                                    // SAFETY: the block is page-locked, owned by the layer and never written after load
+                                    unsafe { ctx.side_h2d(dst, pb.as_ptr(), pb.len() as u64)? };
+                                } else {
+                                    for (e, ex) in mm.experts.iter().enumerate() {
+                                        let ExpertW::Host(hx) = ex else { continue };
+                                        let mut p = mm.spar as u64 * amax + mm.soff[e];
+                                        for part in [&hx.0.g, &hx.0.u, &hx.0.d].into_iter().flat_map(|q| q.dev_bytes()) {
+                                            let n = part.len() as u64;
+                                            if n > 0 {
+                                                // SAFETY: the host expert lives as long as the engine and is never written
+                                                unsafe { ctx.side_h2d(arena.view().slice(p, n)?, part.as_ptr(), n)? };
+                                            }
+                                            p += (n + 255) & !255;
+                                        }
+                                    }
+                                }
                                 cp[mm.spar] = mm.layer;
                             }
                             Ok(())
@@ -5522,14 +6356,21 @@ impl Engine {
                         ctx.side_join()?;
                         let li = self.layers.iter().position(|x| std::ptr::eq(x, l)).unwrap_or(0);
                         fn split(x: &Layer) -> Option<&MoeLayer> {
-                            x.moe.as_ref().filter(|q| q.pin.is_some() && q.stab.is_some())
+                            x.moe.as_ref().filter(|q| q.stab.is_some())
                         }
                         let next = self.layers[li + 1..].iter().find_map(split)
                             .or_else(|| self.layers[..li].iter().find_map(split));
-                        if let Some(nm) = next.filter(|nm| nm.spar != m.spar) {
+                        if let Some(nm) = next.filter(|nm| nm.spar != m.spar && nm.pin.is_some()) {
                             copy(nm, &mut cp)?;
                         }
                         self.moe_arena_copy.set(cp);
+                        if let Some(b) = self.moe_conv_buf.as_ref().filter(|_| m.layer + mc.first_dense < c.layers) {
+                            // the routing of the chunk's last tokens, for moe_follow
+                            let (n, kb) = (t.min(MOE_FOLLOW_T), mc.top_k as u64 * 4);
+                            ctx.copy(b.view().slice((m.layer * MOE_FOLLOW_T) as u64 * kb, n as u64 * kb)?,
+                                     iv.slice((t - n) as u64 * kb, n as u64 * kb)?)?;
+                            self.moe_conv_n.set(n);
+                        }
                         Ok(())
                     })?;
                     return self.op("moe.experts", || {
@@ -6258,8 +7099,10 @@ impl Engine {
             let i = self.snaps.iter().position(|x| x.pos == len).expect("check_rewind found it");
             self.snap_tick += 1;
             self.snaps[i].tick = self.snap_tick;
-            let buf = self.snaps[i].buf.view();
-            self.hyb_state_copy(buf, false)?;
+            let mut x = self.snaps.swap_remove(i);
+            let r = self.snap_copy(&mut x.buf, false);
+            self.snaps.push(x);
+            r?;
         }
         self.snaps_drop_above(len);
         self.seq_len = len;
@@ -6332,17 +7175,35 @@ impl Engine {
             x.tick = tick;
             return Ok(true);
         }
-        let buf = if self.snaps.len() >= self.snap_cap {
+        let mut buf = if self.snaps.len() >= self.snap_cap {
             let i = (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].tick).expect("cap > 0");
             self.snaps.swap_remove(i).buf
         } else if let Some(b) = self.snap_free.pop() {
             b
+        } else if snapshots_on_host() {
+            SnapBuf::Host(self.ctx.pinned(self.snapshot_bytes() as usize)?)
         } else {
-            self.ctx.alloc(self.snapshot_bytes())?
+            SnapBuf::Gpu(self.ctx.alloc(self.snapshot_bytes())?)
         };
-        self.hyb_state_copy(buf.view(), true)?;
+        self.snap_copy(&mut buf, true)?;
         self.snaps.push(HybSnap { pos: self.seq_len, tick, buf });
         Ok(true)
+    }
+
+    /// 12-20: [`Engine::hyb_state_copy`] for a snapshot in GPU memory or in system RAM (both stream-ordered).
+    fn snap_copy(&self, buf: &mut SnapBuf, save: bool) -> Result<()> {
+        let host = match buf {
+            SnapBuf::Gpu(b) => return self.hyb_state_copy(b.view(), save),
+            SnapBuf::Host(h) => h,
+        };
+        let mut off = 0usize;
+        for x in self.layers.iter().filter_map(|l| l.lin.as_ref()) {
+            for b in [&x.conv_state, &x.state] {
+                host.copy_queued(&self.ctx, off, b.view(), save)?;
+                off += b.bytes() as usize;
+            }
+        }
+        Ok(())
     }
 
     /// Copy the recurrent state of every linear-attention layer into `buf` (save) or back from it (stream-ordered).
@@ -6360,6 +7221,12 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// 12-20: the next [`Engine::continue_generate`] call samples only tokens `c` allows, from its first token on or once
+    /// it has generated `after` (the end of its thinking).
+    pub fn constrain_next(&mut self, c: Box<dyn TokenConstraint>, after: Option<u32>) {
+        self.next_con = Some(Constrained::new(c, after));
     }
 
     /// Snapshots are taken automatically by the chat paths (continue_generate*) for this engine.
@@ -6497,16 +7364,21 @@ impl Engine {
             ctx.rmsnorm(xr, m.norm.view(), xn.slice((k * h * 4) as u64, rp)?, 1, h, c.rms_eps, false)?;
         }
         let xw = xn.slice(0, (nw * h * 4) as u64)?;
+        if m.logits.borrow().bytes() < (nw * c.vocab * 4) as u64 {
+            ctx.synchronize()?;
+            m.logits.replace(ctx.alloc((nw.next_power_of_two().min(MAX_BATCH) * c.vocab * 4) as u64)?);
+        }
+        let mlg = m.logits.borrow().view();
         if let Some(dh) = &self.draft_head {
             // S2: draft head over the frequency-ranked subset; the argmax index maps back to a token id
             let nd = dh.n;
-            let lg = m.logits.view().slice(0, (nw * nd * 4) as u64)?;
+            let lg = mlg.slice(0, (nw * nd * 4) as u64)?;
             self.linear(dh, xw, lg, nw)?;
             let am = m.am.view().slice(0, (nw * 4) as u64)?;
             ctx.argmax(lg, am, nw, nd)?;
             return Ok(ctx.download_i32(am, nw)?.into_iter().map(|x| self.draft_ids[x as usize]).collect());
         }
-        let lg = m.logits.view().slice(0, (nw * c.vocab * 4) as u64)?;
+        let lg = mlg.slice(0, (nw * c.vocab * 4) as u64)?;
         self.head_linear(xw, lg, nw)?;
         let am = m.am.view().slice(0, (nw * 4) as u64)?;
         ctx.argmax(lg, am, nw, c.vocab)?;
@@ -6525,7 +7397,7 @@ impl Engine {
         }
         let (vocab, k) = (self.config.vocab, self.config.hidden);
         // S3.4: int8 (symmetric) or int4 (asymmetric too) head rows; layout codes, scales f16 [, mins f16]
-        let Some(Linear { w: Weights::Quant { p, group, bits, sym, fused_ok }, n, .. }) = &self.head else {
+        let Some(Linear { w: Weights::Quant { p, group, bits, sym, fused_ok, .. }, n, .. }) = &self.head else {
             return Err(RuntimeError::Unsupported("set_draft_vocab: needs an untied int8 / int4 head".into()));
         };
         let (bits, sym) = (*bits, *sym);
@@ -6566,7 +7438,7 @@ impl Engine {
         }
         let fused_ok = *fused_ok;
         let group = *group;
-        self.draft_head = Some(Linear { w: Weights::Quant { p: buf, group, bits, sym, fused_ok }, n: nd, k, parts: vec![nd],
+        self.draft_head = Some(Linear { w: Weights::Quant { p: buf, group, bits, sym, fused_ok, sub6: false, uneven: false }, n: nd, k, parts: vec![nd],
                                         q8_ok: true, res_on: false, mmq_res_on: false, mmq_actres_on: false, table_exact: false });
         self.draft_ids = sel;
         Ok(nd)
@@ -6728,6 +7600,11 @@ impl Engine {
         self.refeed(&inp[..n])
     }
 
+    /// 12-19: the last [`Engine::spec_batch`] step kept per-token states, so a rejected draft leaves nothing to read again.
+    pub fn batch_snap_used(&self) -> bool {
+        self.batch_snap.get()
+    }
+
     /// S2: the per-token snapshot buffers (hybrid models with the snapshot kernels; ATSE_SPEC_SNAP=0 off).
     fn ensure_tok_snap(&mut self) -> Result<bool> {
         if self.tok_snap.is_some() {
@@ -6740,7 +7617,7 @@ impl Engine {
         if self.tok_snap_off {
             return Ok(false);
         }
-        let (cb, sb) = tok_snap_bytes(hy, self.layers.len());
+        let (cb, sb) = tok_snap_bytes(&self.config, hy);
         self.mtp_mem_note("before per-token snapshots");
         // T1 (2026-12-16): short of GPU memory (12-15: 280 MiB at 32K context on the split 35B, every server request
         // failed) the verify steps keep the save / re-run path instead of failing the request
@@ -6799,7 +7676,7 @@ impl Engine {
             let (cs, ss) = self.tok_snap.as_ref().expect("snapshots written");
             for (li, l) in self.layers.iter().enumerate() {
                 if let Some(x) = &l.lin {
-                    let j = (li * TOK_SNAP + n - 1) as u64;
+                    let j = (lin_ord(hy, li) * tok_snap_n(&self.config) + n - 1) as u64;
                     self.ctx.copy(x.conv_state.view(), cs.view().slice(j * cb, cb)?)?;
                     self.ctx.copy(x.state.view(), ss.view().slice(j * sb, sb)?)?;
                 }
@@ -6894,6 +7771,11 @@ impl Engine {
             });
         } else if let Some(sp) = self.spec.as_mut() {
             if sp.logits.bytes() < lbytes {
+                self.ctx.synchronize()?;
+                self.batch_graphs.clear();       // they write the old buffer
+                self.batch_moe_segs.clear();
+                self.moe_seg_verify.clear();
+                self.verify_graphs.clear();
                 sp.logits = self.ctx.alloc(lbytes)?;
             }
         }
@@ -7055,6 +7937,7 @@ impl Engine {
                     self.hyb_att_scratch = None;
                     self.hyb_att_scratch = Some(self.ctx.alloc((per_full * b as u64).max(need))?);
                     self.batch_graphs.clear();
+                    self.batch_moe_segs.clear();
                 }
                 att_ok = true;
             }
@@ -7218,17 +8101,22 @@ impl Engine {
         // graphs: every launch shape fixed (attention sized for max_tokens, as the single-user decode graph)
         let graphable = att && (self.config.moe.is_none() || self.moe_dev_all) && self.opts.cuda_graphs && self.prof.is_none()
             && !self.batch_graphs_off && batch_graphs_env();
+        // 12-20: experts in RAM: segment graphs, the attention launches sized for the longest cache of these users
+        let seg_bound = seqs.iter().map(|s| s.cap).max().expect("b >= 1").next_power_of_two().min(self.opts.max_tokens);
+        let segs = att && self.moe_seg_graphs && self.prof.is_none() && !self.batch_graphs_off && batch_graphs_env();
         if att {
             let n_ctx = *pos.iter().max().expect("b >= 1") as usize + 1;
             let heads = self.config.heads;
             if let (Some(per), Some(per_full)) = (self.ctx.hyb_attn_decode_scratch_bytes(heads, n_ctx),
                                                   self.ctx.hyb_attn_decode_scratch_bytes(heads, self.opts.max_tokens)) {
-                let need = if graphable { per_full } else { per } * b as u64;
+                // graphs need the scratch of their bound (at most the whole context's)
+                let need = if graphable || segs { per_full } else { per } * b as u64;
                 if self.hyb_att_scratch.as_ref().is_none_or(|s| s.bytes() < need) {
                     // grow to the whole context for this many users at once, so it is allocated rarely
                     self.hyb_att_scratch = None;
                     self.hyb_att_scratch = Some(self.ctx.alloc((per_full * b as u64).max(need))?);
                     self.batch_graphs.clear();   // they read the old scratch
+                    self.batch_moe_segs.clear();
                 }
                 att_ok = true;
             }
@@ -7255,6 +8143,28 @@ impl Engine {
             }
             match self.batch_graphs.get(&b) {
                 Some(g) => g.launch().map_err(RuntimeError::from),
+                None => self.enqueue(&ids, &pos, None, None),
+            }
+        } else if segs && att_ok {
+            let key = (b, seg_bound);
+            if !self.batch_moe_segs.contains_key(&key) {
+                if self.batch_moe_segs.len() >= 24 {
+                    self.ctx.synchronize()?;
+                    self.batch_moe_segs.clear();
+                }
+                match self.moe_seg_capture(&ids, &pos, seg_bound) {
+                    Ok(g) => {
+                        self.batch_moe_segs.insert(key, g);
+                    }
+                    Err(e) => {
+                        eprintln!("[atse] batched steps run without CUDA graphs (slower): {e}");
+                        self.graph_error = Some(format!("batched MoE segment graphs: {e}"));
+                        self.batch_graphs_off = true;
+                    }
+                }
+            }
+            match self.batch_moe_segs.get(&key) {
+                Some(sg) => self.moe_seg_replay(sg),
                 None => self.enqueue(&ids, &pos, None, None),
             }
         } else {
@@ -7324,8 +8234,15 @@ impl Engine {
             }
         }
         self.ensure_spec(total)?;
-        for s in seqs.iter_mut() {
-            self.seq_state_copy(s, true)?;
+        // 12-19: one user's short verify step keeps the state after every token (spec_batch_settle then copies the kept
+        // one back: no save before, nothing to read again)
+        let snap = b == 1 && self.prof.is_none() && (2..=tok_snap_n(&self.config) + 1).contains(&inputs[0].len())
+            && self.ensure_tok_snap()?;
+        self.batch_snap.set(snap);
+        if !snap {
+            for s in seqs.iter_mut() {
+                self.seq_state_copy(s, true)?;
+            }
         }
         if b == 1 && self.prof.is_none() {
             // one user: the single-sequence paths with their CUDA graphs (verify step for 2..8 rows, decode step for
@@ -7334,7 +8251,10 @@ impl Engine {
             let inp = &inputs[0];
             self.swap_seq(s)?;
             let r = if inp.len() >= 2 {
-                self.verify(inp)
+                self.tok_snap_on.set(snap);
+                let r = self.verify(inp);
+                self.tok_snap_on.set(false);
+                r
             } else {
                 let r = self.step(inp, None);
                 if r.is_ok() {
@@ -7434,13 +8354,13 @@ impl Engine {
     /// hidden rows from the step; the token after the last one is `next[i]`) writes each user's MTP cache and returns
     /// each user's draft after `next[i]`.
     pub fn spec_batch_settle(&mut self, seqs: &mut [&mut SeqState], inputs: &[Vec<u32>], keep: &[usize], next: &[u32],
-                             mtp_from: &[usize], draft: bool) -> Result<Vec<Option<u32>>> {
+                             mtp_from: &[usize], k: usize) -> Result<Vec<Vec<u32>>> {
         let b = seqs.len();
         if keep.len() != b || next.len() != b || mtp_from.len() != b || inputs.len() != b {
             return Err(RuntimeError::Input("spec_batch_settle: one keep / next / mtp_from per sequence".into()));
         }
-        let mut drafts = vec![None; b];
-        if draft && self.mtp.is_some() {
+        let mut drafts = vec![Vec::new(); b];
+        if k > 0 && self.mtp.is_some() {
             let h = self.config.hidden;
             let m = self.mtp.as_ref().expect("checked");
             let x = self.work.x.view();
@@ -7471,7 +8391,25 @@ impl Engine {
                 let hid = m.hid.view().slice(0, (ids.len() * h * 4) as u64)?;
                 let d = self.mtp_pass(m, &ids, &pos, hid, &segs, &want)?;
                 for (&u, dd) in users.iter().zip(d) {
-                    drafts[u] = Some(dd).filter(|&x| (x as usize) < self.config.vocab);
+                    drafts[u] = Some(dd).filter(|&x| (x as usize) < self.config.vocab).into_iter().collect();
+                }
+                // 12-19: one user: the head goes on from its own output and draft (as Engine::mtp_draft)
+                if b == 1 && !drafts[0].is_empty() {
+                    let cap = segs[0].cap;
+                    while drafts[0].len() < k {
+                        let p = pos[pos.len() - 1] as usize + drafts[0].len();
+                        if p + 1 >= cap.min(self.opts.max_tokens) {
+                            break;
+                        }
+                        let tmp = v(&self.work.o, h * 4)?;
+                        self.ctx.copy(tmp, m.oh.view())?;
+                        let seg = SegState { rows: 1, kc: segs[0].kc, vc: segs[0].vc, lin: None, cap };
+                        let last = *drafts[0].last().expect("one draft") as i32;
+                        match self.mtp_pass(m, &[last], &[p as i32], tmp, &[seg], &[0])?.first() {
+                            Some(&x) if (x as usize) < self.config.vocab => drafts[0].push(x),
+                            _ => break,
+                        }
+                    }
                 }
             }
             for (i, s) in seqs.iter_mut().enumerate() {
@@ -7489,6 +8427,20 @@ impl Engine {
                 if self.kvc8 {
                     s.kvc8_closed = s.seq_len / 128 * 128;
                 }
+            } else if self.batch_snap.get() && keep[i] > 0 {
+                // the state after token keep - 1 from the step's snapshots: the kept tokens count as read
+                let hy = self.config.hybrid.as_ref().expect("snapshots need a hybrid model");
+                let cc = 2 * hy.k_heads * hy.k_dim + hy.v_heads * hy.v_dim;
+                let (cb, sb) = ((3 * cc * 4) as u64, Context::hyb_state_bytes(hy.v_heads, hy.v_dim));
+                let (cs, ss) = self.tok_snap.as_ref().expect("snapshots written");
+                for (li, l) in s.lin.iter().enumerate() {
+                    if let Some((conv, st)) = l {
+                        let j = (lin_ord(hy, li) * tok_snap_n(&self.config) + keep[i] - 1) as u64;
+                        self.ctx.copy(conv.view(), cs.view().slice(j * cb, cb)?)?;
+                        self.ctx.copy(st.view(), ss.view().slice(j * sb, sb)?)?;
+                    }
+                }
+                s.seq_len += keep[i];
             } else {
                 self.seq_state_copy(s, false)?;
             }
@@ -7537,10 +8489,10 @@ impl Engine {
 
     /// 1c: capture one split step (decode or verify) as segment graphs between the per-layer host steps. Nothing runs
     /// while capturing; on an error the caller runs the step eagerly.
-    fn moe_seg_capture(&self, ids: &[i32], pos: &[i32]) -> std::result::Result<MoeSegGraph, String> {
+    fn moe_seg_capture(&self, ids: &[i32], pos: &[i32], bound: usize) -> std::result::Result<MoeSegGraph, String> {
         let ctx = self.ctx.clone();
         *self.moe_seg_rec.borrow_mut() = Some((Vec::new(), Vec::new()));
-        let r = ctx.capture_begin().map_err(RuntimeError::from).and_then(|_| self.enqueue(ids, pos, None, Some(self.kv_cap)));
+        let r = ctx.capture_begin().map_err(RuntimeError::from).and_then(|_| self.enqueue(ids, pos, None, Some(bound)));
         let rec = self.moe_seg_rec.borrow_mut().take();
         let fin = match r {
             Ok(()) => ctx.capture_end().map_err(RuntimeError::from),
@@ -7580,7 +8532,7 @@ impl Engine {
         // S6 (2026-12-15): split file (experts in RAM): segment graphs per verify key, as single-token decode
         if self.moe_seg_graphs && self.prof.is_none() {
             if !self.moe_seg_verify_off && !self.moe_seg_verify.contains_key(&key) {
-                match self.moe_seg_capture(ids, pos) {
+                match self.moe_seg_capture(ids, pos, self.kv_cap) {
                     Ok(g) => {
                         self.moe_seg_verify.insert(key, g);
                     }
@@ -7727,6 +8679,7 @@ impl Engine {
     pub fn continue_generate(&mut self, keep: usize, tokens: &[u32], max_new: usize, sampling: Sampling, stop: &[u32],
                              think: Option<&ThinkBudget>, on_token: &mut dyn FnMut(u32, bool) -> bool)
                              -> Result<(Vec<u32>, ContinueStats)> {
+        let con = self.next_con.take();     // first of all: a call that fails must not leave it to the next one
         if tokens.is_empty() {
             return Err(RuntimeError::Input("continue_generate: no tokens to feed".into()));
         }
@@ -7751,9 +8704,12 @@ impl Engine {
             )));
         }
         let t0 = Instant::now();
+        self.moe_loans_fill()?;      // between answers only (moe_loans_low)
+        self.moe_conv_start(keep)?;
         self.rewind_to(keep, "continue_generate: keep")?;
         let mut st = ContinueStats { reused_tokens: keep, prompt_tokens: tokens.len(), ..Default::default() };
         let mut sp = Sampler::new(sampling, self.config.vocab, &self.anti_loop);
+        sp.con = con;
         self.feed_turn(tokens)?;
         let mut out = Vec::with_capacity(max_new.min(1 << 16));
         if max_new == 0 {
@@ -7767,12 +8723,14 @@ impl Engine {
         let mut guard = LoopGuard::new(&self.anti_loop);
         let max_strikes = self.anti_loop.max_strikes;
         let mut strikes = 0usize;
+        let mut placed = false;      // moe_follow: once, after the first token is out
         let mut tok = self.draw(&mut sp)?;
         st.time_to_first_token_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         let mut pending: Vec<u32> = Vec::with_capacity(force_len + 1);
         loop {
             out.push(tok);
+            sp.commit(tok, false);
             pending.clear();
             pending.push(tok);
             let mut forced = false;
@@ -7826,6 +8784,7 @@ impl Engine {
                 let room = max_new - out.len();
                 for &f in tb.force.iter().take(room) {
                     out.push(f);
+                    sp.commit(f, true);
                     pending.push(f);
                     on_token(f, true);
                 }
@@ -7833,6 +8792,10 @@ impl Engine {
             if out.len() >= max_new {
                 break;
             }
+            if !std::mem::replace(&mut placed, true) {
+                self.moe_follow()?;
+            }
+            self.moe_loans_tick()?;
             self.step(&pending, None)?;
             tok = self.draw(&mut sp)?;
         }
@@ -7910,12 +8873,14 @@ impl Engine {
         // drafts would be slower than plain decoding. Draft choice depends only on past tokens: exactness unchanged.
         let (mut skip, mut backoff) = (0usize, 1usize);
         let t0 = Instant::now();
+        self.moe_loans_fill()?;      // between answers only (moe_loans_low)
+        self.moe_conv_start(keep)?;
         self.rewind_to(keep, "continue_generate_spec: keep")?;
         let mut st = ContinueStats { reused_tokens: keep, prompt_tokens: tokens.len(), ..Default::default() };
         let mut sp = Sampler::new(sampling, self.config.vocab, &self.anti_loop);
         self.feed_turn(tokens)?;
         // Hybrid: position before the last verify step and the tokens of it that were kept (for a later cut-back)
-        let mut last_round: (usize, Vec<u32>) = (0, Vec::new());
+        let mut last_round: (usize, Vec<u32>, bool) = (0, Vec::new(), false);   // .2: with per-token snapshots
         let mut out = Vec::with_capacity(max_new.min(1 << 16));
         if max_new == 0 {
             self.ctx.synchronize()?;
@@ -7929,6 +8894,7 @@ impl Engine {
         let mut guard = LoopGuard::new(&self.anti_loop);
         let max_strikes = self.anti_loop.max_strikes;
         let mut strikes = 0usize;
+        let mut placed = false;      // moe_follow: once, after the first token is out
         let mut tok = self.draw(&mut sp)?;
         st.time_to_first_token_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
@@ -7998,16 +8964,25 @@ impl Engine {
                 if self.hyb.is_some() {
                     // the recurrent state cannot be cut: back to the state before the verify step, then the kept
                     // tokens again (cache = p0 + used tokens: the verified token and the first used - 1 of the queue)
-                    let (p0, kept) = std::mem::take(&mut last_round);
-                    self.spec_restore()?;
+                    let (p0, kept, snaps) = std::mem::take(&mut last_round);
                     self.seq_len = p0;
-                    self.refeed(&kept[..used])?;
+                    if snaps {
+                        // 12-21: such a round saves nothing before the step (spec_restore would bring back the state of
+                        // the answer's first round, and the next turn went on from it): its own snapshots hold the state
+                        self.snap_settle(p0, kept.len(), used)?;
+                    } else {
+                        self.spec_restore()?;
+                        self.refeed(&kept[..used])?;
+                    }
                 } else {
                     self.truncate(self.seq_len - (nq - used))?;
                 }
             }
             if end {
                 break 'outer;
+            }
+            if !std::mem::replace(&mut placed, true) {
+                self.moe_follow()?;
             }
             pending.clear();
             pending.push(tok);
@@ -8028,6 +9003,7 @@ impl Engine {
                 queue = vec![tok];
                 continue;
             }
+            self.moe_loans_tick()?;
             // a verify round: drafts after `tok` (the last returned token, not yet in the cache)
             let mut kk = k.min(max_new - out.len()).min(self.opts.max_tokens.saturating_sub(self.seq_len + 1));
             if self.kvc8 {
@@ -8100,7 +9076,7 @@ impl Engine {
             };
             tmark(0, self)?;
             // S2: with per-token snapshots the verify step itself keeps what a rollback needs (no save, no re-run)
-            let use_snap = st.verify_calls > 0 && inp.len() - 1 <= TOK_SNAP && self.ensure_tok_snap()?;
+            let use_snap = st.verify_calls > 0 && inp.len() - 1 <= tok_snap_n(&self.config) && self.ensure_tok_snap()?;
             if use_snap {
                 self.tok_snap_on.set(true);
             } else {
@@ -8180,7 +9156,7 @@ impl Engine {
             if tq.is_some() {
                 MTP_T.lock().expect("timer")[4] += 1.0;
             }
-            last_round = (p0, inp[..new.len()].to_vec());
+            last_round = (p0, inp[..new.len()].to_vec(), use_snap);
             queue = new;
         }
         st.decode_s = t1.elapsed().as_secs_f64();
@@ -8253,13 +9229,93 @@ impl BatchSampler {
         BatchSampler(Sampler::new(s, vocab, anti_loop))
     }
 
+    /// 12-20: from now on (or once token `after` has been generated) only tokens `c` allows are sampled.
+    pub fn constrain(&mut self, c: Box<dyn TokenConstraint>, after: Option<u32>) {
+        self.0.con = Some(Constrained::new(c, after));
+    }
+
+    pub fn constrained(&self) -> bool {
+        self.0.con.is_some()
+    }
+
+    /// 12-20: the token that was really emitted; `forced` = put in by the caller, not sampled.
+    pub fn commit(&mut self, tok: u32, forced: bool) {
+        self.0.commit(tok, forced);
+    }
+
     /// Samples the first token from host logits (the prompt's last position) and notes it.
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
         self.0.sample_host(logits)
     }
 }
 
+/// 12-20: decides which tokens may come next in one answer (a JSON schema, for example).
+pub trait TokenConstraint: Send {
+    /// One bit per token id, 32 to a word, lowest first; ids past the end are not allowed.
+    fn allowed(&mut self) -> std::result::Result<Vec<u32>, String>;
+    /// `token` was generated.
+    fn took(&mut self, token: u32) -> std::result::Result<(), String>;
+}
+
+struct Constrained {
+    c: Box<dyn TokenConstraint>,
+    /// not in force before this token (the end of the thinking)
+    after: Option<u32>,
+    mask: Vec<u32>,
+}
+
+impl Constrained {
+    fn new(c: Box<dyn TokenConstraint>, after: Option<u32>) -> Constrained {
+        let mut x = Constrained { c, after, mask: Vec::new() };
+        x.refresh();
+        x
+    }
+
+    /// The allowed tokens for the next position. A failure lifts the constraint: the answer goes on, and the log says so.
+    fn refresh(&mut self) {
+        self.mask = self.c.allowed().unwrap_or_else(|e| {
+            eprintln!("atse: the answer's format is not enforced any more: {e}");
+            Vec::new()
+        });
+    }
+
+    fn active(&self) -> bool {
+        self.after.is_none() && !self.mask.is_empty()
+    }
+
+    fn commit(&mut self, tok: u32, forced: bool) {
+        if self.after.is_some() {
+            if self.after == Some(tok) {
+                self.after = None;
+            }
+        } else if !forced && self.active() {
+            match self.c.took(tok) {
+                Ok(()) => self.refresh(),
+                Err(e) => {
+                    eprintln!("atse: the answer's format is not enforced any more: {e}");
+                    self.mask.clear();
+                }
+            }
+        }
+    }
+
+    fn apply(&self, logits: &mut [f32]) {
+        for (w, part) in logits.chunks_mut(32).enumerate() {
+            let bits = self.mask.get(w).copied().unwrap_or(0);
+            if bits != u32::MAX {
+                for (j, x) in part.iter_mut().enumerate() {
+                    if bits >> j & 1 == 0 {
+                        *x = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Sampler {
+    /// 12-20: see [`BatchSampler::constrain`]
+    con: Option<Constrained>,
     s: Sampling,
     rng: u64,
     seen: Vec<u32>,
@@ -8272,7 +9328,7 @@ struct Sampler {
 impl Sampler {
     fn new(s: Sampling, vocab: usize, al: &AntiLoop) -> Sampler {
         let pen = matches!(s, Sampling::Nucleus { presence_penalty, .. } if presence_penalty != 0.0);
-        Sampler { s, rng: s.seed(), seen: Vec::new(), mark: if pen { vec![false; vocab] } else { Vec::new() },
+        Sampler { con: None, s, rng: s.seed(), seen: Vec::new(), mark: if pen { vec![false; vocab] } else { Vec::new() },
                   hist: Vec::new(), al: al.clone() }
     }
 
@@ -8309,10 +9365,16 @@ impl Sampler {
 
     /// The next token is the GPU argmax (greedy, no penalty on the host).
     fn gpu(&self) -> bool {
-        self.s.on_gpu() && self.al.dry_multiplier <= 0.0
+        self.s.on_gpu() && self.al.dry_multiplier <= 0.0 && !self.con.as_ref().is_some_and(Constrained::active)
     }
 
-    /// Presence penalty (nucleus) and DRY on host logits.
+    fn commit(&mut self, tok: u32, forced: bool) {
+        if let Some(con) = &mut self.con {
+            con.commit(tok, forced);
+        }
+    }
+
+    /// Presence penalty (nucleus), DRY and the tokens a constraint forbids, on host logits.
     fn penalize(&self, l: &mut [f32]) {
         if let Sampling::Nucleus { presence_penalty, .. } = self.s {
             if presence_penalty != 0.0 {
@@ -8325,6 +9387,9 @@ impl Sampler {
             if let Some(x) = l.get_mut(t as usize) {
                 *x -= p;
             }
+        }
+        if let Some(con) = self.con.as_ref().filter(|c| c.active()) {
+            con.apply(l);
         }
     }
 

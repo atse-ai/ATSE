@@ -349,6 +349,12 @@ ATSE_CUDA_API int64_t atse_cuda_moe_b4_scratch(int32_t t, int32_t k, int32_t H, 
 ATSE_CUDA_API int32_t atse_cuda_moe_tab_words(void);
 /* X5 (2026-12-14): 1 when moe_b4_decode skips table entries with bits == 0 (cold experts in system RAM). */
 ATSE_CUDA_API int32_t atse_cuda_moe_cold_skip(void);
+/* 12-19: 1 = the MoE kernels read two-level scales (FORMAT_SPEC 4.5.2, groups of 32) as stored; table group code 3. */
+ATSE_CUDA_API int32_t atse_cuda_moe_sub6(void);
+/* 12-21: 1 = the MoE kernels read 5-bit codes with uneven levels (expert table format 21 = 5 + 16). */
+ATSE_CUDA_API int32_t atse_cuda_moe_uneven5(void);
+/* 12-19: smallest prompt piece (tokens) the tensor-core expert kernels take on this context's GPU; 0: not available. */
+ATSE_CUDA_API int32_t atse_cuda_moe_gemm(atse_cuda_ctx* ctx);
 ATSE_CUDA_API atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t,
                                                    int32_t E, int32_t k, int32_t norm, uint64_t idx, uint64_t w,
                                                    uint64_t sg);
@@ -582,6 +588,11 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kvq_attn_decode(atse_cuda_ctx* ctx,
                                                              uint64_t scratch, int32_t heads, int32_t kv_heads,
                                                              int32_t max_tokens, int32_t nsplit, int32_t kbits,
                                                              int32_t vbits);
+/* 12-20 (optional): tensor-core prompt attention over f16 K / V [kv_heads][max_tokens][256] (kernels/hyb_prefill.cu). */
+ATSE_CUDA_API int32_t atse_cuda_hyb_attn_prefill_ok(atse_cuda_ctx* ctx, int32_t heads, int32_t kv_heads);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_attn_prefill(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v,
+                                                          uint64_t positions, uint64_t out, int32_t tokens, int32_t heads,
+                                                          int32_t kv_heads, int32_t max_tokens);
 ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kvq_attn_prefill(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_buf,
                                                               uint64_t v_buf, uint64_t positions, uint64_t out,
                                                               int32_t tokens, int32_t heads, int32_t kv_heads,
