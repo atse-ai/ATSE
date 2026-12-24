@@ -1,0 +1,28 @@
+name: Retry jobs that got no machine
+
+# GitHub cancels a job after 15 minutes when it has no free machine for it ("The job was not acquired by Runner",
+# mostly macOS). Nothing ran, but the whole run is marked as failed. This starts only those jobs again, up to three
+# times. A job that did start and failed is a real failure: then nothing is retried.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4 }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          verdict=$(gh api "$RUN/jobs?per_page=100" --jq '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | if length > 0 and all(.[]; .conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == "")
+              then "retry" else "real failure" end')
+          echo "$verdict"
+          if [ "$verdict" = "retry" ]; then gh api -X POST "$RUN/rerun-failed-jobs"; fi
