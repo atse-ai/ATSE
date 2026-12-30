@@ -29,6 +29,7 @@ import copy
 import json
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .model import load
@@ -224,10 +225,17 @@ class Chat:
     def __init__(self, model: str | os.PathLike, *, context: int | None = None, thinking: bool | None = None,
                  effort: str | None = None, system: str | None = None, kv: str = "auto", fast_attention: bool = True,
                  profile: dict | None = None, device: int = 0, seed: int = 0, speculative: int | None = 4,
-                 **engine_options: Any):
+                 backend: str = "cuda", **engine_options: Any):
         from tokenizers import Tokenizer
 
-        from .runtime import Engine
+        if backend == "portable":            # 12-24: AMD, Intel, Apple, older NVIDIA cards
+            from .anygpu import Engine
+            engine_options.setdefault("snapshots", 4)
+            speculative = None
+        elif backend == "cuda":
+            from .runtime import Engine
+        else:
+            raise ValueError("backend must be 'cuda' or 'portable'")
 
         m = load(model)
         files = m.files()
@@ -239,6 +247,7 @@ class Chat:
         self.profile = _merge(read_profile(m), profile or {})
         self._template = self._compile_template(_template_source(m, tcfg))
         self._bos = tcfg.get("bos_token")
+        self._picture_pad = (m.config() or {}).get("image_token_id")
         p = self.profile
         th = p["thinking"]
         self.thinking_supported = bool(th.get("supported"))
@@ -291,7 +300,8 @@ class Chat:
         engine_options.setdefault("prefill_chunk", 2048 if self.context >= 8192 else 512)
         block = max(1, min(64, (256 << 20) // (heads * (2 * self.context + 2 * hd) * 4)))
         engine_options.setdefault("attention_block", block)
-        self._check_memory(device)
+        if backend == "cuda":
+            self._check_memory(device)
         self.engine = Engine(model, device=device, max_tokens=self.context, rope_yarn=rope, **engine_options)
         # S6 (2026-12-15): a model with an MTP head drafts with it (3 drafts per verify step: 1.45-1.57x decode on the
         # split 35B MoE file, same tokens), others with n-grams
@@ -383,6 +393,23 @@ class Chat:
             kw[self.profile["thinking"].get("template_switch", "enable_thinking")] = thinking
         return self._template.render(**kw)
 
+    @property
+    def pictures(self) -> bool:
+        """The model can read pictures (``send(..., pictures=[...])``)."""
+        return bool(self.engine.info().get("pictures"))
+
+    def _with_pictures(self, ids: list[int], turns: list[dict[str, Any]]) -> list[int]:
+        """The template wrote one placeholder per picture: the picture's own tokens in its place."""
+        files = [p["file"] for m in turns if isinstance(m["content"], list) for p in m["content"] if p["type"] == "image"]
+        if not files:
+            return ids
+        if ids.count(self._picture_pad) != len(files):
+            raise ValueError("the chat template did not write one place per picture")
+        out, left = [], iter(files)
+        for t in ids:
+            out.extend(self.engine._e.add_picture(next(left))[0] if t == self._picture_pad else [t])
+        return out
+
     def _conversation(self, extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sys_ = [{"role": "system", "content": self.system}] if self.system else []
         return sys_ + self.messages + extra
@@ -417,9 +444,10 @@ class Chat:
              max_new_tokens: int | None = None, think_budget: int | None | str = "level",
              sampling: dict | None = None, on_text: Callable[[str, str], None] | None = None,
              seed: int | None = None, anti_loop: dict | None = None,
-             should_stop: Callable[[], bool] | None = None) -> Reply:
+             should_stop: Callable[[], bool] | None = None, pictures: Sequence[str | os.PathLike | bytes] = ()) -> Reply:
         """Add a user message, generate the reply, and add it to the conversation.
 
+        ``pictures``: files (or their bytes) shown before the text (models with a picture network: ``self.pictures``).
         ``thinking`` / ``effort``: this turn only. ``think_budget``: override the level's budget (None = unlimited).
         ``sampling``: overrides of temperature / top_p / top_k / min_p / presence_penalty. ``on_text(kind, text)``
         streams text pieces as they are generated, kind = "reasoning" or "answer". ``anti_loop``: overrides of the
@@ -444,11 +472,19 @@ class Chat:
         samp.update(sampling or {})
 
         user = {"role": "user", "content": content}
+        if pictures:
+            if not self.pictures:
+                raise ValueError("this model reads text only")
+            files = [p if isinstance(p, bytes) else Path(p).read_bytes() for p in pictures]
+            for f in files:
+                self.engine._e.add_picture(f)      # refused here, before the conversation changes
+            user["content"] = [*({"type": "image", "file": f} for f in files), {"type": "text", "text": content}]
         force_len = len(self._force) if thinking else 0
         min_room = min(cap, 256) + force_len
         dropped = 0
         while True:
-            ids = self.encode(self.render(self._conversation([user]), thinking=thinking))
+            turns = self._conversation([user])
+            ids = self._with_pictures(self.encode(self.render(turns, thinking=thinking)), turns)
             room = self.context - len(ids) + 1 - force_len
             if room >= min_room or not self.messages:
                 break

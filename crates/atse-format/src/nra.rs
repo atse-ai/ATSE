@@ -110,6 +110,12 @@ pub fn ecsq_header_bytes(n_blocks: u64) -> u64 {
     8 + 8 * (n_blocks + 1)
 }
 
+/// Dot trellis (2026-12-25), the `table` id of SSFG b4 group 32 tensors whose codes are read as 12-bit windows:
+/// weight e of a block of 32 reads nibbles e, e + 1, e + 2 (mod 32) and its level is the sum of the four signed bytes
+/// of window * 0x8fee93dd (mod 2^32), over 128. Same layout and size as a fixed-table SSFG b4 tensor.
+/// With 5 bits the window takes the low nibbles of the three codes and, as bit 12, the fifth bit of code e; multiplier 0xde8fd157.
+pub const TABLE_DOT: u8 = 5;
+
 impl NraParams {
     pub fn encode(&self) -> Vec<u8> {
         let ver = if self.lanes == 0 { NRA_PARAMS_VERSION } else { NRA_PARAMS_VERSION_LANES };
@@ -156,7 +162,11 @@ impl NraParams {
                 if !(1..=8).contains(&self.bits) {
                     return Err(format!("code width {} out of 1..=8", self.bits));
                 }
-                if self.table > 3 {
+                if self.table == TABLE_DOT {
+                    if self.kind != NraKind::SsfGroup || !(4..=5).contains(&self.bits) || self.group != 32 {
+                        return Err("the dot trellis (table 5) is SSFG with 4 or 5 bits and groups of 32".into());
+                    }
+                } else if self.table > 3 {
                     return Err(format!("unknown state table {}", self.table));
                 }
                 if self.kind == NraKind::SsfGroup && (self.group == 0 || !self.group.is_multiple_of(32)) {
@@ -184,6 +194,11 @@ impl NraParams {
             }
         }
         Ok(())
+    }
+
+    /// True for the dot trellis (see [`TABLE_DOT`]).
+    pub fn is_dot(&self) -> bool {
+        self.kind == NraKind::SsfGroup && self.table == TABLE_DOT
     }
 
     /// Levels of the state map (SSF/SSFG).

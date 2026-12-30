@@ -130,6 +130,84 @@ def parse_vm_stat(text: str) -> int | None:
     return pages * page >> 20 if seen else None
 
 
+# The CUDA engine is built for Turing (compute capability 7.5: GTX 16, RTX 20) and newer.
+MIN_CUDA_CAP = 7.5
+
+
+def cuda_ok(g: dict) -> bool:
+    """Whether the CUDA engine runs on this NVIDIA card (an unknown capability is not refused)."""
+    try:
+        return float(g.get("compute_cap") or MIN_CUDA_CAP) >= MIN_CUDA_CAP
+    except ValueError:                       # "[N/A]" from some drivers
+        return True
+
+
+def _windows_vram() -> dict[str, int]:
+    """Dedicated memory in MiB by adapter name, from the display drivers' registry entries."""
+    import winreg
+    out: dict[str, int] = {}
+    root = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as k:
+            subs = [winreg.EnumKey(k, i) for i in range(winreg.QueryInfoKey(k)[0])]
+    except OSError:
+        return out
+    for sub in subs:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root + "\\" + sub) as k:
+                name = winreg.QueryValueEx(k, "DriverDesc")[0]
+                size = winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")[0]
+        except OSError:                      # no such value, or a key only administrators read
+            continue
+        if isinstance(size, int):
+            out[name] = max(out.get(name, 0), size >> 20)
+    return out
+
+
+def _linux_vram() -> list[int]:
+    """Dedicated memory in MiB of the AMD cards (the amdgpu driver reports it), largest first."""
+    import glob
+    out = []
+    for f in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            with open(f, encoding="ascii") as h:
+                out.append(int(h.read()) >> 20)
+        except (OSError, ValueError):
+            pass
+    return sorted(out, reverse=True)
+
+
+def portable_gpus(ram: dict, adapters: list[dict] | None = None, vram: dict[str, int] | None = None) -> list[dict]:
+    """The adapters of the any-GPU engine as GPU entries like nvidia_gpus()'s, with "engine": "portable". The graphics
+    APIs do not say how much memory is free, so `free_mib` is an estimate: a card of its own keeps 1 GiB for the
+    desktop; graphics inside the processor (and Apple's) share the system RAM and may take half of what is free."""
+    if adapters is None:
+        from atse import anygpu
+        adapters = anygpu.devices()
+    system = platform.system()
+    if vram is None:
+        vram = _windows_vram() if system == "Windows" else {}
+    amd = _linux_vram() if system == "Linux" and any(a["kind"] == "DiscreteGpu" for a in adapters) else []
+    out, names = [], {}
+    for a in adapters:
+        # not software drawing, nor the same card through a second API (two equal cards have the same API)
+        if a["kind"] == "Cpu" or names.setdefault(a["name"], a["backend"]) != a["backend"]:
+            continue
+        low = a["name"].lower()
+        vendor = next((v for v, keys in (("nvidia", ("nvidia", "geforce", "quadro")), ("amd", ("amd", "radeon")),
+                                         ("intel", ("intel",)), ("apple", ("apple",))) if any(k in low for k in keys)), None)
+        shared = a["kind"] == "IntegratedGpu"
+        if shared:
+            total = ram.get("total_mib")
+            free = ram["free_mib"] // 2 if ram.get("free_mib") else None
+        else:
+            total = vram.get(a["name"]) or (amd.pop(0) if amd and vendor == "amd" else None)
+            free = max(0, total - 1024) if total else None
+        out.append({"index": a["index"], "name": a["name"], "vendor": vendor, "vram_mib": total, "free_mib": free,
+                    "compute_cap": None, "link_gbs": None, "engine": "portable", "api": a["backend"], "shared": shared})
+    return out
+
+
 def backends() -> dict:
     """Which engines import (no model is loaded): cuda (native ATSE CUDA engine), portable (any-GPU wgpu), cpu."""
     out = {"cuda": False, "portable": False, "cpu": False}
@@ -140,7 +218,11 @@ def backends() -> dict:
         out["cuda"] = hasattr(_atse, "cuda_devices")
     except Exception:  # noqa: BLE001 - a missing or broken build is reported, not raised
         pass
-    out["portable"] = shutil.which("atse-anygpu") is not None    # the any-GPU (wgpu) engine binary
+    try:
+        from atse import anygpu
+        out["portable"] = anygpu.find() is not None      # the any-GPU (wgpu) engine program
+    except Exception:  # noqa: BLE001 - as above
+        pass
     return out
 
 
@@ -159,6 +241,11 @@ def cpu() -> dict:
 
 
 def report() -> dict:
+    """The machine. `gpus` are the NVIDIA cards the CUDA engine runs on; without one, the cards of the any-GPU engine
+    (AMD, Intel, Apple, older NVIDIA). $ATSE_BACKEND=portable picks the any-GPU engine on a machine that has both."""
+    ram, back = ram_mib(), backends()
+    gpus = [] if os.environ.get("ATSE_BACKEND", "").strip().lower() == "portable" else [g for g in nvidia_gpus() if cuda_ok(g)]
+    if not (gpus and back["cuda"]) and back["portable"]:
+        gpus, back["cuda"] = portable_gpus(ram), False
     return {"os": f"{platform.system()} {platform.release()}", "machine": platform.machine(),
-            "python": platform.python_version(), "gpus": nvidia_gpus(), "ram": ram_mib(), "cpu": cpu(),
-            "backends": backends()}
+            "python": platform.python_version(), "gpus": gpus, "ram": ram, "cpu": cpu(), "backends": back}

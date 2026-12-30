@@ -47,6 +47,38 @@ impl<T: Copy> HBuf<T> {
     }
 }
 
+/// A kernel compiled for each number of inputs, 1 ..= TILE (8).
+#[cfg(target_arch = "x86_64")]
+macro_rules! by_inputs {
+    ($f:ident, $m:expr, $a:expr, $b:expr, $xs:expr, $y:expr) => {
+        match $xs.len() {
+            0 => (),
+            1 => $f::<1>($m, $a, $b, $xs, $y),
+            2 => $f::<2>($m, $a, $b, $xs, $y),
+            3 => $f::<3>($m, $a, $b, $xs, $y),
+            4 => $f::<4>($m, $a, $b, $xs, $y),
+            5 => $f::<5>($m, $a, $b, $xs, $y),
+            6 => $f::<6>($m, $a, $b, $xs, $y),
+            7 => $f::<7>($m, $a, $b, $xs, $y),
+            n => {
+                debug_assert_eq!(n, TILE);
+                $f::<8>($m, $a, $b, $xs, $y)
+            }
+        }
+    };
+}
+
+/// The sum of eight floats.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sum8(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)))
+}
+
 /// One matrix of a host expert.
 pub struct HostNra {
     words: HBuf<u32>,
@@ -62,11 +94,25 @@ pub struct HostNra {
     tphi: f32,
     /// the original device fields, for staging uploads (prefill on the GPU)
     pub kind: u8,
+    /// 12-27: codes are the 4-bit dot trellis's (12-bit windows, no level table); kind / group as stored (SSFG, 32)
+    pub dot: bool,
 }
+
+/// The trellis: weight e of a 32-block = the sum of the four signed bytes of (nibbles e, e + 1, e + 2 mod 32) * DOT_A, over 128.
+const DOT_A: u32 = 0x8fee_93dd;
 
 impl HostNra {
     /// From the device fields of `nra_device_fields` (words, aux bytes). b3 / b4, SSF (1) / SSF-G (2), k % 32 == 0.
     pub fn new(words: &[u8], aux: &[u8], n: usize, k: usize, kind: u8, bits: u8, group: usize) -> Result<HostNra, String> {
+        Self::with_dot(words, aux, n, k, kind, bits, group, false)
+    }
+
+    /// 12-27: as `new`; `dot`: the codes are the dot trellis's (4 bits, SSF-G, groups of 32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_dot(words: &[u8], aux: &[u8], n: usize, k: usize, kind: u8, bits: u8, group: usize, dot: bool) -> Result<HostNra, String> {
+        if dot && !(bits == 4 && kind == 2 && group == 32) {
+            return Err(format!("host expert: the dot trellis takes 4 bits in groups of 32 (kind {kind}, bits {bits}, group {group})"));
+        }
         if !(bits == 3 || bits == 4) || !(kind == 1 || kind == 2) || k % 32 != 0 || (kind == 2 && (group == 0 || group % 32 != 0)) {
             return Err(format!("host expert: b3 / b4 SSF / SSFG with k % 32 == 0 only (kind {kind}, bits {bits}, k {k})"));
         }
@@ -80,15 +126,15 @@ impl HostNra {
         }
         let levels = &aux[n + k..n + k + lv];
         let tmax = levels.iter().fold(0f32, |m, &v| m.max(v.abs()));
-        let tphi = tmax / 127.0;
+        let tphi = if dot { 1.0 / 128.0 } else { tmax / 127.0 };
         let mut lv8 = [0i8; 16];
         for (d, &v) in lv8.iter_mut().zip(levels) {
-            *d = if tphi > 0.0 { (v / tphi).round_ties_even() as i8 } else { 0 };
+            *d = if tphi > 0.0 && !dot { (v / tphi).round_ties_even() as i8 } else { 0 };
         }
         keep_resident(words.as_ptr().cast(), words.len() * 4);
         keep_resident(aux.as_ptr().cast(), aux.len() * 4);
         let (words, aux) = (HBuf::Own(words), HBuf::Own(aux));
-        Ok(HostNra { words, aux, n, k, bits, ssfg: kind == 2, group, wpr, mpr, lv8, tphi, kind })
+        Ok(HostNra { words, aux, n, k, bits, ssfg: kind == 2, group, wpr, mpr, lv8, tphi, kind, dot })
     }
 
     pub fn bytes(&self) -> usize {
@@ -120,11 +166,14 @@ impl HostNra {
 
     /// x (k values) times c, quantized per 32-block in this matrix's decode order.
     fn quant(&self, x: &[f32], q: &mut [i8], s: &mut [f32]) {
-        quant_perm(x, Some(self.c()), self.bits, q, s);
+        if self.dot { quant_natural(x, self.c(), q, s) } else { quant_perm(x, Some(self.c()), self.bits, q, s) }
     }
 
     /// y[i - r0] for rows r0..r1 with the quantized input (q, s).
     fn rows(&self, r0: usize, r1: usize, q: &[i8], s: &[f32], y: &mut [f32]) {
+        if self.dot {
+            return dot_rows(self, r0, r1, &[(q, s)], y);
+        }
         #[cfg(target_arch = "x86_64")]
         if simd() {
             // SAFETY: AVX2 + FMA checked at run time (simd()).
@@ -138,10 +187,13 @@ impl HostNra {
     /// for token j of `xs` (quantized inputs).
     fn rows_tile(&self, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
         debug_assert!(xs.len() <= TILE);
+        if self.dot {
+            return dot_rows(self, r0, r1, xs, y);
+        }
         #[cfg(target_arch = "x86_64")]
         if vnni512() && (self.k / 32) % 2 == 0 && (!self.ssfg || self.group % 64 == 0) {
             // SAFETY: AVX-512 F / BW / VNNI checked at run time.
-            unsafe { rows_tile_vnni512(self, r0, r1, xs, y) };
+            unsafe { by_inputs!(rows_tile_vnni512, self, r0, r1, xs, y) };
             return;
         }
         #[cfg(target_arch = "x86_64")]
@@ -270,7 +322,7 @@ impl HostMat {
     }
 
     pub fn dev_bits(&self) -> u8 {
-        match self { HostMat::Nra(m) => m.bits, HostMat::Q6(m) => if m.uneven { crate::engine::MOE_FMT_Q5U } else { m.bits }, HostMat::Bf16(_) => 16 }
+        match self { HostMat::Nra(m) => if m.dot { crate::engine::MOE_FMT_DOT4 } else { m.bits }, HostMat::Q6(m) => if m.uneven { crate::engine::MOE_FMT_Q5U } else { m.bits }, HostMat::Bf16(_) => 16 }
     }
 
     /// X5c: the two device parts' bytes (see dev_parts).
@@ -286,7 +338,7 @@ impl HostMat {
     /// order.
     fn quant_act(&self, a: &[f32], q: &mut [i8], s: &mut [f32]) {
         match self {
-            HostMat::Nra(m) => quant_perm(a, Some(m.c()), m.bits, q, s),
+            HostMat::Nra(m) => m.quant(a, q, s),
             HostMat::Q6(_) | HostMat::Bf16(_) => quant_plain(a, q, s),
         }
     }
@@ -472,7 +524,13 @@ impl HostQ6 {
         if simd() {
             // SAFETY: AVX2 checked at run time (simd()); codes are padded for the 16-byte loads
             unsafe {
-                if self.uneven { q5u_rows_tile_avx2(self, r0, r1, xs, y) } else if self.bits == 5 { q5_rows_tile_avx2(self, r0, r1, xs, y) } else { q6_rows_tile_avx2(self, r0, r1, xs, y) }
+                if self.uneven {
+                    by_inputs!(q5u_rows_tile_avx2, self, r0, r1, xs, y)
+                } else if self.bits == 5 {
+                    by_inputs!(q5_rows_tile_avx2, self, r0, r1, xs, y)
+                } else {
+                    by_inputs!(q6_rows_tile_avx2, self, r0, r1, xs, y)
+                }
             };
             return;
         }
@@ -496,8 +554,9 @@ impl HostQ6 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+unsafe fn q6_rows_tile_avx2<const NX: usize>(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
+    debug_assert_eq!(NX, xs.len());
     let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
     let shuf = _mm256_setr_epi8(0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128,
                                 0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128);
@@ -505,7 +564,7 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
                             _mm256_set1_epi32(0x3F00_0000));
     let (c32, ones) = (_mm256_set1_epi8(32), _mm256_set1_epi16(1));
     for i in r0..r1 {
-        let mut acc = [0f32; TILE];
+        let mut acc = [_mm256_setzero_ps(); NX];
         for b in 0..kb {
             let p = m.codes.as_ptr().add((i * m.k + b * 32) / 4 * 3);
             let lo = _mm_loadu_si128(p.cast());
@@ -517,17 +576,15 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
             let wv = _mm256_sub_epi8(c, c32);
             let wa = _mm256_sign_epi8(wv, wv);
             let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
-            for (j, (q, s)) in xs.iter().enumerate() {
+            for (j, a) in acc.iter_mut().enumerate() {
+                let (q, s) = *xs.get_unchecked(j);
                 let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
                 let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
-                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
-                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
-                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
-                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod), _mm256_set1_ps(ws * *s.get_unchecked(b)), *a);
             }
         }
-        for j in 0..xs.len() {
-            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        for (j, v) in acc.iter().enumerate() {
+            y[j * w + i - r0] = sum8(*v);
         }
     }
 }
@@ -535,8 +592,9 @@ unsafe fn q6_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
 /// Q3: 5-bit rows (bits == 5), as q6_rows_tile_avx2: low nibbles from 16 bytes, high bits from the block's u32.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+unsafe fn q5_rows_tile_avx2<const NX: usize>(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
+    debug_assert_eq!(NX, xs.len());
     let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
     let nib = _mm_set1_epi8(15);
     // high bit j -> byte j: broadcast the u32, byte j takes byte j / 8 of it, then test bit j % 8
@@ -544,7 +602,7 @@ unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
     let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
     let (c16, ones) = (_mm256_set1_epi8(16), _mm256_set1_epi16(1));
     for i in r0..r1 {
-        let mut acc = [0f32; TILE];
+        let mut acc = [_mm256_setzero_ps(); NX];
         for b in 0..kb {
             let p = m.codes.as_ptr().add((i * m.k + b * 32) / 32 * 20);
             let v = _mm_loadu_si128(p.cast());
@@ -555,17 +613,15 @@ unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
             let wv = _mm256_sub_epi8(_mm256_or_si256(lo, hi), c16);
             let wa = _mm256_sign_epi8(wv, wv);
             let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
-            for (j, (q, s)) in xs.iter().enumerate() {
+            for (j, a) in acc.iter_mut().enumerate() {
+                let (q, s) = *xs.get_unchecked(j);
                 let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
                 let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
-                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
-                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
-                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
-                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod), _mm256_set1_ps(ws * *s.get_unchecked(b)), *a);
             }
         }
-        for j in 0..xs.len() {
-            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        for (j, v) in acc.iter().enumerate() {
+            y[j * w + i - r0] = sum8(*v);
         }
     }
 }
@@ -574,8 +630,9 @@ unsafe fn q5_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f3
 /// goes to the activation.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q5u_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+unsafe fn q5u_rows_tile_avx2<const NX: usize>(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
+    debug_assert_eq!(NX, xs.len());
     let (w, kb, gpr) = (r1 - r0, m.k / 32, m.k / m.group);
     let nib = _mm_set1_epi8(15);
     // high bit j -> byte j: broadcast the u32, byte j takes byte j / 8 of it, then test bit j % 8
@@ -584,7 +641,7 @@ unsafe fn q5u_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f
     let ones = _mm256_set1_epi16(1);
     let lev = _mm256_broadcastsi128_si256(_mm_loadu_si128(UNEVEN5.as_ptr().cast()));
     for i in r0..r1 {
-        let mut acc = [0f32; TILE];
+        let mut acc = [_mm256_setzero_ps(); NX];
         for b in 0..kb {
             let p = m.codes.as_ptr().add((i * m.k + b * 32) / 32 * 20);
             let v = _mm_loadu_si128(p.cast());
@@ -594,17 +651,15 @@ unsafe fn q5u_rows_tile_avx2(m: &HostQ6, r0: usize, r1: usize, xs: &[(&[i8], &[f
             let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(hb as i32), spread);
             let neg = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bitm), bitm);
             let ws = *m.scales.get_unchecked(i * gpr + (b >> m.gsh));
-            for (j, (q, s)) in xs.iter().enumerate() {
+            for (j, a) in acc.iter_mut().enumerate() {
+                let (q, s) = *xs.get_unchecked(j);
                 let xv = _mm256_loadu_si256(q.as_ptr().add(b * 32).cast());
                 let prod = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sub_epi8(_mm256_xor_si256(xv, neg), neg)), ones);
-                let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256::<1>(prod));
-                let s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
-                let isum = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32::<1>(s64)));
-                *acc.get_unchecked_mut(j) += ws * *s.get_unchecked(b) * isum as f32;
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod), _mm256_set1_ps(ws * *s.get_unchecked(b)), *a);
             }
         }
-        for j in 0..xs.len() {
-            *y.get_unchecked_mut(j * w + i - r0) = acc[j];
+        for (j, v) in acc.iter().enumerate() {
+            y[j * w + i - r0] = sum8(*v);
         }
     }
 }
@@ -825,6 +880,276 @@ fn quant_perm(x: &[f32], c: Option<&[f32]>, bits: u8, q: &mut [i8], s: &mut [f32
     }
 }
 
+/// v = x * c per 32-block, rounded as [`quant_perm`] does, in natural order (the trellis's kernels).
+fn quant_natural(x: &[f32], c: &[f32], q: &mut [i8], s: &mut [f32]) {
+    let mut v = [0f32; 32];
+    for (b, sb) in s.iter_mut().enumerate().take(x.len() / 32) {
+        v.iter_mut().zip(x[b * 32..b * 32 + 32].iter().zip(&c[b * 32..b * 32 + 32])).for_each(|(d, (a, m))| *d = a * m);
+        let sc = v.iter().fold(0f32, |m, &a| m.max(a.abs())) / 127.0;
+        *sb = sc;
+        q[b * 32..b * 32 + 32].iter_mut().zip(&v).for_each(|(d, &a)| *d = if sc > 0.0 { rne(a / sc) as i8 } else { 0 });
+    }
+}
+
+/// 12-27, the 4-bit dot trellis: rows r0..r1 for up to TILE inputs, exact weights and int32 block sums (as the card's one-word
+/// kernel): y[j * (r1 - r0) + i - r0].
+fn dot_rows(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if simd() {
+        // SAFETY: the CPU's features are checked at run time.
+        unsafe {
+            match (dot_kernel(), vnni512()) {
+                (0, true) => dot_rows_vnni512(m, r0, r1, xs, y),
+                (0, false) | (2, _) => dot_rows_avx2(m, r0, r1, xs, y),
+                (1, true) => by_inputs!(dot_rows16_vnni512, m, r0, r1, xs, y),
+                _ => by_inputs!(dot_rows16_avx2, m, r0, r1, xs, y),
+            }
+        };
+        return;
+    }
+    dot_rows_scalar(m, r0, r1, xs, y);
+}
+
+/// ATSE_DOT_CPU: 1 (default) the kernels of 12-28, 0 those of 12-27; 2 / 3: the AVX2 ones, old / new.
+fn dot_kernel() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_DOT_CPU").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
+
+fn dot_rows_scalar(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    let w = r1 - r0;
+    for i in r0..r1 {
+        let row = &m.words[i * m.wpr..(i + 1) * m.wpr];
+        for (j, (q, s)) in xs.iter().enumerate() {
+            let mut acc = 0f32;
+            for b in 0..m.k / 32 {
+                let nib = |e: usize| (row[b * 4 + (e & 31) / 8] >> (4 * (e & 7))) & 15;
+                let isum: i32 = (0..32).map(|e| {
+                    let p = (nib(e) | nib(e + 1) << 4 | nib(e + 2) << 8).wrapping_mul(DOT_A);
+                    p.to_le_bytes().iter().map(|&v| i32::from(v as i8)).sum::<i32>() * i32::from(q[b * 32 + e])
+                }).sum();
+                acc += m.block_factor(i, b, s) * isum as f32;
+            }
+            y[j * w + i - r0] = m.aux[i] * m.tphi * acc;
+        }
+    }
+}
+
+/// Byte indices that put the two bytes holding window e of a block (nibbles e .. e + 2) at the bottom of 32-bit lane e.
+fn dot_windows() -> &'static [[u8; 16]; 8] {
+    static T: OnceLock<[[u8; 16]; 8]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [[0x80u8; 16]; 8];
+        for e in 0..32 {
+            t[e / 4][(e % 4) * 4] = (e / 2) as u8;
+            t[e / 4][(e % 4) * 4 + 1] = ((e / 2 + 1) % 16) as u8;
+        }
+        t
+    })
+}
+
+/// The inputs widened to 32-bit lanes with a zero upper half (what the pairwise 16-bit products take).
+fn dot_inputs(xs: &[(&[i8], &[f32])], k: usize) -> Vec<i32> {
+    let mut v = Vec::with_capacity(xs.len() * k);
+    for (q, _) in xs {
+        v.extend(q[..k].iter().map(|&b| i32::from(b) & 0xFFFF));
+    }
+    v
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,fma")]
+unsafe fn dot_rows_vnni512(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (kb, w, nx) = (m.k / 32, r1 - r0, xs.len());
+    let x4 = dot_inputs(xs, m.k);
+    let t = dot_windows().as_ptr().cast::<u8>();
+    let (p0, p1) = (_mm512_loadu_si512(t.cast()), _mm512_loadu_si512(t.add(64).cast()));
+    let (sh, m12, a) = (_mm512_set1_epi64(4 << 32), _mm512_set1_epi32(0xFFF), _mm512_set1_epi32(DOT_A as i32));
+    let (one, zero) = (_mm512_set1_epi8(1), _mm512_setzero_si512());
+    let mt: [f32; 16] = std::array::from_fn(|e| m.modv(e));
+    for i in r0..r1 {
+        let row = m.words.as_ptr().add(i * m.wpr);
+        let mods = m.words.as_ptr().add(m.n * m.wpr + i * m.mpr);
+        _mm_prefetch::<_MM_HINT_T0>(row.add(m.wpr).cast());
+        let mut acc = [_mm512_setzero_ps(); TILE];
+        for b in 0..kb {
+            let c = _mm512_broadcast_i32x4(_mm_loadu_si128(row.add(b * 4).cast()));
+            // the table's upper lane bytes are 0x80: permutexvar takes the low 6 bits (byte 0), cleared by m12
+            let win = |p| _mm512_dpbusd_epi32(zero, one,
+                _mm512_mullo_epi32(_mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(p, c), sh), m12), a));
+            let (w0, w1) = (win(p0), win(p1));
+            let gm = mt[((*mods.add(b / 8) >> (4 * (b % 8))) & 15) as usize];
+            for (j, (_, s)) in xs.iter().enumerate() {
+                let xp = x4.as_ptr().add(j * m.k + b * 32);
+                let d = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(zero, w0, _mm512_loadu_si512(xp.cast())), w1,
+                                            _mm512_loadu_si512(xp.add(16).cast()));
+                acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), _mm512_set1_ps(gm * *s.get_unchecked(b)), acc[j]);
+            }
+        }
+        for (j, v) in acc.iter().enumerate().take(nx) {
+            y[j * w + i - r0] = m.aux[i] * m.tphi * _mm512_reduce_add_ps(*v);
+        }
+    }
+}
+
+/// 12-28: one row's block factors, 16 blocks at a time: f[j][b - b0] = modulator(b) * s_j[b].
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_factors512(mods: *const u32, b0: usize, n: usize, mt: std::arch::x86_64::__m512, xs: &[(&[i8], &[f32])], f: &mut [[f32; 16]]) {
+    use std::arch::x86_64::*;
+    let lo = *mods.add(b0 / 8) as i32;
+    let hi = if n > 8 { *mods.add(b0 / 8 + 1) as i32 } else { 0 };
+    let v = _mm512_mask_set1_epi32(_mm512_set1_epi32(lo), 0xFF00, hi);
+    // permutexvar takes the low 4 bits of each lane
+    let ix = _mm512_srlv_epi32(v, _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28));
+    let g = _mm512_permutexvar_ps(ix, mt);
+    let k = (0xFFFFu32 >> (16 - n)) as u16;
+    for (d, (_, s)) in f.iter_mut().zip(xs) {
+        _mm512_storeu_ps(d.as_mut_ptr(), _mm512_mul_ps(g, _mm512_maskz_loadu_ps(k, s.as_ptr().add(b0))));
+    }
+}
+
+/// 12-28: as [`dot_rows_vnni512`] with the weights in 16-bit lanes (32 per register) and the factors of 16 blocks at once.
+/// NX = xs.len() as a constant: the running sums stay in registers (with a variable count they went through memory every
+/// block, which made the 12-27 kernels wait ~12 cycles per block instead of ~5).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,fma")]
+unsafe fn dot_rows16_vnni512<const NX: usize>(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (kb, w) = (m.k / 32, r1 - r0);
+    debug_assert_eq!(NX, xs.len());
+    let x2 = dot_inputs16(xs, m.k);
+    let t: [u8; 64] = std::array::from_fn(|i| ((i / 4 + i % 2) % 16) as u8);
+    let sh = _mm512_set1_epi32(4 << 16);
+    let perm = _mm512_loadu_si512(t.as_ptr().cast());
+    let (m12, al, ah) = (_mm512_set1_epi16(0xFFF), _mm512_set1_epi16(DOT_A as i16), _mm512_set1_epi16((DOT_A >> 16) as i16));
+    let (one, zero) = (_mm512_set1_epi8(1), _mm512_setzero_si512());
+    let mt: [f32; 16] = std::array::from_fn(|e| m.modv(e));
+    let mt = _mm512_loadu_ps(mt.as_ptr());
+    let mut f = [[0f32; 16]; NX];
+    for i in r0..r1 {
+        let row = m.words.as_ptr().add(i * m.wpr);
+        let mods = m.words.as_ptr().add(m.n * m.wpr + i * m.mpr);
+        let mut acc = [_mm512_setzero_ps(); NX];
+        for b0 in (0..kb).step_by(16) {
+            let n = (kb - b0).min(16);
+            dot_factors512(mods, b0, n, mt, xs, &mut f);
+            for b in b0..b0 + n {
+                let p = row.add(b * 4);
+                let c = _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast()));
+                let v = _mm512_and_si512(_mm512_srlv_epi16(_mm512_permutexvar_epi8(perm, c), sh), m12);
+                // v * A mod 2^32 in two halves, then the sum of its four signed bytes
+                let lo = _mm512_mullo_epi16(v, al);
+                let hi = _mm512_add_epi16(_mm512_mulhi_epu16(v, al), _mm512_mullo_epi16(v, ah));
+                let wv = _mm512_add_epi16(_mm512_maddubs_epi16(one, lo), _mm512_maddubs_epi16(one, hi));
+                for j in 0..NX {
+                    let d = _mm512_dpwssd_epi32(zero, wv, _mm512_loadu_si512(x2.as_ptr().add(j * m.k + b * 32).cast()));
+                    let a = acc.get_unchecked_mut(j);
+                    *a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), _mm512_set1_ps(*f.get_unchecked(j).get_unchecked(b - b0)), *a);
+                }
+            }
+        }
+        for (j, v) in acc.iter().enumerate() {
+            y[j * w + i - r0] = m.aux[i] * m.tphi * _mm512_reduce_add_ps(*v);
+        }
+    }
+}
+
+fn dot_inputs16(xs: &[(&[i8], &[f32])], k: usize) -> Vec<i16> {
+    let mut v = Vec::with_capacity(xs.len() * k);
+    for (q, _) in xs {
+        v.extend(q[..k].iter().map(|&b| i16::from(b)));
+    }
+    v
+}
+
+/// 12-28: as [`dot_rows_avx2`] with the weights in 16-bit lanes (processors without AVX-512).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_rows16_avx2<const NX: usize>(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (kb, w) = (m.k / 32, r1 - r0);
+    debug_assert_eq!(NX, xs.len());
+    let x2 = dot_inputs16(xs, m.k);
+    let t: [u8; 64] = std::array::from_fn(|i| ((i / 4 + i % 2) % 16) as u8);
+    let p: [__m256i; 2] = std::array::from_fn(|h| _mm256_loadu_si256(t.as_ptr().add(32 * h).cast()));
+    let (m12, al, ah) = (_mm256_set1_epi16(0xFFF), _mm256_set1_epi16(DOT_A as i16), _mm256_set1_epi16((DOT_A >> 16) as i16));
+    let one = _mm256_set1_epi8(1);
+    let mt: [f32; 16] = std::array::from_fn(|e| m.modv(e));
+    for i in r0..r1 {
+        let row = m.words.as_ptr().add(i * m.wpr);
+        let mods = m.words.as_ptr().add(m.n * m.wpr + i * m.mpr);
+        let mut acc = [_mm256_setzero_ps(); NX];
+        for b in 0..kb {
+            let q = row.add(b * 4);
+            let c = _mm256_broadcastsi128_si256(_mm_loadu_si128(q.cast()));
+            let win = |ph: __m256i| {
+                let v = _mm256_shuffle_epi8(c, ph);
+                let v = _mm256_and_si256(_mm256_blend_epi16::<0xAA>(v, _mm256_srli_epi16::<4>(v)), m12);
+                let lo = _mm256_mullo_epi16(v, al);
+                let hi = _mm256_add_epi16(_mm256_mulhi_epu16(v, al), _mm256_mullo_epi16(v, ah));
+                _mm256_add_epi16(_mm256_maddubs_epi16(one, lo), _mm256_maddubs_epi16(one, hi))
+            };
+            let (w0, w1) = (win(p[0]), win(p[1]));
+            let gm = mt[((*mods.add(b / 8) >> (4 * (b % 8))) & 15) as usize];
+            for (j, a) in acc.iter_mut().enumerate() {
+                let s = xs.get_unchecked(j).1;
+                let xp = x2.as_ptr().add(j * m.k + b * 32);
+                let d = _mm256_add_epi32(_mm256_madd_epi16(w0, _mm256_loadu_si256(xp.cast())),
+                                         _mm256_madd_epi16(w1, _mm256_loadu_si256(xp.add(16).cast())));
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_set1_ps(gm * *s.get_unchecked(b)), *a);
+            }
+        }
+        for (j, v) in acc.iter().enumerate() {
+            let h = _mm_add_ps(_mm256_castps256_ps128(*v), _mm256_extractf128_ps::<1>(*v));
+            let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+            y[j * w + i - r0] = m.aux[i] * m.tphi * _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_rows_avx2(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (kb, w, nx) = (m.k / 32, r1 - r0, xs.len());
+    let x4 = dot_inputs(xs, m.k);
+    let t = dot_windows().as_ptr().cast::<u8>();
+    let p: [__m256i; 4] = std::array::from_fn(|h| _mm256_loadu_si256(t.add(32 * h).cast()));
+    let (sh, m12, a) = (_mm256_set1_epi64x(4 << 32), _mm256_set1_epi32(0xFFF), _mm256_set1_epi32(DOT_A as i32));
+    let (one8, one16) = (_mm256_set1_epi8(1), _mm256_set1_epi16(1));
+    let mt: [f32; 16] = std::array::from_fn(|e| m.modv(e));
+    for i in r0..r1 {
+        let row = m.words.as_ptr().add(i * m.wpr);
+        let mods = m.words.as_ptr().add(m.n * m.wpr + i * m.mpr);
+        let mut acc = [_mm256_setzero_ps(); TILE];
+        for b in 0..kb {
+            let c = _mm256_broadcastsi128_si256(_mm_loadu_si128(row.add(b * 4).cast()));
+            let mut wv = [_mm256_setzero_si256(); 4];
+            for (d, &ph) in wv.iter_mut().zip(&p) {
+                let v = _mm256_mullo_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(c, ph), sh), m12), a);
+                *d = _mm256_madd_epi16(_mm256_maddubs_epi16(one8, v), one16);
+            }
+            let gm = mt[((*mods.add(b / 8) >> (4 * (b % 8))) & 15) as usize];
+            for (j, (_, s)) in xs.iter().enumerate() {
+                let xp = x4.as_ptr().add(j * m.k + b * 32);
+                let mut d = _mm256_setzero_si256();
+                for (h, &v) in wv.iter().enumerate() {
+                    d = _mm256_add_epi32(d, _mm256_madd_epi16(v, _mm256_loadu_si256(xp.add(8 * h).cast())));
+                }
+                acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_set1_ps(gm * *s.get_unchecked(b)), acc[j]);
+            }
+        }
+        for (j, v) in acc.iter().enumerate().take(nx) {
+            let h = _mm_add_ps(_mm256_castps256_ps128(*v), _mm256_extractf128_ps::<1>(*v));
+            let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+            y[j * w + i - r0] = m.aux[i] * m.tphi * _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)));
+        }
+    }
+}
+
 fn rows_scalar(m: &HostNra, r0: usize, r1: usize, q: &[i8], s: &[f32], y: &mut [f32]) {
     let pt = perm_table(m.bits);
     let b = m.bits as usize;
@@ -965,13 +1290,13 @@ unsafe fn b4_codes(wp: *const u32) -> std::arch::x86_64::__m256i {
 /// sign-adjusted activations), the activation scales pre-broadcast per block pair, the group modifier once per group.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,avx2,fma")]
-unsafe fn rows_tile_vnni512(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+unsafe fn rows_tile_vnni512<const NX: usize>(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
     use std::arch::x86_64::*;
-    let nt = xs.len();
+    debug_assert_eq!(NX, xs.len());
     let kb = m.k / 32;
     let np = kb / 2;
     // per token: [pair][16] scales (8 lanes block 2p, 8 lanes block 2p+1)
-    let mut sv = vec![0f32; nt * np * 16];
+    let mut sv = vec![0f32; NX * np * 16];
     for (j, (_, s)) in xs.iter().enumerate() {
         for p in 0..np {
             let d = &mut sv[(j * np + p) * 16..(j * np + p + 1) * 16];
@@ -995,9 +1320,9 @@ unsafe fn rows_tile_vnni512(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f
     for i in r0..r1 {
         let row = m.words.as_ptr().add(i * m.wpr);
         let mods = m.words.as_ptr().add(m.n * m.wpr + i * m.mpr);
-        let mut acc = [_mm512_setzero_ps(); TILE];
+        let mut acc = [_mm512_setzero_ps(); NX];
         for g in 0..ng {
-            let mut ag = [_mm512_setzero_ps(); TILE];
+            let mut ag = [_mm512_setzero_ps(); NX];
             for p in g * gp..(g + 1) * gp {
                 let codes = if m.bits == 3 {
                     let raw = _mm512_maskz_loadu_epi8(0xFF_FFFF, row.add(2 * p * 3).cast());
@@ -1009,7 +1334,7 @@ unsafe fn rows_tile_vnni512(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f
                 let lv = _mm512_shuffle_epi8(tbl, codes);
                 let alv = _mm512_abs_epi8(lv);
                 let neg = _mm512_movepi8_mask(lv);
-                for j in 0..nt {
+                for j in 0..NX {
                     let xv = _mm512_loadu_si512(xs.get_unchecked(j).0.as_ptr().add(p * 64).cast());
                     let sx = _mm512_mask_sub_epi8(xv, neg, zero, xv);
                     let d = _mm512_dpbusd_epi32(zero, alv, sx);
@@ -1019,12 +1344,12 @@ unsafe fn rows_tile_vnni512(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f
             }
             let gm = if m.ssfg { m.modv(((*mods.add(g / 8) >> (4 * (g % 8))) & 15) as usize) } else { 1.0 };
             let gv = _mm512_set1_ps(gm);
-            for j in 0..nt {
+            for j in 0..NX {
                 acc[j] = _mm512_fmadd_ps(ag[j], gv, acc[j]);
             }
         }
         let f = m.aux[i] * m.tphi;
-        for j in 0..nt {
+        for j in 0..NX {
             y[j * w + i - r0] = f * _mm512_reduce_add_ps(acc[j]);
         }
     }
@@ -1784,6 +2109,110 @@ mod tests {
             eprintln!("b{bits} g{group:?}: scalar vs f32 ref {es:.5}, simd vs scalar {ev:.2e}");
             assert!(es < 0.02, "int8 path too far from the reference: {es}");
             assert!(ev < 1e-5, "simd differs from scalar: {ev}");
+        }
+    }
+
+    /// 12-27: the trellis on the CPU: every version against a plain product with the decoded weights.
+    #[test]
+    fn dot_trellis_matches_decoded_weights() {
+        let (n, k) = (40, 512);
+        let p = atse_format::NraParams { kind: atse_format::NraKind::SsfGroup, bits: 4, table: atse_format::TABLE_DOT, group: 32, row_block: 0, lanes: 0 };
+        let r = matrix(1, n * k, 5);
+        let codes: Vec<u8> = r.iter().map(|v| (v.to_bits() >> 7 & 15) as u8).collect();
+        let mods: Vec<u8> = r[..n * k / 32].iter().map(|v| (v.to_bits() >> 11 & 15) as u8).collect();
+        let f = |n: usize, o: usize| -> Vec<u16> { (0..n).map(|i| atse_nra::ls16::encode(0.3 + ((i * 37 + o) % 1000) as f64 / 700.0)).collect() };
+        let t = atse_nra::NraTensor::ssf(p, n, k, &codes, Some(&mods), f(n, 3), f(k, 11), None).unwrap();
+        let (wd, ad) = crate::nra_device_fields(&t).unwrap();
+        let m = HostNra::with_dot(&wd, &ad, n, k, 2, 4, 32, true).unwrap();
+        assert!(HostNra::with_dot(&wd, &ad, n, k, 2, 4, 128, true).is_err());
+        let w = t.decode_f32().unwrap();
+        let toks: Vec<(Vec<f32>, Vec<i8>, Vec<f32>)> = (0..7).map(|j| {
+            let x = matrix(1, k, 50 + j);
+            let (mut q, mut s) = (vec![0i8; k], vec![0f32; k / 32]);
+            m.quant(&x, &mut q, &mut s);
+            let xr = (0..k).map(|c| f32::from(q[c]) * s[c / 32] / m.c()[c]).collect();
+            (xr, q, s)
+        }).collect();
+        let xs: Vec<(&[i8], &[f32])> = toks.iter().map(|(_, q, s)| (&q[..], &s[..])).collect();
+        let (r0, r1) = (5, 35);
+        let refr: Vec<f32> = toks.iter().flat_map(|(x, _, _)| {
+            (r0..r1).map(|i| (0..k).map(|c| f64::from(w[i * k + c]) * f64::from(x[c])).sum::<f64>() as f32).collect::<Vec<_>>()
+        }).collect();
+        let mut y = vec![0f32; 7 * (r1 - r0)];
+        dot_rows_scalar(&m, r0, r1, &xs, &mut y);
+        assert!(rel(&y, &refr) < 2e-6, "plain: {}", rel(&y, &refr));
+        #[cfg(target_arch = "x86_64")]
+        for v in 0..4 {
+            if !(if v % 2 == 0 { simd() } else { vnni512() }) { eprintln!("version {v}: not on this CPU"); continue; }
+            y.fill(0.0);
+            // SAFETY: features checked above
+            unsafe {
+                match v {
+                    0 => dot_rows_avx2(&m, r0, r1, &xs, &mut y),
+                    1 => dot_rows_vnni512(&m, r0, r1, &xs, &mut y),
+                    2 => by_inputs!(dot_rows16_avx2, &m, r0, r1, &xs, &mut y),
+                    _ => by_inputs!(dot_rows16_vnni512, &m, r0, r1, &xs, &mut y),
+                }
+            };
+            assert!(rel(&y, &refr) < 2e-6, "version {v}: {}", rel(&y, &refr));
+            for nx in 1..7 {
+                let mut few = vec![0f32; nx * (r1 - r0)];
+                m.rows_tile(r0, r1, &xs[..nx], &mut few);
+                assert!(rel(&few, &refr[..nx * (r1 - r0)]) < 2e-6, "{nx} inputs");
+            }
+            let mut one = vec![0f32; r1 - r0];
+            m.rows(r0, r1, xs[3].0, xs[3].1, &mut one);
+            assert!(rel(&one, &refr[3 * (r1 - r0)..4 * (r1 - r0)]) < 2e-6);
+        }
+    }
+
+    /// 12-28: Qwen4's expert shapes in the trellis: a decode step's and a verify step's work, out of a small set (cache) and a
+    /// large one (RAM). DOT_EXPERTS=1200 (2 GB), ATSE_DOT_CPU, ATSE_MOE_CPU_THREADS.
+    #[test]
+    #[ignore]
+    fn bench_dot() {
+        let (h, inter) = (2048usize, 512usize);
+        let ne: usize = std::env::var("DOT_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1200);
+        let mut z = 88172645463325252u64;
+        let kind = std::env::var("DOT_KIND").unwrap_or_default();       // empty: the trellis; q5u q6: plain; b3 b4: tables
+        let mut mat = |n: usize, k: usize| {
+            if kind.starts_with('q') {
+                let (bits, g) = if kind == "q6" { (6usize, 128usize) } else { (5, 32) };
+                let mut b: Vec<u8> = (0..n * k * bits / 64).flat_map(|_| { z ^= z << 13; z ^= z >> 7; z ^= z << 17; z.to_le_bytes() }).collect();
+                b.extend((0..n * k / g).flat_map(|i| half::f16::from_f32(0.01 + (i % 7) as f32 * 0.001).to_le_bytes()));
+                return HostMat::Q6(HostQ6::with_levels(&b, n, k, bits as u8, g, kind == "q5u").unwrap());
+            }
+            if kind.starts_with('b') {
+                let bits = if kind == "b3" { 3usize } else { 4 };
+                let nw = n * (k * bits / 32 + (k / 128).div_ceil(8));
+                let words: Vec<u8> = (0..nw / 2 + 1).flat_map(|_| { z ^= z << 13; z ^= z >> 7; z ^= z << 17; z.to_le_bytes() }).take(nw * 4).collect();
+                let aux: Vec<u8> = (0..n + k + (1 << bits) + 16).flat_map(|i| (0.5f32 + (i % 7) as f32 * 0.1).to_le_bytes()).collect();
+                return HostMat::Nra(HostNra::new(&words, &aux, n, k, 2, bits as u8, 128).unwrap());
+            }
+            let nw = n * (k / 8 + (k / 32).div_ceil(8));
+            let words: Vec<u8> = (0..nw / 2 + 1).flat_map(|_| { z ^= z << 13; z ^= z >> 7; z ^= z << 17; z.to_le_bytes() }).take(nw * 4).collect();
+            let aux: Vec<u8> = (0..n + k + 32).flat_map(|i| (0.5f32 + (i % 7) as f32 * 0.1).to_le_bytes()).collect();
+            HostMat::Nra(HostNra::with_dot(&words, &aux, n, k, 2, 4, 32, true).unwrap())
+        };
+        let exps: Vec<HostExpert> = (0..ne).map(|_| HostExpert { g: mat(inter, h), u: mat(inter, h), d: mat(h, inter) }).collect();
+        let mb = exps[0].bytes() as f64 / 1e6;
+        let p = pool();
+        for set in if std::env::var("DOT_RAM").is_ok() { vec![ne] } else { vec![24usize, ne] } {
+            for (t, ns) in [(1usize, 5usize), (4, 24)] {
+                let x = matrix(t, h, 7);
+                let mut out = vec![0f32; t * h];
+                let mut us = Vec::new();
+                for r in 0..240usize {
+                    let slots: Vec<(usize, &HostExpert, f32)> = (0..ns).map(|j| (j % t, &exps[(r * ns + j) % set], 0.2f32)).collect();
+                    let t0 = std::time::Instant::now();
+                    experts(p, &x, h, inter, t, &slots, &mut out);
+                    us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                us.sort_by(f64::total_cmp);
+                let v = us[us.len() / 2];
+                eprintln!("dot kernel {kind}{} threads {} | {} experts, {t} words, {ns} slots: {v:.0} us, {:.1} us per slot, {:.0} GB/s", dot_kernel(), p.threads(),
+                          set, v / ns as f64, mb * ns as f64 / v * 1e6 / 1e3);
+            }
         }
     }
 

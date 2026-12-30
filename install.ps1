@@ -4,8 +4,8 @@
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1))) -App
 #
 # What it does: downloads uv (a single-file Python manager, https://github.com/astral-sh/uv) into the install folder,
-# makes a private Python 3.12 environment there, installs the latest ATSE release wheel (CUDA engine inside, cuBLAS
-# from NVIDIA's PyPI package), and adds `atse` to your user PATH. Everything lives in one folder
+# makes a private Python 3.12 environment there, installs the latest ATSE release wheel (CUDA and any-GPU engines
+# inside; with an NVIDIA card also cuBLAS from NVIDIA's PyPI package), and adds `atse` to your user PATH. Everything lives in one folder
 # (default %LOCALAPPDATA%\atse; models go to %USERPROFILE%\.atse). Uninstall: delete that folder (and the Start menu
 # shortcut with -App).
 #
@@ -34,8 +34,17 @@ Write-Host "  ATSE installer" -ForegroundColor Cyan
 if (-not [Environment]::Is64BitOperatingSystem) { Fail "64-bit Windows is needed" }
 
 # ---- GPU check (a warning only: the app still installs and explains what it found)
+# the CUDA engine: GTX 16 / RTX 20 (compute capability 7.5) and newer; every other GPU: the any-GPU engine, no 1 GB of NVIDIA libraries
+$cuda = $false
 $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 if ($smi) {
+    $caps = @(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null)
+    foreach ($x in $caps) {
+        $v = 0.0
+        if (-not [double]::TryParse("$x".Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or $v -ge 7.5) { $cuda = $true }
+    }
+}
+if ($cuda) {
     $drv = (& nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>$null | Select-Object -First 1)
     $gpu = (& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
     Say "GPU: $gpu, driver $drv"
@@ -43,7 +52,8 @@ if ($smi) {
         Write-Host "  warning: driver $drv is older than 580; update it from nvidia.com for the CUDA engine" -ForegroundColor Yellow
     }
 } else {
-    Write-Host "  warning: no NVIDIA GPU found (nvidia-smi missing): the CUDA engine needs one" -ForegroundColor Yellow
+    $names = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ", "
+    Say "GPU: $(if ($names) { $names } else { 'none found' }); using the any-GPU engine (AMD, Intel, older NVIDIA cards)"
 }
 
 # ---- the release wheel
@@ -96,8 +106,8 @@ $env:UV_CACHE_DIR = Join-Path $Dir "cache"
 Say "Python 3.12 environment"
 & $uv venv --quiet --python 3.12 --allow-existing $Venv
 if ($LASTEXITCODE -ne 0) { Fail "could not create the Python environment" }
-$extras = if ($App) { "local,cuda,app" } else { "local,cuda" }
-Say "installing ATSE (about 1 GB with NVIDIA cuBLAS; resumes from the cache when run again)"
+$extras = "local" + $(if ($cuda) { ",cuda" }) + $(if ($App) { ",app" })
+Say "installing ATSE ($(if ($cuda) { 'about 1 GB with NVIDIA cuBLAS; ' })resumes from the cache when run again)"
 & $uv pip install --quiet --python (Join-Path $Venv "Scripts\python.exe") "atse[$extras] @ $($asset.browser_download_url)" "tokenizers<1"   # tokenizers 1.0 (12-15) dropped functions that releases up to 0.1.7 call
 if ($LASTEXITCODE -ne 0) { Fail "the install failed (see above)" }
 

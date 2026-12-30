@@ -25,6 +25,12 @@ impl StateMap {
         Ok(StateMap { half_codes: codes.to_vec(), values, thresholds })
     }
 
+    /// Placeholder of the dot trellis (its codes are not indices into a table): NaN levels, so a reader that
+    /// takes them for a table gives NaN instead of wrong weights.
+    pub fn none(levels: usize) -> StateMap {
+        StateMap { half_codes: Vec::new(), values: vec![f32::NAN; levels], thresholds: Vec::new() }
+    }
+
     /// Spec table `table` (1 gauss, 2 laplace, 3 t4) with `levels` states.
     pub fn fixed(table: u8, levels: usize) -> Result<StateMap> {
         let t = tables::FIXED

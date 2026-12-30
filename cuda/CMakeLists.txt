@@ -39,6 +39,9 @@ add_library(atse_cuda SHARED
     kernels/hybrid_long.cu
     kernels/hyb_prefill.cu
     kernels/moe.cu
+    kernels/moe_signal.cu
+    kernels/hc.cu
+    kernels/vision.cu
 )
 target_include_directories(atse_cuda PUBLIC include)
 target_compile_definitions(atse_cuda PRIVATE ATSE_CUDA_BUILDING)

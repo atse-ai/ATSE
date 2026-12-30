@@ -16,6 +16,7 @@ used. Type to chat; commands start with `/`:
 /use <model>       open a model          /setup   the settings chosen for this PC, and why
 /set context 65536 | device 1 | users 4 | thinking on | system <text> | auto
 /serve [port]      OpenAI-compatible API with the fitted settings      /stop
+/picture <file>    show the model a picture with your next message (models with a picture network)
 /new  /undo  /stats  /doctor  /list  /rm <model>  /app  /quit
 ```
 
@@ -65,7 +66,10 @@ Hugging Face models; `HF_ENDPOINT` selects a mirror; `ATSE_CATALOG_URL` points t
 ## Engines
 
 - **NVIDIA:** the native CUDA engine.
-- **AMD, Intel and Apple GPUs:** the any-GPU engine (`atse-anygpu`, Vulkan / DX12 / Metal).
+- **AMD, Intel and Apple GPUs:** the any-GPU engine (`atse-anygpu`, Vulkan / DX12 / Metal), used by itself when there is no
+  NVIDIA card the CUDA engine runs on (GTX 16 / RTX 20 and newer). Same app, chat and API; one user at a time, no
+  mixture-of-experts models, no fixed JSON answers. To try it next to an NVIDIA card: `atse run <model> --backend portable`,
+  or `ATSE_BACKEND=portable` for every command.
 - **No GPU:** chat on the CPU is not available yet.
 
 `serve` answers one request at a time and listens on 127.0.0.1 by default. There is no authentication, so do not

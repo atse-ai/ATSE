@@ -23,6 +23,7 @@
 #include <cstdlib>
 
 #include "../src/context.hpp"
+#include "rope_rows.cuh"
 
 using atse::cuda::dptr;
 using atse::cuda::launch_status;
@@ -62,7 +63,7 @@ template <bool KOUT>
 __global__ void k_hyb_qk_rope_kv(const float* qg, float* k, const float* v, const float* qn, const float* kn,
                                  float* qc, __half* kc, __half* vc, const int* pos, int heads, int kv_heads, int d,
                                  int rot, int max_tokens, float eps, float theta, const float* __restrict__ yarn_inv,
-                                 float yarn_msc) {
+                                 float yarn_msc, RopeRows rr) {
     extern __shared__ float hv[];
     const int hh = blockIdx.x % (heads + kv_heads), t = blockIdx.x / (heads + kv_heads), i = threadIdx.x;
     const bool is_q = hh < heads;
@@ -80,7 +81,7 @@ __global__ void k_hyb_qk_rope_kv(const float* qg, float* k, const float* v, cons
         // 2026-12-09: YaRN (atse_cuda_set_rope_freqs table of rot / 2 inverse frequencies and its cos / sin factor);
         // without a table the unscaled arithmetic is unchanged
         const float inv_freq = yarn_inv ? yarn_inv[pi] : 1.0f / powf(theta, (2.0f * pi) / rot);
-        const float ang = (float)pos[t] * inv_freq;
+        const float ang = (float)rope_at(rr, pos, t, pi) * inv_freq;
         const float c = yarn_inv ? cosf(ang) * yarn_msc : cosf(ang), s = yarn_inv ? sinf(ang) * yarn_msc : sinf(ang);
         out = i < half ? hv[i] * c - hv[i + half] * s : hv[i] * c + hv[i - half] * s;
     }
@@ -101,7 +102,7 @@ __global__ void k_hyb_qk_rope_kv_batch(const float* qg, const float* k, const fl
                                        float* qc, const unsigned long long* kct, const unsigned long long* vct,
                                        const int* pos, const int* __restrict__ caps, int heads, int kv_heads, int d,
                                        int rot, int max_tokens, float eps, float theta, const float* __restrict__ yarn_inv,
-                                       float yarn_msc) {
+                                       float yarn_msc, RopeRows rr) {
     extern __shared__ float hv[];
     const int hh = blockIdx.x % (heads + kv_heads), t = blockIdx.x / (heads + kv_heads), i = threadIdx.x;
     const bool is_q = hh < heads;
@@ -117,7 +118,7 @@ __global__ void k_hyb_qk_rope_kv_batch(const float* qg, const float* k, const fl
     if (i < rot) {
         const int pi = i < half ? i : i - half;
         const float inv_freq = yarn_inv ? yarn_inv[pi] : 1.0f / powf(theta, (2.0f * pi) / rot);
-        const float ang = (float)pos[t] * inv_freq;
+        const float ang = (float)rope_at(rr, pos, t, pi) * inv_freq;
         const float c = yarn_inv ? cosf(ang) * yarn_msc : cosf(ang), s = yarn_inv ? sinf(ang) * yarn_msc : sinf(ang);
         out = i < half ? hv[i] * c - hv[i + half] * s : hv[i] * c + hv[i - half] * s;
     }
@@ -763,6 +764,25 @@ __global__ void __launch_bounds__(256) k_hyb_delta_tc(const float* __restrict__ 
 #endif
 }
 
+#include "hyb_linear_tc.cuh"
+template <typename ST>
+bool hyb_t64_ready() {
+    static std::atomic<int> ok[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    int v = ok[dev].load();
+    if (!v) {
+        int major = 0, most = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        v = major >= 8 && most >= (int)HYB_T64_BYTES &&
+                    cudaFuncSetAttribute(k_hyb_delta_t64<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)HYB_T64_BYTES) == cudaSuccess ? 1 : 2;
+        if (v == 2) (void)cudaGetLastError();
+        ok[dev].store(v);
+    }
+    return v == 1;
+}
+
 // ---- single-token decode attention for head_dim 256 (2026-12-04), split-K as k_attn_split (ops.cu, head_dim 128):
 // block = 128 positions of one KV head and its G query heads; each lane scores one position over all 256 dims, warps
 // keep a softmax partial, lanes own 8 dims of V; 4 warps merged in the block -> part [split][head][2 + 256]
@@ -934,37 +954,18 @@ __global__ void k_embed_quant(const uint8_t* codes, const __half* scales, const 
     out[(size_t)t * k + j] = v;
 }
 
-// ---- 8-bit KV cache for head_dim 256 (2026-12-05, UNTESTED; the scheme of kvc8.cu for head_dim 128, which stays
-// unchanged): K 8-bit asymmetric per channel over groups of 128 positions (lo = min, s = (max - min) / 255), quantized
-// when the group's last position is stored, its rows f16 in a 128-row ring until then; V 8-bit asymmetric per row over
-// its 256 values. Inputs are rounded to f16 first, as the f16 cache would hold them. Dequantized value: lo + code * s.
-constexpr int Q8HD = 256, Q8GT = 128;
-struct Q8KLayout {
-    uint8_t* codes;   // [kv_heads][max_tokens][256]
-    float* lo;        // [kv_heads][groups][256]
-    float* s;         // [kv_heads][groups][256]
-    __half* ring;     // [kv_heads][128][256]
-};
-__host__ __device__ inline uint64_t q8_groups(int max_tokens) { return (uint64_t)(max_tokens + Q8GT - 1) / Q8GT; }
-__device__ inline Q8KLayout q8_klayout(const void* base, int kv_heads, int max_tokens) {
-    uint8_t* b = reinterpret_cast<uint8_t*>(const_cast<void*>(base));
-    const uint64_t nc = (uint64_t)kv_heads * max_tokens * Q8HD, np = (uint64_t)kv_heads * q8_groups(max_tokens) * Q8HD;
-    Q8KLayout L;
-    L.codes = b;
-    L.lo = reinterpret_cast<float*>(b + nc);
-    L.s = L.lo + np;
-    L.ring = reinterpret_cast<__half*>(L.s + np);
-    return L;
+// 12-26: rows of a 6-bit symmetric table: code e of a row at bit 6e of its words, value (c - 32) * scale (as k_dequant6
+// before the rounding to bf16). grid (k / 256, tokens).
+__global__ void k_embed_quant6(const uint8_t* codes, const __half* scales, const int* ids, float* out, int k, int group) {
+    const int t = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= k) return;
+    const size_t row = (size_t)ids[t];
+    const uint8_t* b = codes + row * (size_t)(k / 4 * 3) + j / 4 * 3;
+    const int c = (int)((((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16)) >> (6 * (j & 3))) & 63u);
+    out[(size_t)t * k + j] = (float)(c - 32) * __half2float(scales[row * (k / group) + j / group]);
 }
-// V: per-row lo / s after the codes
-__device__ inline float* q8_vlo(const void* vbuf, int kv_heads, int max_tokens) {
-    return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(const_cast<void*>(vbuf)) + (uint64_t)kv_heads * max_tokens * Q8HD);
-}
-__device__ __forceinline__ float q8_h16(float x) { return __half2float(__float2half(x)); }
-__device__ __forceinline__ uint8_t q8_code(float x, float lo, float s) {
-    if (!(s > 0.f)) return 0;
-    return (uint8_t)fminf(fmaxf(rintf((x - lo) / s), 0.f), 255.f);
-}
+
+#include "q8_layout.cuh"
 // min or max over the block (blockDim.x a multiple of 32)
 __device__ float q8_block_minmax(float v, bool is_max) {
     __shared__ float sh[32];
@@ -992,7 +993,7 @@ __device__ __forceinline__ void q8_close_body(const float* __restrict__ k, void*
     const int start = p + 1 - Q8GT;
     auto val = [&](int pp) -> float {
         return pp >= p0 ? q8_h16(k[((uint64_t)(pp - p0) * kv_heads + h) * Q8HD + d])
-                        : __half2float(L.ring[((uint64_t)h * Q8GT + pp % Q8GT) * Q8HD + d]);
+                        : __half2float(q8_ring(L, h, pp)[d]);
     };
     float lo = val(start), hi = lo;
     for (int i = 1; i < Q8GT; ++i) {
@@ -1030,7 +1031,7 @@ __global__ void k_q8_store_batch(const float* __restrict__ k, const float* __res
     const int max_tokens = caps ? caps[r] : max_tokens_all;
     const uint64_t src = ((uint64_t)r * kv_heads + h) * Q8HD + d;
     const Q8KLayout L = q8_klayout(reinterpret_cast<void*>(ktab[r]), kv_heads, max_tokens);
-    L.ring[((uint64_t)h * Q8GT + p % Q8GT) * Q8HD + d] = __float2half(k[src]);   // one token: always into the ring
+    q8_ring(L, h, p)[d] = __float2half(k[src]);   // one token: always into the ring
     void* vbuf = reinterpret_cast<void*>(vtab[r]);
     uint8_t* vc = reinterpret_cast<uint8_t*>(vbuf);
     float* vlo = q8_vlo(vbuf, kv_heads, max_tokens);
@@ -1054,7 +1055,7 @@ __global__ void k_q8_store(const float* __restrict__ k, const float* __restrict_
     // a verify step finds the rows of its own group even when a later token of the step closed it
     if (p >= open0 || tokens <= Q8GT) {
         const Q8KLayout L = q8_klayout(kbuf, kv_heads, max_tokens);
-        L.ring[((uint64_t)h * Q8GT + p % Q8GT) * Q8HD + d] = __float2half(k[src]);
+        q8_ring(L, h, p)[d] = __float2half(k[src]);
     }
     uint8_t* vc = reinterpret_cast<uint8_t*>(vbuf);
     float* vlo = q8_vlo(vbuf, kv_heads, max_tokens);
@@ -1077,7 +1078,7 @@ __global__ void k_q8_reopen(void* kbuf, int kv_heads, int max_tokens, int g) {
     const int h = blockIdx.x, d = threadIdx.x;
     const Q8KLayout L = q8_klayout(kbuf, kv_heads, max_tokens);
     for (int i = 0; i < Q8GT; ++i)
-        L.ring[((uint64_t)h * Q8GT + i) * Q8HD + d] = __float2half(q8_kdeq(L, h, max_tokens, g * Q8GT + i, d));
+        q8_ring(L, h, g * Q8GT + i)[d] = __float2half(q8_kdeq(L, h, max_tokens, g * Q8GT + i, d));
 }
 
 // 4) f16 copies [kv_heads][out_tokens][256] of positions 0 .. n_ctx - 1 (prompt steps). grid (n_ctx, kv_heads), block 256.
@@ -1087,7 +1088,7 @@ __global__ void k_q8_dequant(const void* kbuf, const void* vbuf, __half* __restr
     const Q8KLayout L = q8_klayout(kbuf, kv_heads, max_tokens);
     const int closed = n_ctx / Q8GT * Q8GT;
     const float kx = pp < closed ? q8_kdeq(L, h, max_tokens, pp, d)
-                                 : __half2float(L.ring[((uint64_t)h * Q8GT + pp % Q8GT) * Q8HD + d]);
+                                 : __half2float(q8_ring(L, h, pp)[d]);
     const uint64_t row = (uint64_t)h * max_tokens + pp;
     const uint8_t* vc = reinterpret_cast<const uint8_t*>(vbuf);
     const float* vlo = q8_vlo(vbuf, kv_heads, max_tokens);
@@ -1153,7 +1154,7 @@ __device__ __forceinline__ void q8_attn_split_body(const float* __restrict__ q, 
                 }
             }
         } else {
-            const uint4* kr = reinterpret_cast<const uint4*>(L.ring + ((size_t)kvh * Q8GT + (w0 + lane) % Q8GT) * Q8HD);
+            const uint4* kr = reinterpret_cast<const uint4*>(q8_ring(L, kvh, w0 + lane));
 #pragma unroll 4
             for (int d8 = 0; d8 < Q8HD / 8; ++d8) {
                 const uint4 raw = __ldg(kr + d8);
@@ -1269,6 +1270,19 @@ atse_cuda_status atse_cuda_embed_quant(atse_cuda_ctx* ctx, uint64_t payload, uin
     return launch_status("embed_quant");
 }
 
+atse_cuda_status atse_cuda_embed_quant6(atse_cuda_ctx* ctx, uint64_t payload, uint64_t ids, uint64_t out, int32_t tokens,
+                                        int32_t vocab, int32_t hidden, int32_t group) {
+    ATSE_ENTER(ctx);
+    if (tokens <= 0 || tokens > 65535 || vocab <= 0 || hidden <= 0 || hidden % 16 || group <= 0 || hidden % group) {
+        set_error("embed_quant6: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_embed_quant6<<<dim3((unsigned)((hidden + 255) / 256), (unsigned)tokens), 256, 0, ctx->stream>>>(
+        dptr<uint8_t>(payload), dptr<__half>(payload + (uint64_t)vocab * hidden / 4 * 3), dptr<int>(ids), dptr<float>(out),
+        hidden, group);
+    return launch_status("embed_quant6");
+}
+
 atse_cuda_status atse_cuda_hyb_qk_rope_kv(atse_cuda_ctx* ctx, uint64_t qg, uint64_t k, uint64_t v, uint64_t q_norm,
                                           uint64_t k_norm, uint64_t q_out, uint64_t k_cache, uint64_t v_cache,
                                           uint64_t positions, int32_t tokens, int32_t heads, int32_t kv_heads,
@@ -1282,7 +1296,7 @@ atse_cuda_status atse_cuda_hyb_qk_rope_kv(atse_cuda_ctx* ctx, uint64_t qg, uint6
     k_hyb_qk_rope_kv<false><<<(unsigned)(tokens * (heads + kv_heads)), head_dim, head_dim * sizeof(float), ctx->stream>>>(
         dptr<float>(qg), dptr<float>(k), dptr<float>(v), dptr<float>(q_norm), dptr<float>(k_norm), dptr<float>(q_out),
         dptr<__half>(k_cache), dptr<__half>(v_cache), dptr<int>(positions), heads, kv_heads, head_dim, rot_dim,
-        max_tokens, eps, theta, hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale);
+        max_tokens, eps, theta, hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale, hyb_rope_rows(ctx, positions));
     return launch_status("hyb_qk_rope_kv");
 }
 
@@ -1305,7 +1319,14 @@ atse_cuda_status atse_cuda_hyb_conv_silu(atse_cuda_ctx* ctx, uint64_t x, uint64_
         set_error("hyb_conv_silu: bad shape");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
-    k_hyb_conv_silu<<<(unsigned)((channels + 255) / 256), 256, 0, ctx->stream>>>(
+    const unsigned nc = (unsigned)((channels + 255) / 256);
+    if (tokens >= 16 && !(w & 15) && x != out) {
+        k_hyb_conv_piece<<<dim3(nc, (unsigned)((tokens + HYB_CT - 1) / HYB_CT)), 256, 0, ctx->stream>>>(
+            dptr<float>(x), dptr<float>(w), dptr<float>(state), dptr<float>(out), tokens, channels);
+        k_hyb_conv_tail<<<nc, 256, 0, ctx->stream>>>(dptr<float>(x), dptr<float>(state), tokens, channels);
+        return launch_status("hyb_conv_piece");
+    }
+    k_hyb_conv_silu<<<nc, 256, 0, ctx->stream>>>(
         dptr<float>(x), dptr<float>(w), dptr<float>(state), dptr<float>(out), tokens, channels);
     return launch_status("hyb_conv_silu");
 }
@@ -1394,7 +1415,7 @@ atse_cuda_status atse_cuda_hyb_delta_rule_mode(atse_cuda_ctx* ctx, uint64_t x, u
                                                int32_t channels, int32_t v_dim, int32_t out_stride, int32_t mode) {
     ATSE_ENTER(ctx);
     if (tokens <= 0 || v_heads <= 0 || k_heads <= 0 || v_heads % k_heads || v_dim % 16 ||
-        channels != 2 * k_heads * HYB_DK + v_heads * v_dim || mode < 0 || mode > 4) {
+        channels != 2 * k_heads * HYB_DK + v_heads * v_dim || mode < 0 || mode > 5) {
         set_error("hyb_delta_rule: bad shape (dk must be 128, dv a multiple of 16) or mode");
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
@@ -1404,11 +1425,27 @@ atse_cuda_status atse_cuda_hyb_delta_rule_mode(atse_cuda_ctx* ctx, uint64_t x, u
     // tensor-core version of the chunk products (ATSE_HYB_DELTA=tc, 2026-12-05, to be measured).
     static const int env_mode = [] {
         const char* e = getenv("ATSE_HYB_DELTA");
-        return !e ? 4 : e[0] == 't' ? 3 : e[0] == 'c' ? 2 : 1;
+        return !e ? 5 : e[0] == '6' ? 4 : e[0] == 't' ? 3 : e[0] == 'c' ? 2 : 1;
     }();
     // 12-20: prompt pieces take the rearranged chunk kernel (mode 4; ATSE_HYB_DELTA=r: the recurrent one for all)
-    if (mode == 0) mode = env_mode == 4 && tokens < 32 ? 1 : env_mode;
+    // 12-24: its tensor-core form (mode 5, 2.3x faster; ATSE_HYB_DELTA=64: mode 4) where the card has it
+    if (mode == 0) mode = env_mode >= 4 && tokens < 32 ? 1 : env_mode;
     if (tokens < 2) mode = 1;
+    if (mode == 5) {
+        bool done = false;
+        if (v_dim % 64 == 0 && out_stride % 4 == 0 && !((x | out) & 15)) {
+            hyb_st_dispatch([&](auto tag) {
+                using ST = decltype(tag);
+                if (!hyb_t64_ready<ST>()) return;
+                k_hyb_delta_t64<ST><<<dim3((unsigned)v_heads, (unsigned)(v_dim / 64)), 256, HYB_T64_BYTES, ctx->stream>>>(
+                    dptr<float>(x), dptr<float>(gb), dptr<ST>(state), dptr<float>(out), tokens, v_heads, v_heads / k_heads,
+                    channels, key_dim, 2 * key_dim, out_stride, v_dim);
+                done = true;
+            });
+        }
+        if (done) return launch_status("hyb_delta_t64");
+        mode = 4;
+    }
     if (mode == 4) {
         bool done = false;
         if (v_dim % 64 == 0 && out_stride % 4 == 0 && !((x | out) & 15)) {
@@ -1563,7 +1600,7 @@ atse_cuda_status atse_cuda_hyb_qk_rope_kv_batch(atse_cuda_ctx* ctx, uint64_t qg,
     k_hyb_qk_rope_kv_batch<<<(unsigned)(rows * (heads + kv_heads)), head_dim, head_dim * sizeof(float), ctx->stream>>>(
         dptr<float>(qg), dptr<float>(k), dptr<float>(v), dptr<float>(q_norm), dptr<float>(k_norm), dptr<float>(q_out),
         dptr<unsigned long long>(k_tab), dptr<unsigned long long>(v_tab), dptr<int>(positions), dptr<int>(caps), heads,
-        kv_heads, head_dim, rot_dim, max_tokens, eps, theta, hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale);
+        kv_heads, head_dim, rot_dim, max_tokens, eps, theta, hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale, hyb_rope_rows(ctx, positions));
     return launch_status("hyb_qk_rope_kv_batch");
 }
 
@@ -1618,7 +1655,7 @@ atse_cuda_status atse_cuda_hyb_gated_norm(atse_cuda_ctx* ctx, uint64_t o, uint64
 uint64_t atse_cuda_hyb_kv8_bytes(int32_t kv_heads, int32_t max_tokens, int32_t which) {
     if (kv_heads <= 0 || max_tokens <= 0) return 0;
     const uint64_t kh = (uint64_t)kv_heads, mt = (uint64_t)max_tokens;
-    if (which == 0) return kh * mt * Q8HD + 2 * kh * q8_groups(max_tokens) * Q8HD * 4 + kh * Q8GT * Q8HD * 2;
+    if (which == 0) return kh * mt * Q8HD + 2 * kh * q8_groups(max_tokens) * Q8HD * 4 + kh * Q8RG * Q8HD * 2;
     if (which == 1) return kh * mt * Q8HD + 2 * kh * mt * 4;
     return 0;
 }
@@ -1637,7 +1674,7 @@ atse_cuda_status atse_cuda_hyb_qk_rope_kv8(atse_cuda_ctx* ctx, uint64_t qg, uint
     k_hyb_qk_rope_kv<true><<<(unsigned)(tokens * (heads + kv_heads)), head_dim, head_dim * sizeof(float), ctx->stream>>>(
         dptr<float>(qg), dptr<float>(k), dptr<float>(v), dptr<float>(q_norm), dptr<float>(k_norm), dptr<float>(q_out),
         nullptr, nullptr, dptr<int>(positions), heads, kv_heads, head_dim, rot_dim, max_tokens, eps, theta,
-        hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale);
+        hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale, hyb_rope_rows(ctx, positions));
     atse_cuda_status st = launch_status("hyb_qk_rope_kv8 rope");
     if (st != ATSE_CUDA_OK) return st;
     const unsigned grid = (unsigned)(tokens * kv_heads);
@@ -1665,7 +1702,7 @@ atse_cuda_status atse_cuda_hyb_qk_rope_kout(atse_cuda_ctx* ctx, uint64_t qg, uin
     k_hyb_qk_rope_kv<true><<<(unsigned)(tokens * (heads + kv_heads)), head_dim, head_dim * sizeof(float), ctx->stream>>>(
         dptr<float>(qg), dptr<float>(k), nullptr, dptr<float>(q_norm), dptr<float>(k_norm), dptr<float>(q_out),
         nullptr, nullptr, dptr<int>(positions), heads, kv_heads, head_dim, rot_dim, 0, eps, theta,
-        hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale);
+        hyb_yarn_tab(ctx, rot_dim), ctx->rope_mscale, hyb_rope_rows(ctx, positions));
     return launch_status("hyb_qk_rope_kout");
 }
 

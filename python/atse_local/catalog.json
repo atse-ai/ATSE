@@ -349,15 +349,38 @@
     "moe",
     "big"
    ],
-   "published": false,
-   "requires": "moe",
+   "published": true,
    "quants": {
-    "b4": {
+    "summa": {
+     "label": "Summa (balanced)",
      "repo": "atse-ai/qwen4-35b-a3b-atse",
-     "file": "qwen4-35b-a3b-b4.atse",
-     "sha256": null,
-     "bytes": null,
-     "min_vram_mib": null
+     "file": "qwen4-35b-a3b-summa.atse",
+     "sha256": "b1c01e36248c73c7332046d2eea3f24a49566f7e71db6081813f1a7f69d125dc",
+     "bytes": 21807600864,
+     "gpu_mib": 21000,
+     "min_vram_mib": 4608,
+     "split": true,
+     "route": {
+      "file": "qwen4-35b-a3b-summa.route.json",
+      "bytes": 198643,
+      "sha256": "eda2ca3931a7df2e81e93a3fe9c97a8d4bd9998355271d9e3fa02e5b50f135b9"
+     },
+     "with": [
+      {
+       "file": "qwen4-35b-a3b-summa-vision.atse",
+       "bytes": 893628901,
+       "sha256": "311af3ae43d7862d6023600bb5eb4a24fd2c6ca5ecc5149b1bf2f9f7efd3e961",
+       "as": "model-vision.atse"
+      },
+      {
+       "file": "qwen4-35b-a3b.ngram.atse",
+       "bytes": 10880616526,
+       "sha256": "9675632bf1933b25731662fd721a3252e49cd6962d5aa966602fb1dbe0bf713d",
+       "as": "model.ngram.atse"
+      }
+     ],
+     "min_atse": "0.1.10",
+     "desc": "experts 70% in the 4-bit trellis format and the rest in 5 bits, draft layer included (KL 0.024 vs the original). On cards of 6 to 16 GB the least-used experts run on the CPU; needs ~22 GB VRAM + RAM free, and an SSD for its 10.9 GB word table (downloaded with it, like the picture part)"
     }
    }
   },
@@ -375,9 +398,11 @@
    ],
    "published": true,
    "quants": {
-    "quality": {
+    "summa": {
+     "label": "Summa (balanced)",
+     "was": ["quality"],
      "repo": "atse-ai/qwen3.6-35b-a3b-atse",
-     "file": "qwen3.6-35b-a3b-quality-v2.atse",
+     "file": "qwen3.6-35b-a3b-summa.atse",
      "sha256": "22eb1d57f71bbe1f36c15583a5a8913712d7805dfa197336c3648bca1afcae3f",
      "bytes": 22715464560,
      "approx_mib": 21663,
@@ -386,7 +411,7 @@
      "split": true,
      "desc": "5-bit experts with uneven levels for the most-used and every down matrix, 4-bit (calibrated) for the rest, 8-bit attention and head, bf16 shared experts: the closest to the original model (KL 0.021 vs bf16, top-token match 96.7%), with the MTP head for faster decoding (exact). On a 16 GB GPU the least-used experts run on the CPU; needs ~21.7 GB VRAM + RAM free",
      "route": {
-      "file": "qwen3.6-35b-a3b-quality-v2.route.json",
+      "file": "qwen3.6-35b-a3b-summa.route.json",
       "sha256": "1065694f9f04f8b1d825e8d2421ece2be713fb5f46058c013087e614c4fe2c97",
       "bytes": 137066
      },

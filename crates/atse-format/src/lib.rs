@@ -25,7 +25,7 @@ pub use index::{
     MAX_METADATA_KEY_LEN, MAX_METADATA_VALUE_LEN, MAX_NAME_LEN,
 };
 pub use quant::{UNEVEN5, quantizable_dtype, QuantLayout, QuantParams, QUANT_PARAMS_LEN};
-pub use nra::{ecsq_header_bytes, NraKind, NraLayout, NraParams, ECSQ_LANES, NRA_PARAMS_LEN, NRA_PARAMS_VERSION,
+pub use nra::{TABLE_DOT, ecsq_header_bytes, NraKind, NraLayout, NraParams, ECSQ_LANES, NRA_PARAMS_LEN, NRA_PARAMS_VERSION,
              NRA_PARAMS_VERSION_LANES};
 pub use validate::validate;
 pub use vq::{VqLayout, VqParams, VQ_PARAMS_LEN};

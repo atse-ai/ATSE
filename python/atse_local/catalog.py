@@ -40,6 +40,11 @@ def validate(cat: dict) -> None:
                         raise ValueError(f"catalog: {m['name']}:{q} is published but has no {k}")
 
 
+def current_name(m: dict, quant: str) -> str:
+    """A file's name today: an earlier one (its "was" list) still finds it (0.1.10: quality -> summa)."""
+    return next((q for q, e in m["quants"].items() if quant in (e.get("was") or [])), quant)
+
+
 def find(cat: dict, name: str, quant: str | None) -> tuple[dict, str, dict]:
     m = next((m for m in cat["models"] if m["name"] == name), None)
     if m is None:
@@ -47,6 +52,7 @@ def find(cat: dict, name: str, quant: str | None) -> tuple[dict, str, dict]:
         raise SystemExit(f"{name} is not in the catalog ({names}): `atse models` lists the ready models")
     if quant is None:
         quant = next(iter(m["quants"]))
+    quant = current_name(m, quant)
     if quant not in m["quants"]:
         raise SystemExit(f"{name} has no quant {quant!r}: {', '.join(m['quants'])}")
     return m, quant, m["quants"][quant]
@@ -102,7 +108,7 @@ def rows(cat: dict) -> list[dict]:
     out = []
     for m in cat["models"]:
         for q, e in m["quants"].items():
-            out.append({"ref": f"{m['name']}:{q}", "title": m["title"], "size_mib": size_mib(e),
+            out.append({"ref": f"{m['name']}:{q}", "title": m["title"], "size_mib": size_mib(e), "label": e.get("label"),
                         "min_vram_mib": e.get("min_vram_mib"), "split": bool(e.get("split")), "license": m.get("license"),
                         "available": bool(m.get("published", True)), "requires": m.get("requires"),
                         "desc": e.get("desc") or m.get("desc", "")})

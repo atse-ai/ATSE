@@ -39,6 +39,7 @@ def choose(ref: str, cat: dict, free=None) -> tuple[str, str, dict, dict, str | 
         quant, ok = picker(m, vram, ram)
         note = f"no file named: {quant}" + (" fits this machine" if ok else
                                             " (the smallest; it may not fit this machine's free VRAM + RAM)")
+    quant = K.current_name(m, quant)
     if quant not in m["quants"]:
         from .hub import describe
         raise SystemExit(f"{name} has no file {quant!r}; it has:\n{describe(m)}")
@@ -49,17 +50,31 @@ def choose(ref: str, cat: dict, free=None) -> tuple[str, str, dict, dict, str | 
     return name, quant, m, e, note
 
 
+def reuse(name: str, quant: str, e: dict, out) -> None:
+    """A file downloaded under an earlier name (e["was"]) takes the new one instead of being downloaded again."""
+    d = store.model_dir(name, quant)
+    for old in e.get("was") or []:
+        o = store.model_dir(name, old)
+        p = os.path.join(o, "model.atse")
+        if not os.path.exists(d) and os.path.isfile(p) and os.path.getsize(p) == e.get("bytes"):
+            os.rename(o, d)
+            out.write(f"{name}:{old} is now {name}:{quant}: the downloaded file is kept\n")
+
+
 def fetch(name: str, quant: str, m: dict, e: dict, out=None) -> str:
     """Download catalog entry `e` of model `m` as name:quant (resuming, size + sha256 checked); returns the path."""
     check_version(name, quant, e)
     out = out if out is not None else sys.stderr       # looked up now, not at import (redirected streams)
     rev = e.get("revision", "main")
     d = store.model_dir(name, quant)
+    reuse(name, quant, e, out)
     # 12-18: a sharded model (the full bf16 copies): the shards keep their names, the index is the model's path
     parts = [(s["file"], os.path.join(d, os.path.basename(s["file"])), s) for s in e.get("shards") or []]
     dst = os.path.join(d, store.INDEX) if parts else store.model_path(name, quant)
     # bytes of a sharded entry is the whole model (for messages); its index file is checked on its own size
     files = parts + [(e["file"], dst, {"sha256": e.get("sha256"), "bytes": e.get("index_bytes")} if parts else e)]
+    # 12-24: the picture network or n-gram table, first: the model counts as installed when its own file is there
+    files = [(x["file"], os.path.join(d, os.path.basename(x["as"])), x) for x in e.get("with") or []] + files
     left = 0                                            # 0.1.5: say so now, not after filling the drive
     for _, p, x in files:
         if not os.path.exists(p) and x.get("bytes"):
@@ -67,8 +82,8 @@ def fetch(name: str, quant: str, m: dict, e: dict, out=None) -> str:
     if left:
         store.check_space(dst, left, f"{name}:{quant}")
     for i, (f, p, x) in enumerate(files):
-        if parts and i < len(parts):
-            out.write(f"shard {i + 1} / {len(parts)}: {os.path.basename(f)}\n")
+        if len(files) > 1:
+            out.write(f"file {i + 1} / {len(files)}: {os.path.basename(f)}\n")
         download.fetch(download.hf_url(e["repo"], f, rev), p, x.get("sha256"), x.get("bytes"), out=out)
     r = e.get("route")                     # MoE: routing statistics, so the GPU keeps the most-used experts
     if r:

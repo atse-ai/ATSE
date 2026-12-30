@@ -301,9 +301,7 @@ impl Scheduler {
             return Err(RuntimeError::Input(format!(
                 "submit: prompt of {} tokens does not fit max_tokens {}", prompt.len(), engine.max_tokens())));
         }
-        if let Some(&bad) = prompt.iter().find(|&&t| t as usize >= engine.vocab()) {
-            return Err(RuntimeError::Input(format!("submit: token id {bad} >= vocab {}", engine.vocab())));
-        }
+        engine.validate(&prompt)?;
         if self.reqs.len() >= MAX_USERS {
             return Err(RuntimeError::Unsupported(format!("this engine serves up to {MAX_USERS} requests at the same time")));
         }
@@ -543,6 +541,7 @@ impl Scheduler {
             engine.swap_seq(&mut r.seq)?;
             // A7: with MTP drafts the head reads the prompt too (its cache), and drafts after the first token
             engine.set_mtp_track(spec_on);
+            engine.tokens_ahead(&r.prompt[r.fed + n..]);
             let res = if last { engine.prefill(chunk).map(Some) } else { engine.feed(chunk).map(|_| None) };
             let res = match res {
                 Ok(Some(mut lg)) => {
@@ -712,7 +711,7 @@ impl Scheduler {
             .collect();
         let b = want.len();
         let spec_on = self.spec_k > 0 && engine.has_mtp();
-        if b == 0 || b + 1 > MAX_BATCH || b > self.max_batch || (spec_on && b <= self.spec_max_users)
+        if !engine.can_prefill_batch() || b == 0 || b + 1 > MAX_BATCH || b > self.max_batch || (spec_on && b <= self.spec_max_users)
             || self.reqs.iter().any(|r| !r.refeed.is_empty()) {
             return Ok(None);
         }

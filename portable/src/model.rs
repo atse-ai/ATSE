@@ -212,6 +212,10 @@ impl Loader<'_> {
                 let payload = f.tensor_data(name).map_err(|e| Error::msg(format!("{name}: {e}")))?;
                 let nt = NraTensor::parse(p, &t.shape, &payload).map_err(|e| Error::msg(format!("{name}: {e}")))?;
                 match p.kind {
+                    _ if p.is_dot() => {
+                        let v = nt.decode_f32().map_err(|e| Error::msg(format!("{name}: {e}")))?;
+                        self.bf16(name, n, k, f32_to_bf16_bytes(&v), "bf16 (from the dot trellis)".into())
+                    }
                     NraKind::Ssf | NraKind::SsfGroup | NraKind::Ecsq => self.nra(name, &nt),
                     NraKind::Sbe => {
                         let v = nt.decode_f32().map_err(|e| Error::msg(format!("{name}: {e}")))?;

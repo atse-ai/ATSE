@@ -43,11 +43,12 @@ def _table(rows: list[list[str]], head: list[str]) -> str:
 
 def best_device(rep: dict) -> tuple[str, int | None, int | None]:
     """(backend, device index, free memory MiB) the models will run on."""
-    gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"], reverse=True)
+    gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"] or 0, reverse=True)
     if gpus and rep["backends"]["cuda"]:
         return "cuda", gpus[0]["index"], gpus[0]["free_mib"]
     if rep["backends"]["portable"]:
-        return "portable", 0, None
+        own = [g for g in gpus if not g.get("shared")] or gpus      # a card of its own before processor graphics
+        return "portable", own[0]["index"] if own else 0, own[0]["free_mib"] if own else None
     return "cpu", None, rep["ram"].get("free_mib")
 
 
@@ -66,10 +67,14 @@ def cmd_doctor(a) -> int:
              if c.get("expert_kernel") else ""))
     if rep["gpus"]:
         for g in rep["gpus"]:
+            if g.get("engine") == "portable":
+                mem = "shares the system RAM" if g["shared"] else f"{_mib(g['vram_mib'])} VRAM" if g["vram_mib"] else "memory size unknown"
+                print(f"GPU {g['index']}: {g['name']}  {mem}  ({g['api']})")
+                continue
             print(f"GPU {g['index']}: {g['name']}  {_mib(g['vram_mib'])} VRAM, {_mib(g['free_mib'])} free"
                   + (f"  (compute {g['compute_cap']})" if g.get("compute_cap") else "")
                   + (f"  PCIe {g['pcie_gen']} x{g['pcie_width']} ~{g['link_gbs']} GB/s" if g.get("link_gbs") else ""))
-        if len(rep["gpus"]) > 1:
+        if len(rep["gpus"]) > 1 and rep["backends"]["cuda"]:
             print("several GPUs: --gpus auto|0,1 and --gpu-mode " + "|".join(P.GPU_MODES) + " (run, serve, /set in "
                   "`atse`); auto picks per model: " + P.GPU_MODE_HELP["overflow"] + f" (auto: only on a PCIe link of {P.PEER_AUTO_MIN_LINK_GBS:g}+ GB/s; slower links lost to the CPU)")
     else:
@@ -95,7 +100,7 @@ def cmd_doctor(a) -> int:
 
 def cmd_models(a) -> int:
     cat = K.load(a.catalog)
-    rows = [[r["ref"], r["title"], _mib(r["size_mib"]) if r["size_mib"] else "-",
+    rows = [[r["ref"], f"{r['title']}, {r['label']}" if r["label"] else r["title"], _mib(r["size_mib"]) if r["size_mib"] else "-",
              _mib(r["min_vram_mib"]) + (" + RAM" if r["split"] else ""),
              r["license"] or "?", "yes" if r["available"] else f"needs {r['requires']}" if r["requires"] else "soon"]
             for r in K.rows(cat)]
@@ -153,7 +158,8 @@ def run_command(path: str, a, rep: dict) -> list[str]:
             cmd += ["--thinking", a.thinking]
         return cmd
     if backend == "portable":
-        exe = shutil.which("atse-anygpu")
+        from atse import anygpu
+        exe = anygpu.find()
         if not exe:
             raise SystemExit("the any-GPU engine (atse-anygpu) is not installed")
         cmd = [exe, "chat", path, "--device", str(a.device or 0)]
@@ -168,7 +174,10 @@ def run_command(path: str, a, rep: dict) -> list[str]:
 def cmd_run(a) -> int:
     path = store.resolve(a.model)
     rep = hw.report()
-    if best_device(rep)[0] == "cuda" and a.backend in ("auto", "cuda"):
+    if a.backend == "portable":                         # also on a computer whose NVIDIA card would be picked
+        os.environ["ATSE_BACKEND"] = "portable"
+        rep = hw.report()
+    if best_device(rep)[0] in ("cuda", "portable"):
         # the interactive app, with this model open and the settings fitted to this machine
         from .shell import Shell, main as _  # noqa: F401
         from . import shell as S
@@ -212,7 +221,7 @@ def cmd_serve(a) -> int:
     if not p["fits"]:
         print("warning: the fitted settings do not fit this machine; the engine will try anyway")
     cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", alias, "--host", a.host,
-           "--port", str(a.port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
+           "--port", str(a.port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0), "--engine", P.engine_of(p)]
     if p.get("host_embed"):
         cmd.append("--host-embed")
     if p.get("peer") is not None:

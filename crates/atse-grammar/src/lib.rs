@@ -57,6 +57,24 @@ impl TokenConstraint for JsonAnswer {
         }
         self.0.consume_token(token).map_err(|e| e.to_string())
     }
+
+    fn forced(&mut self) -> Vec<u32> {
+        // on a copy: the parser goes ahead over the forced text, and the real one must stay at the answer's last token
+        let mut m = self.0.deep_clone();
+        let bytes = m.compute_ff_bytes();
+        let Some(env) = self.0.tok_env().ok().filter(|_| !bytes.is_empty()) else { return Vec::new() };
+        let trie = env.tok_trie();
+        let mut t = trie.greedy_tokenize(&bytes);
+        // a space at the end mostly belongs to the next word's token
+        if t.len() > 1 && t.last().is_some_and(|&x| trie.token(x).iter().all(u8::is_ascii_whitespace)) {
+            t.pop();
+        }
+        t
+    }
+
+    fn fits(&mut self, tokens: &[u32]) -> usize {
+        self.0.validate_tokens(tokens).unwrap_or(0)
+    }
 }
 
 /// The bytes each token id stands for. Added tokens (chat and thinking marks) get the marker that keeps them out of any text.
@@ -148,6 +166,35 @@ mod tests {
         assert!(can(&mut a, 258) && !can(&mut a, b' ' as u32), "only the end may follow");
         a.took(258).unwrap();
         assert!(can(&mut a, 258));
+    }
+
+    /// 12-28: the names and marks of a schema come as drafts, the values do not; asking for them changes nothing.
+    #[test]
+    fn forced_text_and_drafts_that_fit() {
+        let g = grammars();
+        let mut a = g
+            .schema(r#"{"type":"object","properties":{"city":{"type":"string"},"people":{"type":"integer"}},
+                        "required":["city","people"],"additionalProperties":false}"#)
+            .unwrap();
+        let first = a.allowed().unwrap();
+        let f = a.forced();
+        let text = |f: &[u32]| f.iter().flat_map(|&t| if t == 256 { b"\"city".to_vec() } else { vec![t as u8] }).collect::<Vec<u8>>();
+        assert_eq!(text(&f), br#"{"city": ""#, "{f:?}");
+        assert_eq!(a.fits(&f), f.len());
+        assert_eq!(a.fits(&[b'{' as u32, b'x' as u32]), 1);
+        assert_eq!(a.allowed().unwrap(), first);
+        f.iter().for_each(|&t| a.took(t).unwrap());
+        assert!(a.forced().is_empty(), "the value is the model's");
+        for b in *b"Rome\"" {
+            a.took(b as u32).unwrap();
+        }
+        assert_eq!(text(&a.forced()), br#", "people":"#);
+        assert!(can(&mut a, b',' as u32) && !can(&mut a, b'}' as u32));
+        for b in *b", \"people\": 5}" {
+            a.took(b as u32).unwrap();
+        }
+        assert!(can(&mut a, 258));
+        assert_eq!(a.fits(&[b'x' as u32]), 0);
     }
 
     #[test]

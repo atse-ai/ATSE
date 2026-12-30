@@ -105,6 +105,18 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_host_free_pinned(void* ptr);
 ATSE_CUDA_API atse_cuda_status atse_cuda_side_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_side_join(atse_cuda_ctx* ctx);
 
+/* 12-29: a layer's exchange with the processor inside a launch graph (kernels/moe_signal.cu). post: x [nx], w [ns], idx [ns] (32-bit words)
+ * to page-locked `host`, then *flag = 1. take: waits until *flag != 0 (about 1 s, then *late = 1); 2: o [n] += host [n], 1: nothing. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_moe_post(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t idx, int32_t nx, int32_t ns, uint64_t host,
+                                                  uint64_t flag);
+ATSE_CUDA_API atse_cuda_status atse_cuda_flush(atse_cuda_ctx* ctx);
+ATSE_CUDA_API atse_cuda_status atse_cuda_fork(atse_cuda_ctx* ctx, int32_t b);
+ATSE_CUDA_API atse_cuda_status atse_cuda_unfork(atse_cuda_ctx* ctx);
+ATSE_CUDA_API atse_cuda_status atse_cuda_join(atse_cuda_ctx* ctx);
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_h2d_many(atse_cuda_ctx* ctx, int32_t n, const uint64_t* dst, const void* const* src,
+                                                       const uint64_t* bytes);
+ATSE_CUDA_API atse_cuda_status atse_cuda_moe_take(atse_cuda_ctx* ctx, uint64_t o, uint64_t host, int32_t n, uint64_t flag, uint64_t late);
+
 ATSE_CUDA_API atse_cuda_status atse_cuda_memcpy_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_memcpy_d2h(atse_cuda_ctx* ctx, void* dst, uint64_t src, uint64_t bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_memcpy_d2d(atse_cuda_ctx* ctx, uint64_t dst, uint64_t src, uint64_t bytes);
@@ -169,6 +181,11 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_embedding(atse_cuda_ctx* ctx, uint64_t 
                                                    int32_t tokens, int32_t hidden, int32_t vocab);
 /* out i32 [rows] = argmax over cols of x f32 [rows, cols]. */
 ATSE_CUDA_API atse_cuda_status atse_cuda_argmax(atse_cuda_ctx* ctx, uint64_t x, uint64_t out, int32_t rows, int32_t cols);
+/* 2026-12-24 (optional): out [rows][2] = { i32 argmax, f32 softmax probability of it } of x f32 [rows, cols]. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_draft_pick(atse_cuda_ctx* ctx, uint64_t x, uint64_t out, int32_t rows, int32_t cols);
+/* 2026-12-24 (optional): q8_i8_gemv / _mt over the first `rows` of the n rows only; y [m, rows], same values. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemv_first(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
+                                                         uint64_t y, int32_t n, int32_t rows, int32_t k, int32_t group, int32_t m);
 /* (v5) Online log-sum-exp over a column tile: x f32 [rows, cols] holds logits of columns
  * [col0, col0+cols); state f32 [rows, 3] = (running max, running sum of exp(x - max),
  * logit of the row's target column, written when targets[r] falls in this tile).
@@ -330,6 +347,9 @@ ATSE_CUDA_API int32_t atse_cuda_q8_mt_max_rows(void);
  * scratch >= m (k + k/8) bytes, y [m, n]. Not bit-identical to q8_i8_gemv_mt. */
 ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
                                                       uint64_t y, int32_t n, int32_t k, int32_t group, int32_t m);
+/* 12-29: the same with half-size numbers for x (half & 1) and / or y (half & 2). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemm_tc_half(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload,
+                                                           uint64_t y, int32_t n, int32_t k, int32_t group, int32_t m, int32_t half);
 ATSE_CUDA_API atse_cuda_status atse_cuda_nra_q8_gemv_mt(atse_cuda_ctx* ctx, uint64_t q, uint64_t words, uint64_t aux,
                                                         uint64_t y, int32_t n, int32_t k, int32_t kind, int32_t bits,
                                                         int32_t group, int32_t row0, int32_t nrows, int32_t m);
@@ -353,6 +373,8 @@ ATSE_CUDA_API int32_t atse_cuda_moe_cold_skip(void);
 ATSE_CUDA_API int32_t atse_cuda_moe_sub6(void);
 /* 12-21: 1 = the MoE kernels read 5-bit codes with uneven levels (expert table format 21 = 5 + 16). */
 ATSE_CUDA_API int32_t atse_cuda_moe_uneven5(void);
+/* 12-27: 1 when the expert table takes format 36 (4-bit dot trellis). */
+ATSE_CUDA_API int32_t atse_cuda_moe_dot4(void);
 /* 12-19: smallest prompt piece (tokens) the tensor-core expert kernels take on this context's GPU; 0: not available. */
 ATSE_CUDA_API int32_t atse_cuda_moe_gemm(atse_cuda_ctx* ctx);
 ATSE_CUDA_API atse_cuda_status atse_cuda_moe_route(atse_cuda_ctx* ctx, uint64_t logits, uint64_t glog, int32_t t,
@@ -522,6 +544,9 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i4_gemm_tc(atse_cuda_ctx* ctx, uint6
                                                       int32_t m);
 /* Embedding rows from an RTN-quantized table (the stored payload: codes, f16 scales, f16 mins when asymmetric);
  * ids [tokens] on the device; out [tokens][hidden] f32, as atse-compression dequantize_f32. */
+/* 12-26: the same for a 6-bit symmetric table (16 codes in 3 words, scales after the codes). Graph-safe. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_embed_quant6(atse_cuda_ctx* ctx, uint64_t payload, uint64_t ids, uint64_t out,
+                                                      int32_t tokens, int32_t vocab, int32_t hidden, int32_t group);
 ATSE_CUDA_API atse_cuda_status atse_cuda_embed_quant(atse_cuda_ctx* ctx, uint64_t payload, uint64_t ids, uint64_t out,
                                                      int32_t tokens, int32_t vocab, int32_t hidden, int32_t bits,
                                                      int32_t group, int32_t symmetric);
@@ -649,6 +674,81 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kv8_store_batch(atse_cuda_ctx* ctx,
 ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_kv8_attn_decode_batch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_tab,
     uint64_t v_tab, uint64_t positions, uint64_t caps, uint64_t out, uint64_t scratch, int32_t rows, int32_t heads, int32_t kv_heads,
     int32_t max_tokens, int32_t n_ctx);
+
+/* Hyper-connection hybrid models (kernels/hc.cu, 2026-12-24): residual streams, n-gram memory, block-selecting
+ * attention. Shapes and layouts at the top of hc.cu. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_spread(atse_cuda_ctx* ctx, uint64_t e, uint64_t x, int32_t tokens, int32_t streams,
+    int32_t hidden);
+/* raw [rows][dim / 2 + 2 * dim / group] bytes (4-bit codes, zero = 8, then f16 scales) -> e [rows][dim] f32 */
+// Picture network (12-24, kernels/vision.cu); n patches of width c
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_norm(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t b, uint64_t y, int32_t n,
+                                                  int32_t c, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_act(atse_cuda_ctx* ctx, uint64_t y, uint64_t bias, uint64_t out, int32_t n, int32_t c,
+                                                 int32_t act);
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_add(atse_cuda_ctx* ctx, uint64_t x, uint64_t y, uint64_t bias, int32_t n, int32_t c);
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_qkv(atse_cuda_ctx* ctx, uint64_t y, uint64_t bias, uint64_t hw, uint64_t q, uint64_t k,
+                                                 uint64_t v, int32_t n, int32_t c, int32_t h0, int32_t nh, int32_t hd, int32_t pad, float theta);
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_attn(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v, uint64_t ends, uint64_t out,
+                                                  int32_t tokens, int32_t heads, int32_t hd);
+ATSE_CUDA_API atse_cuda_status atse_cuda_vis_put(atse_cuda_ctx* ctx, uint64_t y, uint64_t out, int32_t n, int32_t c, int32_t h0, int32_t nh,
+                                                 int32_t hd, int32_t pad);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_rope_rows(atse_cuda_ctx* ctx, uint64_t pos, uint64_t rows3, int32_t sh, int32_t sw);
+
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_ngram_rows(atse_cuda_ctx* ctx, uint64_t raw, uint64_t e, int32_t rows, int32_t dim,
+    int32_t group);
+/* 12-29: hc_norm with y, hc_mix with xn and up as half-size numbers. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_norm_half(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t y, int32_t tokens,
+                                                      int32_t streams, int32_t hidden, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix_half(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
+                                                     uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_norm(atse_cuda_ctx* ctx, uint64_t x, uint64_t w, uint64_t y, int32_t tokens, int32_t streams,
+    int32_t hidden, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_act(atse_cuda_ctx* ctx, uint64_t lo, int32_t tokens, int32_t rank, int32_t streams);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
+    uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden);
+// 12-28: hc_add then hc_norm, and both parts of hc_mix, in one pass each; the same bits as the separate calls.
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_add_norm(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, uint64_t inject, uint64_t w,
+                                                     uint64_t y, int32_t tokens, int32_t streams, int32_t hidden, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix_inject(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
+                                                       uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_add(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, uint64_t inject, int32_t tokens,
+    int32_t streams, int32_t hidden);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_ple(atse_cuda_ctx* ctx, uint64_t x, uint64_t key, uint64_t val, uint64_t wk, uint64_t wq,
+    uint64_t wc, uint64_t conv, uint64_t scratch, uint64_t hist, int32_t tokens, int32_t streams,
+    int32_t hidden, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_ple_back(atse_cuda_ctx* ctx, uint64_t hist, int32_t tokens, int32_t channels);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_gated_norm(atse_cuda_ctx* ctx, uint64_t o, uint64_t z, uint64_t w, int32_t tokens,
+    int32_t v_heads, int32_t stride, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_qsa_index(atse_cuda_ctx* ctx, uint64_t qk, uint64_t wq, uint64_t wk, uint64_t positions,
+    uint64_t keys, uint64_t ring, int32_t tokens, int32_t rot,
+    int32_t max_blocks, float theta, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_qsa_attn(atse_cuda_ctx* ctx, uint64_t qk, uint64_t keys, uint64_t q, uint64_t kc, uint64_t vc,
+    uint64_t positions, uint64_t score, uint64_t sel, uint64_t out, int32_t tokens,
+    int32_t heads, int32_t kv_heads, int32_t stride,
+    int32_t max_blocks);
+/* The same on the hybrid 8-bit cache (buffers of atse_cuda_hyb_kv8_bytes). end: last position + 1 of a step of more than
+   128 tokens, 0 for shorter steps (their rows are all in the f16 ring). */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_qsa_attn8(atse_cuda_ctx* ctx, uint64_t qk, uint64_t keys, uint64_t q, uint64_t kc, uint64_t vc,
+    uint64_t positions, uint64_t score, uint64_t sel, uint64_t out, int32_t tokens,
+    int32_t heads, int32_t kv_heads, int32_t stride,
+    int32_t max_blocks, int32_t end);
+/* Prompt pieces: the block selection of atse_cuda_hc_qsa_attn as bits (mask [tokens][mask_stride] bytes, bit b of byte i =
+   block 8 i + b; mask_stride a multiple of 4, >= (max_blocks + 1) / 8), and the tensor-core prompt attention that reads them. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_qsa_mask(atse_cuda_ctx* ctx, uint64_t qk, uint64_t keys, uint64_t positions,
+    uint64_t score, uint64_t sel, uint64_t mask, int32_t mask_stride, int32_t tokens, int32_t max_blocks);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hyb_attn_prefill_mask(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v,
+    uint64_t positions, uint64_t out, uint64_t mask, int32_t mask_stride, int32_t tokens, int32_t heads, int32_t kv_heads,
+    int32_t max_tokens);
+/* Single steps and verify steps (12-24). Scratch bytes: which 0 = hc_mix1 `part` (a = streams * hidden, b = rank + 1 + streams), 1 = hc_qsa_step
+   `part` (a = heads). hc_mix1 = hc_norm, both low-rank products (int8 symmetric quant tensors), hc_act and hc_mix in two
+   launches (inj 0: no inject weights); hc_qsa_step = hc_qsa_attn / attn8 (kv8) with every head split into 128-row blocks. */
+ATSE_CUDA_API uint64_t atse_cuda_hc_step_bytes(int32_t which, int32_t tokens, int32_t a, int32_t b);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix1(atse_cuda_ctx* ctx, uint64_t x, uint64_t norm, uint64_t down, int32_t down_group,
+    uint64_t up, int32_t up_group, uint64_t inj, uint64_t part, uint64_t mixed, uint64_t inject, int32_t tokens,
+    int32_t streams, int32_t hidden, int32_t rank, float eps);
+ATSE_CUDA_API atse_cuda_status atse_cuda_hc_qsa_step(atse_cuda_ctx* ctx, uint64_t qk, uint64_t keys, uint64_t q, uint64_t kc,
+    uint64_t vc, uint64_t positions, uint64_t score, uint64_t sel, uint64_t part, uint64_t out, int32_t tokens, int32_t heads,
+    int32_t kv_heads, int32_t stride, int32_t max_blocks, int32_t kv8);
 
 #ifdef __cplusplus
 }

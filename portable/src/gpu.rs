@@ -498,6 +498,15 @@ impl Gpu {
         self.queue.submit([enc.finish()]);
     }
 
+    /// Copy the whole of `src` to `dst` (same size; ordered with the other submissions).
+    pub fn copy_all(&self, pairs: &[(&Buf, &Buf)]) {
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (src, dst) in pairs {
+            enc.copy_buffer_to_buffer(&src.b, 0, &dst.b, 0, src.size);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
     /// Wait for all submitted work. A blocking wait: measured 12-02 on the 8B decode loop, it costs ~10% of one CPU
     /// core (command recording and submission included); sleeping between checks saved 2 points but lost 3% speed.
     pub fn wait(&self) -> Result<()> {

@@ -120,6 +120,12 @@ details.think summary{cursor:pointer;font-weight:550;white-space:normal}
 box-shadow:0 8px 30px light-dark(#1240e014,#0008);padding:10px 10px 10px 16px;display:grid;gap:6px}
 .box:focus-within{border-color:var(--cobalt-ink)}
 .box textarea{border:0;outline:none;resize:none;background:transparent;font-size:16px;line-height:1.5;min-height:26px;max-height:220px;padding:6px 0}
+.pics{display:flex;gap:8px;flex-wrap:wrap}.pics:empty{display:none}
+.pics img{height:64px;max-width:140px;object-fit:cover;border-radius:10px;border:1px solid var(--line);display:block}
+.pics button{all:unset;cursor:pointer;border-radius:10px}.pics button:hover img{opacity:.55}.pics button:focus-visible{outline:2px solid var(--cobalt-ink)}
+.msg .pics{margin-bottom:8px}.msg .pics img{height:120px;max-width:240px}
+.clip{width:36px;height:36px;border-radius:9px;border:0;background:transparent;color:var(--mute);display:grid;place-items:center;cursor:pointer}
+.clip:hover{background:var(--zone2);color:inherit}
 .tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .tools select{min-height:36px;font-size:14px;padding:0 10px;border-radius:9px;background:var(--zone2)}
 .switch{display:inline-flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;color:var(--mute);min-height:36px;padding:0 6px}
@@ -231,7 +237,8 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
       <div class="col" id="col"></div>
     </div>
     <div class="composer">
-      <div class="box">
+      <div class="box" id="box">
+        <div class="pics" id="pics"></div>
         <textarea id="prompt" rows="1" placeholder="Message the model..." aria-label="Message"></textarea>
         <div class="tools">
           <select id="chatModel" aria-label="Model"></select>
@@ -244,6 +251,8 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
             <option value="single">One GPU</option>
             <option value="overflow">Second GPU holds experts (MoE)</option></select>
           <label class="switch"><input type="checkbox" id="thinking"> Think first</label>
+          <input type="file" id="picFile" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden>
+          <button class="clip" id="picBtn" hidden aria-label="Add a picture" title="Add a picture (or paste / drop it here)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="M4 18l5-4 3 2 4-4 5 5"/></svg></button>
           <span class="sp"></span>
           <button class="send" id="sendBtn" aria-label="Send" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
         </div>
@@ -345,8 +354,10 @@ async function refreshDoctor() {
   const g = topGpu();
   if (g) {
     $("#mGpu").textContent = g.name.replace(/^NVIDIA\s+/, "");
-    $("#mBar").style.width = `${Math.round(100 * (g.vram_mib - g.free_mib) / g.vram_mib)}%`;
-    $("#mVram").textContent = `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`;
+    const est = g.engine === "portable";           // these drivers do not say how much memory is free
+    $("#mBar").style.width = est || !g.vram_mib ? "0%" : `${Math.round(100 * (g.vram_mib - g.free_mib) / g.vram_mib)}%`;
+    $("#mVram").textContent = g.shared ? "shares the system RAM" : !g.vram_mib ? "memory size unknown" : est ? gb(g.vram_mib)
+      : `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`;
   } else {
     $("#mGpu").textContent = doc.backends.portable ? "Any-GPU engine" : "No GPU engine";
     $("#mVram").textContent = `${gb(doc.ram.free_mib)} RAM free`;
@@ -394,7 +405,7 @@ function renderModels() {
   const match = s => !q || s.toLowerCase().includes(q);
   const inst = installed.filter(m => match(ref(m) + " " + (m.source || m.repo || "")));
   $("#installed").replaceChildren(inst.length ? el("div", {class: "rows"}, inst.map(m => el("div", {class: "mrow"},
-      el("div", {class: "n"}, m.title || m.name, el("span", {class: "chip"}, m.quant)),
+      el("div", {class: "n"}, m.title || m.name, el("span", {class: "chip"}, m.label || m.quant)),
       el("div", {class: "sz muted"}, gb(m.bytes / 1048576)),
       el("div", {class: "src2 muted small"}, m.kind === "converted" ? `Converted from ${m.source}` : "From the library"),
       el("div", {class: "acts"},
@@ -462,6 +473,8 @@ async function refreshServe() {
   $("#ejectBtn").hidden = !serve.running;
   if (ready) $("#chatModel").value = serve.ref;
   $("#sendBtn").disabled = !ready || busy;
+  $("#picBtn").hidden = !(ready && serve.vision);
+  if (ready && !serve.vision && pics.length) { pics = []; renderPics(); }
   if (wait) serveTimer = setTimeout(refreshServe, 800);
   renderHero();
 }
@@ -515,14 +528,42 @@ function renderAnswer(node, text) {
     } else if (part.trim()) node.append(document.createTextNode(part.replace(/^\n+|\n+$/g, "")));
   });
 }
+// pictures that go with the next message, as data: addresses
+let pics = [], reading = Promise.resolve();
+function renderPics() {
+  $("#pics").replaceChildren(...pics.map((p, i) => el("button", {"aria-label": "Remove this picture", title: "Remove",
+    onclick: () => { pics.splice(i, 1); renderPics(); }}, el("img", {src: p, alt: ""}))));
+}
+function addPics(files) {
+  files = [...files].filter(f => f.type.startsWith("image/"));
+  if (!files.length) return false;
+  if (!(serve.ready && serve.vision)) { toast(serve.ready ? "This model reads text only" : "Load a model first", true); return true; }
+  for (const f of files) {
+    if (f.size > 32 << 20) { toast(`${f.name} is larger than 32 MB`, true); continue; }
+    const data = new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(f); });
+    reading = reading.then(() => data).then(d => { pics.push(d); renderPics(); }).catch(() => toast(`${f.name} could not be read`, true));
+  }
+  return true;
+}
+$("#picBtn").addEventListener("click", () => $("#picFile").click());
+$("#picFile").addEventListener("change", e => { addPics(e.target.files); e.target.value = ""; });
+$("#prompt").addEventListener("paste", e => { if (e.clipboardData.files.length && addPics(e.clipboardData.files)) e.preventDefault(); });
+$("#box").addEventListener("dragover", e => e.preventDefault());
+$("#box").addEventListener("drop", e => { e.preventDefault(); addPics(e.dataTransfer.files); });
+
 async function send() {
   const ta = $("#prompt"), text = ta.value.trim();
   if (!text || busy || !(serve.running && serve.ready)) return;
   ta.value = ""; grow();
-  history.push({role: "user", content: text});
+  busy = true;
+  await reading;                  // pictures picked a moment ago
+  const shown = pics;
+  pics = []; renderPics();
+  history.push({role: "user", content: shown.length ? [...shown.map(p => ({type: "image_url", image_url: {url: p}})), {type: "text", text}] : text});
   renderHero();
   const col = $("#col"), th = $("#thread");
-  col.append(el("div", {class: "msg user"}, el("div", {class: "body"}, text)));
+  col.append(el("div", {class: "msg user"}, el("div", {class: "body"},
+    shown.length ? el("div", {class: "pics"}, ...shown.map(p => el("img", {src: p, alt: "Picture you sent"}))) : null, text)));
   const av = el("div", {class: "av"}); av.innerHTML = LOGO;
   const think = el("details", {class: "think", hidden: true}, el("summary", {}, "Thinking"), el("div"));
   const body = el("div"), meta = el("div", {class: "meta"});
@@ -575,9 +616,9 @@ function renderPc() {
   $("#readouts").replaceChildren(
     el("div", {class: "big"}, el("div", {class: "k"}, g ? `GPU ${g.index} · runs your models` : "Graphics"),
       el("h3", {}, g ? g.name : doc.backends.portable ? "Any-GPU engine" : "No GPU engine found"),
-      g && el("div", {}, el("div", {class: "meter"}, el("i", {style: `width:${100 * (g.vram_mib - g.free_mib) / g.vram_mib}%`})),
+      g && g.engine !== "portable" && el("div", {}, el("div", {class: "meter"}, el("i", {style: `width:${100 * (g.vram_mib - g.free_mib) / g.vram_mib}%`})),
         el("div", {class: "row", style: "margin-top:8px"}, el("span", {}, `${gb(g.vram_mib - g.free_mib)} in use`), el("span", {}, `${gb(g.free_mib)} free of ${gb(g.vram_mib)}`))),
-      g && el("div", {class: "stats"}, [["Memory", gb(g.vram_mib)], ["Compute", g.compute_cap || "?"],
+      g && el("div", {class: "stats"}, [["Memory", g.shared ? "shared with RAM" : g.vram_mib ? gb(g.vram_mib) : "?"], ["Compute", g.compute_cap || g.api || "?"],
         ["Engine", doc.backends.cuda ? "CUDA" : "Any-GPU"]]
         .map(([k, v]) => el("div", {}, el("b", {}, v), el("span", {}, k))))),
     el("div", {class: "panel"}, el("div", {class: "k"}, "System memory"), el("div", {class: "v"}, `${gb(ram.free_mib)} free`),
@@ -587,7 +628,7 @@ function renderPc() {
         el("span", {class: "chip " + (v ? "ok" : "plain")}, `${{cuda: "CUDA", portable: "Any-GPU", cpu: "CPU"}[k] || k} ${v ? "ready" : "not installed"}`)))));
   const dd = (k, v) => [el("dt", {}, k), el("dd", {}, v)];
   $("#details").replaceChildren(...dd("System", `${doc.os} · ${doc.machine}`), ...dd("Python", doc.python),
-    ...doc.gpus.flatMap(x => dd(`GPU ${x.index}`, `${x.name} · ${gb(x.vram_mib)}${x.compute_cap ? " · compute " + x.compute_cap : ""}${x.link_gbs ? ` · PCIe ${x.pcie_gen} x${x.pcie_width} (~${x.link_gbs} GB/s)` : ""}`)),
+    ...doc.gpus.flatMap(x => dd(`GPU ${x.index}`, `${x.name} · ${x.shared ? "shares the system RAM" : x.vram_mib ? gb(x.vram_mib) : "memory size unknown"}${x.compute_cap ? " · compute " + x.compute_cap : ""}${x.link_gbs ? ` · PCIe ${x.pcie_gen} x${x.pcie_width} (~${x.link_gbs} GB/s)` : ""}`)),
     ...dd("Models folder", doc.models_dir));
 }
 

@@ -390,3 +390,12 @@ def test_app_page_script_parses(tmp_path):
     js.write_text(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)[-1], encoding="utf-8")
     r = subprocess.run([node, "--check", str(js)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-800:]
+
+
+def test_companion_files_come_with_the_model_and_are_no_models():
+    f = lambda n: {"bytes": n, "sha256": "0" * 64}
+    files = {"m-q4.atse": f(10), "m-q6.atse": f(12), "m-vision.atse": f(3), "m-q6.ngram.atse": f(4), "m-q4.ngram.atse": f(5)}
+    q = hub.quants_from_files("someone/m-atse", files)
+    assert sorted(q) == ["q4", "q6"]
+    assert [(x["file"], x["as"]) for x in q["q4"]["with"]] == [("m-vision.atse", "model-vision.atse"), ("m-q4.ngram.atse", "model.ngram.atse")]
+    assert [x["file"] for x in q["q6"]["with"]] == ["m-vision.atse", "m-q6.ngram.atse"]

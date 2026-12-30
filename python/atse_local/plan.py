@@ -16,6 +16,7 @@ LADDER = (131072, 65536, 32768, 16384, 8192, 4096, 2048)
 CHAT_CONTEXT_CAP = 32768    # default ceiling for chat (larger with an explicit context)
 SERVE_CONTEXT = 8192        # per-user context `serve` plans for
 MAX_USERS = 8
+PORTABLE_CONTEXT_CAP = 8192  # the any-GPU engine reads prompts more slowly: default ceiling for chat there
 
 
 def model_facts(path: str) -> dict:
@@ -51,10 +52,11 @@ def model_facts(path: str) -> dict:
     }
 
 
-def kv_mib(f: dict, context: int, users: int = 1) -> int:
-    """KV cache of `users` sequences of `context` tokens: 8-bit from 4K tokens (the engine default), else f16."""
+def kv_mib(f: dict, context: int, users: int = 1, portable: bool = False) -> int:
+    """KV cache of `users` sequences of `context` tokens: 8-bit from 4K tokens (the engine default), else f16 (the
+    any-GPU engine: always f16)."""
     per = 2 * f["kv_layers"] * f["kv_heads"] * f["head_dim"]          # K and V values per token
-    b = per * (1.07 if context >= 4096 else 2.0) * context * users
+    b = per * (1.07 if context >= 4096 and not portable else 2.0) * context * users
     return int(b) >> 20
 
 
@@ -95,6 +97,35 @@ def _place(f: dict, vram_free: int | None, ram_free: int | None, context: int, u
     return {"placement": "none", "gpu_mib": 0, "ram_mib": 0, "kv_mib": kv, "host_embed": False}
 
 
+def engine_of(p: dict) -> str:
+    """The model server's --engine for a plan."""
+    return "portable" if p.get("backend") == "portable" else "cuda"
+
+
+def _fit_portable(f: dict, rep: dict, context: int | None, device: int | None) -> dict:
+    """fit() for the any-GPU engine: one user, the whole model in the card's memory, no mixture-of-experts models."""
+    gpus = [g for g in rep.get("gpus") or [] if g.get("engine") == "portable" and (device is None or g["index"] == device)]
+    cap = min(f["native_context"] or PORTABLE_CONTEXT_CAP, PORTABLE_CONTEXT_CAP)
+    best = None
+    for g in gpus:
+        free = g.get("free_mib")
+        def room(c: int, free=free) -> bool:
+            return free is None or f["size_mib"] + kv_mib(f, c, 1, True) + RESERVE_MIB <= free
+        ctx = context or next((c for c in LADDER if c <= cap and room(c)), 2048)
+        ok = not f["moe"] and room(ctx)
+        cand = {"backend": "portable", "device": g["index"], "gpu_name": g["name"], "vram_free_mib": free,
+                "context": ctx, "users": 1, "placement": "gpu" if ok else "none", "gpu_mib": f["size_mib"] if ok else 0,
+                "ram_mib": 0, "kv_mib": kv_mib(f, ctx, 1, True), "host_embed": False, "memory_known": free is not None}
+        rank = (ok, not g.get("shared"), free or 0, -g["index"])      # a card of its own before processor graphics
+        if best is None or rank > best[0]:
+            best = (rank, cand)
+    if best is not None:
+        return best[1]
+    ctx = context or 4096
+    return {"backend": "portable", "device": None, "gpu_name": None, "vram_free_mib": None, "context": ctx, "users": 1,
+            "placement": "none", "gpu_mib": 0, "ram_mib": 0, "kv_mib": kv_mib(f, ctx, 1, True), "host_embed": False}
+
+
 def fit(f: dict, rep: dict, *, purpose: str = "chat", context: int | None = None, users: int | None = None,
         device: int | None = None) -> dict:
     """The run settings for model facts `f` on this machine (hw.report() `rep`).
@@ -133,14 +164,15 @@ def fit(f: dict, rep: dict, *, purpose: str = "chat", context: int | None = None
         rank = ({"gpu": 2, "split": 1, "none": 0}[p["placement"]], ctx * want, vram)
         if best is None or rank > best[0]:
             best = (rank, cand)
-    if best is None:
-        backend = "portable" if (rep.get("backends") or {}).get("portable") else "cpu"
-        out = {"backend": backend, "device": 0 if backend == "portable" else None, "gpu_name": None,
+    if best is None and (rep.get("backends") or {}).get("portable"):
+        out = _fit_portable(f, rep, context, device)
+    elif best is None:
+        out = {"backend": "cpu", "device": None, "gpu_name": None,
                "vram_free_mib": None, "context": context or 4096, "users": want_users, "placement": "none",
                "gpu_mib": 0, "ram_mib": 0, "kv_mib": kv_mib(f, context or 4096, want_users), "host_embed": False}
     else:
         out = best[1]
-    out["kv"] = "8-bit" if out["context"] >= 4096 else "16-bit"
+    out["kv"] = "8-bit" if out["context"] >= 4096 and out["backend"] != "portable" else "16-bit"
     out["cpu_threads"] = threads if out["placement"] == "split" else None
     out["fits"] = out["placement"] != "none"
     out["mtp"] = mtp_choice(f, out)
@@ -152,6 +184,20 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
     """Plain-language reasons for the settings."""
     gb = lambda m: f"{m / 1024:.1f} GB"  # noqa: E731
     out = []
+    if p["backend"] == "portable":
+        if p["placement"] == "gpu":
+            out.append(f"whole model on {p['gpu_name']} (any-GPU engine)")
+            if not p.get("memory_known", True):
+                out.append("the memory of this GPU is not known: the engine says so if the model does not fit")
+        elif p["device"] is None:
+            out.append("no GPU found: install the graphics driver of this computer's maker, then try again")
+        elif f["moe"]:
+            out.append("mixture-of-experts models need an NVIDIA card (GTX 16 or newer) for now: pick another model")
+        else:
+            out.append(f"does not fit {p['gpu_name']}: needs ~{gb(f['size_mib'] + p['kv_mib'] + RESERVE_MIB)}, about "
+                       f"{gb(p['vram_free_mib'] or 0)} free: pick a smaller file")
+        out.append(f"context {p['context']:,} tokens ({p['kv']} KV cache, {gb(max(p['kv_mib'], 1))})")
+        return out
     if p["placement"] == "gpu":
         out.append(f"whole model in VRAM on GPU {p['device']} ({p['gpu_name']}): fastest")
     elif p["placement"] == "split":
@@ -164,7 +210,7 @@ def notes(f: dict, p: dict, rep: dict) -> list[str]:
                    + ("this is the lossless bf16 copy; the compressed files run the same model in a fraction of the "
                       "memory" if f.get("bf16_experts") else "pick a smaller file, or close programs using the GPU"))
     else:
-        out.append("no NVIDIA GPU: runs on the any-GPU engine if installed")
+        out.append("no NVIDIA GPU, and the any-GPU engine (AMD, Intel, Apple) is not installed: reinstall ATSE")
     if f.get("bf16_experts") and p["placement"] == "split":
         out.append("experts kept as bf16 (the lossless copy): correct but slow (about 3x the bytes of the 5-bit "
                    "files per token); for speed use a compressed file")
@@ -318,8 +364,10 @@ def recommend(cat: dict, rep: dict) -> list[dict]:
     """Catalog models ranked for this machine: the file each would use, whether it fits wholly in VRAM, in VRAM + RAM,
     or not at all ("unknown": no size known yet). Best first: fits on the GPU, then fits with RAM, then larger
     models; unknown sizes last."""
-    gpus = sorted(rep.get("gpus") or [], key=lambda g: g["free_mib"], reverse=True)
-    vram = gpus[0]["free_mib"] if gpus and (rep.get("backends") or {}).get("cuda") else None
+    gpus = sorted(rep.get("gpus") or [], key=lambda g: g["free_mib"] or 0, reverse=True)
+    back = rep.get("backends") or {}
+    portable = bool(back.get("portable")) and not back.get("cuda")
+    vram = gpus[0]["free_mib"] if gpus and (back.get("cuda") or portable) else None
     ram = (rep.get("ram") or {}).get("free_mib")
     out = []
     for m in cat["models"]:
@@ -329,7 +377,9 @@ def recommend(cat: dict, rep: dict) -> list[dict]:
             where = "unknown"                       # not built yet: size unknown, so no claim that it fits
         else:
             where = "gpu" if K.fits_gpu(e, vram) or (ok and not e.get("split")) else "split" if ok else "none"
-        out.append({"model": m["name"], "quant": quant, "title": m["title"], "size_mib": K.size_mib(e),
+        if portable and ("moe" in (m.get("tags") or []) or where == "split"):
+            where = "none"                          # the any-GPU engine: dense models, whole in the card's memory
+        out.append({"model": m["name"], "quant": quant, "title": m["title"], "size_mib": K.size_mib(e), "label": e.get("label"),
                     "where": where, "published": bool(m.get("published", True)), "desc": m.get("desc", "")})
     out.sort(key=lambda o: ({"gpu": 0, "split": 1, "none": 2, "unknown": 3}[o["where"]], -o["size_mib"]))
     return out

@@ -4,6 +4,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 #include "../src/context.hpp"
 
 using atse::cuda::dptr;
@@ -137,6 +139,50 @@ __global__ void k_q6gemv(QView v, const float* __restrict__ x, float* __restrict
             if (lane == 0 && m0 + j < m_total) y[(uint64_t)(m0 + j) * v.rows + n] = a;
         }
     }
+}
+
+// 12-26: the same product with R rows per warp: fewer, longer thread blocks (a small model's word table: 248,320 rows of 1,024).
+// M inputs give the bits of M runs with one input.
+template <int R, int M>
+__global__ void k_q6_rows(QView v, const float* __restrict__ x, float* __restrict__ y) {
+    const int lane = threadIdx.x & 31, i0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * R, K = v.cols, units = K / 16;
+    if (i0 >= v.rows) return;
+    float acc[R][M];
+#pragma unroll
+    for (int e = 0; e < R; ++e)
+#pragma unroll
+        for (int t = 0; t < M; ++t) acc[e][t] = 0.f;
+    for (int u = lane; u < units; u += 32) {
+        float4 xv[M][4];
+#pragma unroll
+        for (int t = 0; t < M; ++t)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) xv[t][j] = __ldg(reinterpret_cast<const float4*>(x + (size_t)t * K + u * 16) + j);
+#pragma unroll
+        for (int e = 0; e < R; ++e) {
+            const int i = min(i0 + e, v.rows - 1); const uint32_t* w = reinterpret_cast<const uint32_t*>(v.q) + ((uint64_t)i * units + u) * 3; int c[16];
+            q6_unpack16(__ldg(w), __ldg(w + 1), __ldg(w + 2), c); const float s = __half2float(__ldg(v.scales + (uint64_t)i * v.groups + (u * 16) / v.group));
+            float a[M];
+#pragma unroll
+            for (int t = 0; t < M; ++t) a[t] = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float f0 = (float)(c[4 * j] - 32), f1 = (float)(c[4 * j + 1] - 32), f2 = (float)(c[4 * j + 2] - 32), f3 = (float)(c[4 * j + 3] - 32);
+#pragma unroll
+                for (int t = 0; t < M; ++t) a[t] += f0 * xv[t][j].x + f1 * xv[t][j].y + f2 * xv[t][j].z + f3 * xv[t][j].w;
+            }
+#pragma unroll
+            for (int t = 0; t < M; ++t) acc[e][t] += a[t] * s;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < R; ++e)
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+            float a = acc[e][t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0 && i0 + e < v.rows) y[(uint64_t)t * v.rows + i0 + e] = a;
+        }
 }
 
 // Fast path: one 32-bit code word per thread (8 codes at 4 bits, 4 at 8 bits),
@@ -626,6 +672,21 @@ atse_cuda_status atse_cuda_qgemv(atse_cuda_ctx* ctx, uint64_t x, uint64_t payloa
     float* yp = dptr<float>(y);
     if (bits == 6) {
         if (k % 16 || g % 16) { set_error("qgemv 6-bit: k and group multiples of 16"); return ATSE_CUDA_ERR_INVALID_ARG; }
+        static const int rpw = [] { const char* e = getenv("ATSE_Q6_ROWS"); return e ? atoi(e) : 4; }();   // rows per warp: 1 (k_q6gemv), 2, 4 (12-26: one input as fast, four inputs 2.6 times)
+        if ((rpw == 2 || rpw == 4) && (uint64_t)n * k >= (1u << 24)) {
+            const dim3 gr((n + rpw * warps - 1) / (rpw * warps));
+            for (int t = 0; t < m;) {
+                const int mm = m - t >= 4 ? 4 : m - t >= 2 ? 2 : 1;
+                const float* xt = xp + (uint64_t)t * k;
+                float* yt = yp + (uint64_t)t * n;
+#define ATSE_Q6R(R, M) k_q6_rows<R, M><<<gr, warps * 32, 0, ctx->stream>>>(v, xt, yt)
+                if (rpw == 2) { if (mm == 4) ATSE_Q6R(2, 4); else if (mm == 2) ATSE_Q6R(2, 2); else ATSE_Q6R(2, 1); }
+                else { if (mm == 4) ATSE_Q6R(4, 4); else if (mm == 2) ATSE_Q6R(4, 2); else ATSE_Q6R(4, 1); }
+#undef ATSE_Q6R
+                t += mm;
+            }
+            return launch_status("qgemv (6-bit, rows)");
+        }
         if (m == 1) k_q6gemv<1><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);
         else k_q6gemv<4><<<grid, warps * 32, 0, ctx->stream>>>(v, xp, yp, m);
         return launch_status("qgemv (6-bit)");
@@ -656,17 +717,31 @@ __device__ __forceinline__ float q8_mt_acc(float acc, float p, float q) { return
 // Gen 1 Track 2.1 (2026-11-27, UNTESTED): k_q8_i8_gemv for M tokens (verify step of speculative decoding). Weights read
 // once; per token the arithmetic and order are k_q8_i8_gemv's (no residuals), so token t's output is bit-identical to an
 // m = 1 call. xq: [M, K] int8 then s [M, K/32] f32 (k_q8_plain_xq per row). y: [M, rows].
-__global__ void k_q8_plain_xq_mt(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ sx, int K) {
-    const int row = blockIdx.y;
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const float v = j < K ? __ldg(x + (size_t)row * K + j) : 0.f;
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+__device__ __forceinline__ float q8_f(float v) { return v; }
+__device__ __forceinline__ float q8_f(__half v) { return __half2float(v); }
+__device__ __forceinline__ void q8_put(float* y, float v) { *y = v; }
+__device__ __forceinline__ void q8_put(__half* y, float v) { *y = __float2half(v); }
+// 12-29: 8 threads per 32 columns, 4 numbers each (one thread per number before): same bits, up to 3 times as fast. k % 32 == 0
+template <class XT>
+__global__ void k_q8_plain_xq_mt(const XT* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ sx, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, w = i >> 3;
+    if (w >= n) return;
+    using V = std::conditional_t<sizeof(XT) == 4, float4, ushort4>;
+    const V p = reinterpret_cast<const V*>(x)[i];
+    const XT* h = reinterpret_cast<const XT*>(&p);
+    float v[4], a = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { v[j] = q8_f(h[j]); a = fmaxf(a, fabsf(v[j])); }
+    for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
     const float s = a / 127.f;
-    if (j < K) {
-        xq[(size_t)row * K + j] = (int8_t)__float2int_rn(s > 0.f ? v / s : 0.f);
-        if ((threadIdx.x & 31) == 0) sx[(size_t)row * (K / 32) + (j >> 5)] = s;
-    }
+    auto q = [&](float u) { return (signed char)__float2int_rn(s > 0.f ? u / s : 0.f); };
+    reinterpret_cast<char4*>(xq)[i] = make_char4(q(v[0]), q(v[1]), q(v[2]), q(v[3]));
+    if ((i & 7) == 0) sx[w] = s;
+}
+template <class XT>
+void q8_plain_xq(atse_cuda_ctx* ctx, const XT* x, int8_t* xq, float* sx, int k, int m) {
+    const size_t n = (size_t)k / 32 * m;
+    k_q8_plain_xq_mt<<<(unsigned)((n * 8 + 255) / 256), 256, 0, ctx->stream>>>(x, xq, sx, n);
 }
 
 template <int M>
@@ -712,8 +787,8 @@ extern "C" {
 
 // Gen 1 Track 2.1 (optional symbol, 2026-11-27, UNTESTED): q8_i8_gemv for m (1..8) rows of x [m, k]; scratch >= m (k + k/8)
 // bytes; y [m, n]. Per row bit-identical to atse_cuda_q8_i8_gemv (no residual activations).
-atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
-                                        int32_t n, int32_t k, int32_t group, int32_t m) {
+static atse_cuda_status q8_i8_mt_rows(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                     int32_t n, int32_t rows, int32_t k, int32_t group, int32_t m) {
     ATSE_ENTER(ctx);
     atse_cuda_status s = check_q(n, k, group, 8);
     if (s != ATSE_CUDA_OK) return s;
@@ -723,20 +798,31 @@ atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_
         return ATSE_CUDA_ERR_INVALID_ARG;
     }
     QView v = make_view(payload, n, k, group, 8, 1);
+    v.rows = rows;   // the first rows only (scales stay where n rows put them)
     int8_t* xq = dptr<int8_t>(scratch);
     float* sx = reinterpret_cast<float*>(xq + (size_t)m * k);
-    k_q8_plain_xq_mt<<<dim3((unsigned)((k + 255) / 256), (unsigned)m), 256, 0, ctx->stream>>>(dptr<float>(x), xq, sx, k);
+    q8_plain_xq(ctx, dptr<float>(x), xq, sx, k, m);
     int gshift = -1;
     const int gb = v.group / 32;
     if ((gb & (gb - 1)) == 0)
         for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
-    const unsigned grid = (unsigned)((n + 3) / 4);
+    const unsigned grid = (unsigned)((rows + 3) / 4);
     if (m <= 2) k_q8_i8_gemv_mt<2><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     else if (m <= 4) k_q8_i8_gemv_mt<4><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     else if (m <= 8) k_q8_i8_gemv_mt<8><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     else if (m <= 16) k_q8_i8_gemv_mt<16><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     else k_q8_i8_gemv_mt<32><<<grid, 128, 0, ctx->stream>>>(v, xq, sx, dptr<float>(y), gshift, m);
     return launch_status("q8_i8_gemv_mt");
+}
+atse_cuda_status atse_cuda_q8_i8_gemv_mt(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                        int32_t n, int32_t k, int32_t group, int32_t m) {
+    return q8_i8_mt_rows(ctx, x, scratch, payload, y, n, n, k, group, m);
+}
+// 2026-12-24 (optional symbol): the drafter's head over the first `rows` token ids (BPE ids run roughly by frequency).
+atse_cuda_status atse_cuda_q8_i8_gemv_first(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                           int32_t n, int32_t rows, int32_t k, int32_t group, int32_t m) {
+    if (rows < 1 || rows > n) { set_error("q8_i8_gemv_first: 1 <= rows <= n"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    return q8_i8_mt_rows(ctx, x, scratch, payload, y, n, rows, k, group, m);
 }
 
 }  // extern "C"
@@ -776,16 +862,23 @@ __device__ __forceinline__ void qtc_mma(int* c, uint32_t a0, uint32_t a1, uint32
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-__global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __restrict__ xq,
-                                                      const float* __restrict__ sx, float* __restrict__ y, int M,
+// 12-29: same bits as before, 1.2 times as fast: WT = 2: 128 tokens per block share the weights read; a weight group's
+// scales are read once, not in every 32-column tile; a tile's integer sums start at the bits of 1.5 * 2^23, so they are read as floats without a
+// conversion (|sum| <= 32 * 128 * 127 < 2^22: exact).
+template <int WT, class YT>
+__global__ void __launch_bounds__(128 * WT) k_q8_i8_gemm_tc(QView v, const int8_t* __restrict__ xq,
+                                                      const float* __restrict__ sx, YT* __restrict__ y, int M,
                                                       int gshift) {
     __shared__ __align__(16) uint32_t sW[2][QTC_BM * QTC_LDS];
-    __shared__ __align__(16) uint32_t sX[2][QTC_BN * QTC_LDS];
-    __shared__ __align__(16) float sS[2][QTC_BN][QTC_KS / 32];
+    __shared__ __align__(16) uint32_t sX[2][WT * QTC_BN * QTC_LDS];
+    __shared__ __align__(16) float sS[2][WT * QTC_BN][QTC_KS / 32];
     const int K = v.cols, KB = K / 32, N = v.rows;
-    const int i0 = blockIdx.x * QTC_BM, t0 = blockIdx.y * QTC_BN;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
+    const int i0 = blockIdx.x * QTC_BM, t0 = blockIdx.y * QTC_BN * WT;
+    const int wt = threadIdx.x >> 7, tw = wt * QTC_BN, warp = (threadIdx.x >> 5) & 3, lane = threadIdx.x & 31, g = lane >> 2, tid = lane & 3;
     const int8_t* W = reinterpret_cast<const int8_t*>(v.q);
+    // 12-27: gridDim.z > 1: block z sums its share of the columns into y + z * M * N, k_qtc_join adds the shares in order
+    const int per = (K / QTC_KS + (int)gridDim.z - 1) / (int)gridDim.z * QTC_KS, kb0 = (int)blockIdx.z * per, k1 = min(K, kb0 + per);
+    if (gridDim.z > 1) y += (size_t)blockIdx.z * M * N;
     float acc[2][QTC_BN / 8][4];
 #pragma unroll
     for (int a = 0; a < 2; ++a)
@@ -798,24 +891,26 @@ __global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __
 #pragma unroll
     for (int a = 0; a < 2; ++a) { rows[a][0] = i0 + warp * 32 + a * 16 + g; rows[a][1] = rows[a][0] + 8; }
     auto issue = [&](int k0, int ib) {
-        for (int idx = threadIdx.x; idx < QTC_BM * (QTC_KS / 16); idx += 128) {
+        for (int idx = threadIdx.x; idx < QTC_BM * (QTC_KS / 16); idx += 128 * WT) {
             const int rl = idx / (QTC_KS / 16), ch = idx % (QTC_KS / 16), i = i0 + rl;
             qtc_cp16(&sW[ib][rl * QTC_LDS + ch * 4], W + (size_t)(i < N ? i : 0) * K + k0 + ch * 16, i < N);
         }
-        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 16); idx += 128) {
+        for (int idx = threadIdx.x; idx < WT * QTC_BN * (QTC_KS / 16); idx += 128 * WT) {
             const int tl = idx / (QTC_KS / 16), ch = idx % (QTC_KS / 16), tk = t0 + tl;
             qtc_cp16(&sX[ib][tl * QTC_LDS + ch * 4], xq + (size_t)(tk < M ? tk : 0) * K + k0 + ch * 16, tk < M);
         }
-        for (int idx = threadIdx.x; idx < QTC_BN * (QTC_KS / 32); idx += 128) {
+        for (int idx = threadIdx.x; idx < WT * QTC_BN * (QTC_KS / 32); idx += 128 * WT) {
             const int tl = idx / (QTC_KS / 32), j = idx % (QTC_KS / 32), tk = t0 + tl;
             sS[ib][tl][j] = tk < M ? __ldg(sx + (size_t)tk * KB + (k0 >> 5) + j) : 0.f;
         }
         qtc_commit();
     };
-    issue(0, 0);
+    float ws[2][2];
+    int gl = -1;
+    if (kb0 < k1) issue(kb0, 0);
     int buf = 0;
-    for (int k0 = 0; k0 < K; k0 += QTC_KS, buf ^= 1) {
-        if (k0 + QTC_KS < K) { issue(k0 + QTC_KS, buf ^ 1); qtc_wait<1>(); } else { qtc_wait<0>(); }
+    for (int k0 = kb0; k0 < k1; k0 += QTC_KS, buf ^= 1) {
+        if (k0 + QTC_KS < k1) { issue(k0 + QTC_KS, buf ^ 1); qtc_wait<1>(); } else { qtc_wait<0>(); }
         __syncthreads();
         const uint32_t* sw = sW[buf];
         const uint32_t* sb = sX[buf];
@@ -823,12 +918,14 @@ __global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __
         for (int kb = 0; kb < QTC_KS / 32; ++kb) {
             const int b = (k0 >> 5) + kb;
             const int gi = gshift >= 0 ? (b >> gshift) : (b * 32) / v.group;
-            float ws[2][2];
+            if (gi != gl) {
+                gl = gi;
 #pragma unroll
             for (int a = 0; a < 2; ++a)
 #pragma unroll
                 for (int h = 0; h < 2; ++h)
                     ws[a][h] = rows[a][h] < N ? __half2float(v.scales[(size_t)rows[a][h] * v.groups + gi]) : 0.f;
+            }
             const int w = kb * 8 + tid;
             uint32_t af[2][4];
 #pragma unroll
@@ -841,17 +938,19 @@ __global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __
             }
 #pragma unroll
             for (int nt = 0; nt < QTC_BN / 8; ++nt) {
-                const int tl = nt * 8 + g;
+                const int tl = tw + nt * 8 + g;
                 const uint32_t b0 = sb[tl * QTC_LDS + w], b1 = sb[tl * QTC_LDS + w + 4];
-                const float s0 = sS[buf][nt * 8 + tid * 2][kb], s1 = sS[buf][nt * 8 + tid * 2 + 1][kb];
+                const float s0 = sS[buf][tw + nt * 8 + tid * 2][kb], s1 = sS[buf][tw + nt * 8 + tid * 2 + 1][kb];
 #pragma unroll
                 for (int a = 0; a < 2; ++a) {
-                    int c[4] = {0, 0, 0, 0};
+                    constexpr int C0 = 0x4B400000;
+                    int c[4] = {C0, C0, C0, C0};
                     qtc_mma(c, af[a][0], af[a][1], af[a][2], af[a][3], b0, b1);
-                    acc[a][nt][0] += ws[a][0] * s0 * (float)c[0];
-                    acc[a][nt][1] += ws[a][0] * s1 * (float)c[1];
-                    acc[a][nt][2] += ws[a][1] * s0 * (float)c[2];
-                    acc[a][nt][3] += ws[a][1] * s1 * (float)c[3];
+                    auto f = [&](int j) { return __int_as_float(c[j]) - 12582912.f; };
+                    acc[a][nt][0] += ws[a][0] * s0 * f(0);
+                    acc[a][nt][1] += ws[a][0] * s1 * f(1);
+                    acc[a][nt][2] += ws[a][1] * s0 * f(2);
+                    acc[a][nt][3] += ws[a][1] * s1 * f(3);
                 }
             }
         }
@@ -863,9 +962,41 @@ __global__ void __launch_bounds__(128) k_q8_i8_gemm_tc(QView v, const int8_t* __
         for (int nt = 0; nt < QTC_BN / 8; ++nt)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const int i = rows[a][e >> 1], tk = t0 + nt * 8 + tid * 2 + (e & 1);
-                if (i < N && tk < M) y[(size_t)tk * N + i] = acc[a][nt][e];
+                const int i = rows[a][e >> 1], tk = t0 + tw + nt * 8 + tid * 2 + (e & 1);
+                if (i < N && tk < M) q8_put(y + (size_t)tk * N + i, acc[a][nt][e]);
             }
+}
+template <class YT>
+__global__ void k_qtc_join(const float* __restrict__ part, YT* __restrict__ y, size_t n, int sp) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = part[i];
+    for (int z = 1; z < sp; ++z) a += part[(size_t)z * n + i];
+    q8_put(y + i, a);
+}
+// Shares of the columns for a launch of `blocks` blocks: enough for two blocks per SM, at least 8 steps each (ATSE_Q8TC_SPLIT=0: one).
+// `part` holds the shares' sums: a small buffer per device, kept.
+int qtc_shares(atse_cuda_ctx* ctx, unsigned blocks, int K, size_t ny, float** part) {
+    static const bool on = [] { const char* e = getenv("ATSE_Q8TC_SPLIT"); return !(e && e[0] == '0'); }();
+    static float* buf[64] = {};
+    static size_t cap[64] = {};
+    const int d = ctx->device;
+    int sms = 0;
+    if (!on || d >= 64 || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) return 1;
+    if ((int)blocks * 2 > sms) return 1;   // measured: 128 blocks on 70 SMs lose a third with two shares, 16 blocks gain 2.7 times with nine
+    const int sp = std::min({(int)((2 * sms + blocks - 1) / blocks), K / QTC_KS / 8, 16});
+    if (sp < 2 || (size_t)sp * ny * 4 > ((size_t)32 << 20)) return 1;
+    if (cap[d] < (size_t)sp * ny) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(ctx->stream, &cs);
+        if (cs != cudaStreamCaptureStatusNone) return 1;
+        if (buf[d]) { cudaStreamSynchronize(ctx->stream); cudaFree(buf[d]); }
+        buf[d] = nullptr; cap[d] = 0;
+        if (cudaMalloc(&buf[d], (size_t)sp * ny * 4) != cudaSuccess) { cudaGetLastError(); return 1; }
+        cap[d] = (size_t)sp * ny;
+    }
+    *part = buf[d];
+    return sp;
 }
 }  // namespace
 extern "C" {
@@ -875,6 +1006,11 @@ extern "C" {
 // Approximate w.r.t. q8_i8_gemv_mt (summation order); not for the verify step.
 atse_cuda_status atse_cuda_q8_i8_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
                                         int32_t n, int32_t k, int32_t group, int32_t m) {
+    return atse_cuda_q8_i8_gemm_tc_half(ctx, x, scratch, payload, y, n, k, group, m, 0);
+}
+// 12-29: as above with half-size numbers for x (half & 1) and / or y (half & 2).
+atse_cuda_status atse_cuda_q8_i8_gemm_tc_half(atse_cuda_ctx* ctx, uint64_t x, uint64_t scratch, uint64_t payload, uint64_t y,
+                                             int32_t n, int32_t k, int32_t group, int32_t m, int32_t half) {
     ATSE_ENTER(ctx);
     atse_cuda_status s = check_q(n, k, group, 8);
     if (s != ATSE_CUDA_OK) return s;
@@ -888,13 +1024,34 @@ atse_cuda_status atse_cuda_q8_i8_gemm_tc(atse_cuda_ctx* ctx, uint64_t x, uint64_
     QView v = make_view(payload, n, k, group, 8, 1);
     int8_t* xq = dptr<int8_t>(scratch);
     float* sx = reinterpret_cast<float*>(xq + (size_t)m * k);
-    k_q8_plain_xq_mt<<<dim3((unsigned)((k + 255) / 256), (unsigned)m), 256, 0, ctx->stream>>>(dptr<float>(x), xq, sx, k);
+    if (half & 1) q8_plain_xq(ctx, dptr<__half>(x), xq, sx, k, m);
+    else q8_plain_xq(ctx, dptr<float>(x), xq, sx, k, m);
     int gshift = -1;
     const int gb = v.group / 32;
     if ((gb & (gb - 1)) == 0)
         for (gshift = 0; (1 << gshift) < gb; ++gshift) {}
-    k_q8_i8_gemm_tc<<<dim3((unsigned)((n + QTC_BM - 1) / QTC_BM), (unsigned)((m + QTC_BN - 1) / QTC_BN)), 128, 0,
-                      ctx->stream>>>(v, xq, sx, dptr<float>(y), m, gshift);
+    const unsigned gx = (unsigned)((n + QTC_BM - 1) / QTC_BM), gy = (unsigned)((m + QTC_BN - 1) / QTC_BN);
+    const size_t ny = (size_t)m * n;
+    float* part = nullptr;
+    const int sp = m > 16 ? qtc_shares(ctx, gx * gy, k, ny, &part) : 1;   // small batches (decode) keep their sums as they were
+    const dim3 g(gx, gy, (unsigned)sp);
+    const bool wide = sp == 1 && gx * (gy / 2) >= 128;   // enough blocks left for every SM
+    auto run = [&](auto* out) {
+        using YT = std::remove_pointer_t<decltype(out)>;
+        const dim3 g2(gx, (gy + 1) / 2, (unsigned)sp);
+        if (wide) k_q8_i8_gemm_tc<2, YT><<<g2, 256, 0, ctx->stream>>>(v, xq, sx, out, m, gshift);
+        else k_q8_i8_gemm_tc<1, YT><<<g, 128, 0, ctx->stream>>>(v, xq, sx, out, m, gshift);
+    };
+    const unsigned jg = (unsigned)((ny + 255) / 256);
+    if (sp > 1) {
+        run(part);
+        if (half & 2) k_qtc_join<<<jg, 256, 0, ctx->stream>>>(part, dptr<__half>(y), ny, sp);
+        else k_qtc_join<<<jg, 256, 0, ctx->stream>>>(part, dptr<float>(y), ny, sp);
+    } else if (half & 2) {
+        run(dptr<__half>(y));
+    } else {
+        run(dptr<float>(y));
+    }
     return launch_status("q8_i8_gemm_tc");
 }
 

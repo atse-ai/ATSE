@@ -9,7 +9,8 @@ param(
     [string]$CudaRoot = "",
     [string]$Archs = "",
     [string]$BuildType = "Release",
-    [string]$BuildDir = ""
+    [string]$BuildDir = "",
+    [switch]$NoTest          # compile only: the self-test at the end uses the graphics card
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
@@ -43,5 +44,6 @@ cmake @cfg
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 cmake --build $build
 if ($LASTEXITCODE -ne 0) { throw "CUDA build failed" }
+if ($NoTest) { Write-Host "Self-test skipped (-NoTest)"; exit 0 }
 ctest --test-dir $build --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "CUDA tests failed" }

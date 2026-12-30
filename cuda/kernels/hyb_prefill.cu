@@ -52,11 +52,14 @@ __device__ __forceinline__ void cp16(void* smem, const void* gmem) {
 }
 #endif
 
+// MASK (12-24, block-selecting attention): mask [tokens][mstride] bytes, bit b of byte i = the query attends to positions
+// 32 i + 4 b .. + 3; tiles no query of the block (warp) needs are not copied (computed).
 // ACC: 0 = f32 sums (12-20), 1 = P V of one tile in f16, 2 = also S, 32 channels at a time
-template <int G, int ACC>
+template <int G, int ACC, bool MASK>
 __global__ void __launch_bounds__(NT, 1) k_hyb_attn_prefill(const float* __restrict__ q, const __half* __restrict__ kc,
                                                             const __half* __restrict__ vc, const int* __restrict__ pos,
-                                                            float* __restrict__ out, int tokens, int heads, int mt, float qscale) {
+                                                            float* __restrict__ out, int tokens, int heads, int mt, float qscale,
+                                                            const uint8_t* __restrict__ mask, int mstride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int QB = ROWS / G;
     extern __shared__ __align__(16) __half smem[];
@@ -113,13 +116,35 @@ __global__ void __launch_bounds__(NT, 1) k_hyb_attn_prefill(const float* __restr
             }
         }
     };
-    load(0, 0);
+    const uint8_t *mb0 = nullptr, *mb1 = nullptr;
+    if (MASK) {
+        mb0 = mask + (size_t)min(t0 + qi0, tokens - 1) * mstride;
+        mb1 = mask + (size_t)min(t0 + qi1, tokens - 1) * mstride;
+    }
+    // tile p needed by a query of this block (block-uniform)
+    auto needed = [&](int p) {
+        if (!MASK) return true;
+        const int n = min(QB, tokens - t0);
+        const uint8_t* m = mask + (size_t)t0 * mstride + p / TK;
+        uint32_t any = 0;
+        for (int i = 0; i < n; ++i) any |= m[(size_t)i * mstride];
+        return any != 0;
+    };
+    bool have = needed(0), next = false;
+    if (have) load(0, 0);
     int u = 0;
-    for (int p0 = 0; p0 <= pmax; p0 += TK, u ^= 1) {
+    for (int p0 = 0; p0 <= pmax; p0 += TK, u ^= 1, have = next) {
         asm volatile("cp.async.wait_all;\n" ::);
         __syncthreads();   // stage u is complete, and every thread is done with stage u ^ 1
-        if (p0 + TK <= pmax) load(u ^ 1, p0 + TK);
-        if (p0 > wmax) continue;   // warp-uniform
+        next = p0 + TK <= pmax && needed(p0 + TK);
+        if (next) load(u ^ 1, p0 + TK);
+        if (p0 > wmax || !have) continue;   // warp-uniform
+        uint32_t k0 = 255, k1 = 255;
+        if (MASK) {
+            k0 = mb0[p0 / TK];
+            k1 = mb1[p0 / TK];
+            if (!__any_sync(0xffffffff, (k0 | k1) != 0)) continue;
+        }
         const __half* sK = smem + (size_t)u * 2 * TK * PAD;
         const __half* sV = sK + TK * PAD;
         float s[4][4];
@@ -156,6 +181,11 @@ __global__ void __launch_bounds__(NT, 1) k_hyb_attn_prefill(const float* __restr
             if (pc + 1 > qp0) s[j][1] = kNegInf;
             if (pc > qp1) s[j][2] = kNegInf;
             if (pc + 1 > qp1) s[j][3] = kNegInf;
+            if (MASK) {
+                const int bit = 2 * j + (tq >> 1);
+                if (!((k0 >> bit) & 1)) s[j][0] = s[j][1] = kNegInf;
+                if (!((k1 >> bit) & 1)) s[j][2] = s[j][3] = kNegInf;
+            }
             mx0 = fmaxf(mx0, fmaxf(s[j][0], s[j][1]));
             mx1 = fmaxf(mx1, fmaxf(s[j][2], s[j][3]));
         }
@@ -238,25 +268,32 @@ int acc_mode() {
     return m;
 }
 
-template <int G, int ACC>
+struct Mask {
+    uint64_t p = 0;   // 0: every earlier position
+    int stride = 0;
+};
+
+template <int G, int ACC, bool MASK>
 atse_cuda_status launch_acc(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v, uint64_t pos, uint64_t out, int tokens, int heads,
-                            int kv_heads, int mt) {
-    if (cudaFuncSetAttribute(k_hyb_attn_prefill<G, ACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess)
+                            int kv_heads, int mt, Mask m) {
+    if (cudaFuncSetAttribute(k_hyb_attn_prefill<G, ACC, MASK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess)
         return launch_status("hyb_attn_prefill shared memory");
     const dim3 grid((unsigned)((tokens + ROWS / G - 1) / (ROWS / G)), (unsigned)kv_heads);
-    k_hyb_attn_prefill<G, ACC><<<grid, NT, SMEM, ctx->stream>>>(dptr<float>(q), dptr<__half>(k), dptr<__half>(v), dptr<int>(pos),
-                                                               dptr<float>(out), tokens, heads, mt,
-                                                               1.4426950408889634f / sqrtf((float)HD));
+    k_hyb_attn_prefill<G, ACC, MASK><<<grid, NT, SMEM, ctx->stream>>>(dptr<float>(q), dptr<__half>(k), dptr<__half>(v), dptr<int>(pos),
+                                                                     dptr<float>(out), tokens, heads, mt,
+                                                                     1.4426950408889634f / sqrtf((float)HD),
+                                                                     MASK ? dptr<uint8_t>(m.p) : nullptr, m.stride);
     return launch_status("hyb_attn_prefill");
 }
 
 template <int G>
 atse_cuda_status launch(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v, uint64_t pos, uint64_t out, int tokens, int heads,
-                        int kv_heads, int mt) {
+                        int kv_heads, int mt, Mask m = {}) {
+    if (m.p) return launch_acc<G, 2, true>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt, m);
     switch (acc_mode()) {
-        case 0: return launch_acc<G, 0>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt);
-        case 1: return launch_acc<G, 1>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt);
-        default: return launch_acc<G, 2>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt);
+        case 0: return launch_acc<G, 0, false>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt, m);
+        case 1: return launch_acc<G, 1, false>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt, m);
+        default: return launch_acc<G, 2, false>(ctx, q, k, v, pos, out, tokens, heads, kv_heads, mt, m);
     }
 }
 
@@ -287,6 +324,25 @@ atse_cuda_status atse_cuda_hyb_attn_prefill(atse_cuda_ctx* ctx, uint64_t q, uint
         case 2: return launch<2>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens);
         case 4: return launch<4>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens);
         default: return launch<8>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens);
+    }
+}
+
+// The same where each query attends only to the positions of its mask row (see k_hyb_attn_prefill).
+atse_cuda_status atse_cuda_hyb_attn_prefill_mask(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v, uint64_t positions,
+                                                 uint64_t out, uint64_t mask, int32_t mask_stride, int32_t tokens, int32_t heads,
+                                                 int32_t kv_heads, int32_t max_tokens) {
+    ATSE_ENTER(ctx);
+    if (tokens <= 0 || max_tokens <= 0 || !mask || mask_stride <= 0 || ((q | out | k | v) & 15)
+        || !atse_cuda_hyb_attn_prefill_ok(ctx, heads, kv_heads)) {
+        set_error("hyb_attn_prefill_mask: bad arguments, or a device without it");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    const Mask m{mask, mask_stride};
+    switch (heads / kv_heads) {
+        case 1: return launch<1>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens, m);
+        case 2: return launch<2>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens, m);
+        case 4: return launch<4>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens, m);
+        default: return launch<8>(ctx, q, k, v, positions, out, tokens, heads, kv_heads, max_tokens, m);
     }
 }
 

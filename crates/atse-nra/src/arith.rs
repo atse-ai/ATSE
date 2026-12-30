@@ -65,6 +65,9 @@ pub fn matvec(t: &NraTensor, x: &[f32], y: &mut [f32], threads: usize) -> Result
     if x.len() != k || y.len() != n {
         return invalid("matvec: x / y sizes do not match");
     }
+    if t.params.is_dot() {
+        return invalid("matvec: the dot trellis has no table arithmetic; use decode_f32");
+    }
     let nt = threads_for(n, threads);
     match &t.fields {
         Fields::Ssf { codes, mods, r, c, table } => {

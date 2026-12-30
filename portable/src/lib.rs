@@ -12,9 +12,10 @@ pub mod sample;
 pub mod selftest;
 pub mod shaders;
 pub mod shaders_hybrid;
+pub mod worker;
 
 pub use config::{Arch, ModelConfig, Yarn};
-pub use engine::{Engine, GenerateStats, Options};
+pub use engine::{ContinueStats, Engine, GenerateStats, Options, Think};
 pub use sample::Sampling;
 
 #[derive(Debug, Clone)]

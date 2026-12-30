@@ -165,11 +165,22 @@ struct atse_cuda_ctx {
     const float* rope_inv_freq = nullptr;
     int rope_half = 0;
     float rope_mscale = 1.0f;
+    // Pictures (12-24, atse_cuda_hyb_rope_rows): three rotary positions per row of the position buffer
+    const int* rope_pos = nullptr;
+    const int* rope_rows3 = nullptr;
+    int rope_sh = 0, rope_sw = 0;
     // X5c (2026-12-14): side stream for host-to-device copies that overlap the context stream's work, and its
     // events (created on first use by atse_cuda_side_h2d)
     cudaStream_t side = nullptr;
     cudaEvent_t side_ev_main = nullptr;
     cudaEvent_t side_ev_done = nullptr;
+    // 12-29: branches of a launch graph (atse_cuda_fork): their streams, the main stream while launches go to one, and their ends
+    static constexpr int kForks = 2;
+    cudaStream_t fork_s[kForks] = {};
+    cudaEvent_t fork_ev[kForks] = {}, fork_from = nullptr;
+    cudaStream_t fork_main = nullptr;
+    int fork_now = -1;
+    bool fork_open[kForks] = {};
 };
 
 // Bytes of the per-context cuBLAS workspace.

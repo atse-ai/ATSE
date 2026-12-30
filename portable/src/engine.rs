@@ -33,11 +33,13 @@ pub struct Options {
     pub device: Option<usize>,
     /// YaRN scaling set at load (to run past the trained context); overrides the config's.
     pub rope_yarn: Option<Yarn>,
+    /// Recurrent-state snapshots kept for chat reuse (hybrid models; 0 = off).
+    pub snapshots: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_tokens: 4096, prefill_chunk: 256, backend: None, device: None, rope_yarn: None }
+        Options { max_tokens: 4096, prefill_chunk: 256, backend: None, device: None, rope_yarn: None, snapshots: 0 }
     }
 }
 
@@ -124,6 +126,27 @@ struct Work {
     lout: Buf,
 }
 
+/// Recurrent state of every linear-attention layer at position `pos`: what lets a hybrid model go back there.
+struct Snap {
+    pos: usize,
+    tick: u64,
+    bufs: Vec<Buf>,
+}
+
+/// Bounds a thinking block (as the CUDA engine's): after `budget` tokens inside it, `force` is appended.
+#[derive(Debug, Clone, Default)]
+pub struct Think {
+    pub start: Option<u32>,
+    pub end: u32,
+    pub budget: Option<usize>,
+    pub force: Vec<u32>,
+    pub open: bool,
+}
+
+/// Longest time one prompt submission should keep the GPU busy. Windows resets a GPU that does not answer for 2 s, and
+/// the desktop does not redraw meanwhile on a computer whose only GPU this is.
+const CHUNK_SECONDS: f64 = 0.4;
+
 /// Split-key attention is used while (queries x heads) stays at or below this; more rows have enough parallelism.
 const SPLIT_MAX_ROWS: usize = 256;
 
@@ -147,6 +170,10 @@ pub struct Engine {
     seq: usize,
     /// The work buffer `logits` holds the last token's logits.
     logits_ready: bool,
+    snaps: Vec<Snap>,
+    snap_tick: u64,
+    /// Prompt tokens per submission on this GPU: `opts.prefill_chunk` or less ([`CHUNK_SECONDS`], measured at load).
+    chunk: usize,
     pub load_seconds: f64,
 }
 
@@ -159,6 +186,20 @@ pub struct GenerateStats {
     pub prefill_tokens_per_s: f64,
     pub decode_tokens_per_s: f64,
     pub stopped: bool,
+}
+
+/// What [`Engine::continue_generate`] did (names as in the CUDA engine).
+#[derive(Debug, Clone, Default)]
+pub struct ContinueStats {
+    pub reused_tokens: usize,
+    pub prompt_tokens: usize,
+    pub think_tokens: usize,
+    pub think_forced: bool,
+    pub time_to_first_token_s: f64,
+    pub decode_s: f64,
+    pub stopped_on_eos: bool,
+    pub cancelled: bool,
+    pub seq_len: usize,
 }
 
 /// Floats of the q projection output per token: heads * d, doubled with the hybrid output gate.
@@ -330,6 +371,7 @@ impl Engine {
         drop(ld);
         drop(model);
         crate::gpu::trim_working_set();
+        let chunk = opts.prefill_chunk;
         let mut e = Engine {
             gpu,
             config: c,
@@ -344,6 +386,9 @@ impl Engine {
             dummy,
             seq: 0,
             logits_ready: false,
+            snaps: Vec::new(),
+            snap_tick: 0,
+            chunk,
             load_seconds: 0.0,
         };
         // compile every kernel now (first-use compilation would otherwise land in the first prefill)
@@ -360,8 +405,25 @@ impl Engine {
             let t = self.next_token(&Sampling::greedy(), &mut 1)?;
             self.step(t, &Sampling::greedy(), &mut 1)?;
         }
+        // the prompt speed of this GPU decides how many tokens one submission may hold
+        let n = 32.min(self.opts.prefill_chunk).min(self.opts.max_tokens);
+        let mut best = f64::MAX;
+        for _ in 0..2 {
+            self.reset();
+            self.gpu.wait()?;
+            let t = Instant::now();
+            self.prefill(&vec![0; n])?;
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let fits = (n as f64 * CHUNK_SECONDS / best.max(1e-6)) as usize;
+        self.chunk = (fits / 8 * 8).clamp(8, self.opts.prefill_chunk.max(8)).min(self.opts.prefill_chunk);
         self.reset();
         Ok(())
+    }
+
+    /// Prompt tokens per submission (chosen at load for this GPU).
+    pub fn prompt_chunk(&self) -> usize {
+        self.chunk
     }
 
     /// A file embedded in the model (`atse.file/<name>`).
@@ -373,6 +435,7 @@ impl Engine {
     pub fn reset(&mut self) {
         self.seq = 0;
         self.logits_ready = false;
+        self.snaps.clear();
         for l in &self.layers {
             if let Some(lin) = &l.lin {
                 self.gpu.clear(&lin.conv_state);
@@ -383,6 +446,77 @@ impl Engine {
 
     pub fn seq_len(&self) -> usize {
         self.seq
+    }
+
+    /// Longest prefix that can be kept for a request sharing `common` tokens with the current sequence: `common` for
+    /// models without recurrent state, else the largest of 0, a snapshot position and the whole sequence.
+    pub fn rewind_target(&self, common: usize) -> usize {
+        let common = common.min(self.seq);
+        if self.config.hybrid.is_none() || common == self.seq {
+            return common;
+        }
+        self.snaps.iter().map(|x| x.pos).filter(|&p| p <= common).max().unwrap_or(0)
+    }
+
+    /// The recurrent-state buffers of every linear-attention layer.
+    fn state_bufs(&self) -> Vec<&Buf> {
+        self.layers.iter().filter_map(|l| l.lin.as_ref()).flat_map(|l| [&l.conv_state, &l.state]).collect()
+    }
+
+    /// Keep the first `keep` tokens of the current sequence; `keep` must be a [`Engine::rewind_target`].
+    pub fn rewind(&mut self, keep: usize) -> Result<()> {
+        if keep == self.seq {
+            return Ok(());
+        }
+        if self.rewind_target(keep) != keep || keep > self.seq {
+            return Err(Error::msg(format!("cannot go back to {keep} tokens (sequence of {})", self.seq)));
+        }
+        if keep == 0 {
+            self.reset();
+            return Ok(());
+        }
+        // what lies after `keep` is replaced: its snapshots no longer describe the sequence
+        self.snaps.retain(|x| x.pos <= keep);
+        if self.config.hybrid.is_some() {
+            self.snap_tick += 1;
+            let tick = self.snap_tick;
+            let i = self.snaps.iter().position(|x| x.pos == keep).expect("rewind_target");
+            self.snaps[i].tick = tick;
+            let st = self.state_bufs();
+            let pairs: Vec<(&Buf, &Buf)> = self.snaps[i].bufs.iter().zip(st).collect();
+            self.gpu.copy_all(&pairs);
+        }
+        self.seq = keep;
+        self.logits_ready = false;
+        Ok(())
+    }
+
+    /// Save the recurrent state at the current position (hybrid models with `opts.snapshots` > 0). Returns whether a
+    /// snapshot exists here afterwards; a GPU without room for one is not an error.
+    pub fn snapshot(&mut self) -> Result<bool> {
+        if self.config.hybrid.is_none() || self.opts.snapshots == 0 || self.seq == 0 {
+            return Ok(false);
+        }
+        self.snap_tick += 1;
+        let (tick, pos) = (self.snap_tick, self.seq);
+        if let Some(x) = self.snaps.iter_mut().find(|x| x.pos == pos) {
+            x.tick = tick;
+            return Ok(true);
+        }
+        let bufs = if self.snaps.len() >= self.opts.snapshots {
+            let i = (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].tick).expect("snapshots > 0");
+            self.snaps.swap_remove(i).bufs
+        } else {
+            let sizes: Vec<u64> = self.state_bufs().iter().map(|b| b.size).collect();
+            match sizes.iter().map(|&n| self.gpu.alloc(n, "state snapshot")).collect::<Result<Vec<_>>>() {
+                Ok(b) => b,
+                Err(_) => return Ok(false),
+            }
+        };
+        let pairs: Vec<(&Buf, &Buf)> = self.state_bufs().into_iter().zip(&bufs).collect();
+        self.gpu.copy_all(&pairs);
+        self.snaps.push(Snap { pos, tick, bufs });
+        Ok(true)
     }
 
     /// Bytes of GPU buffers: (weights, KV cache and recurrent states, work buffers).
@@ -581,7 +715,7 @@ impl Engine {
     /// computed when `argmax`). Submits without waiting.
     fn forward(&mut self, tokens: &[u32], argmax: bool) -> Result<()> {
         self.check_room(tokens.len())?;
-        let chunks: Vec<&[u32]> = tokens.chunks(self.opts.prefill_chunk).collect();
+        let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
         for (ci, ch) in chunks.iter().enumerate() {
             let last = ci + 1 == chunks.len();
             let t = ch.len();
@@ -612,6 +746,9 @@ impl Engine {
                 }
             }
             self.seq += t;
+            if !last {
+                self.gpu.wait()?;      // one chunk at a time on the GPU: a queue of them would add up to one long stall
+            }
         }
         self.logits_ready = true;
         Ok(())
@@ -695,6 +832,100 @@ impl Engine {
         Ok((out, stats))
     }
 
+    /// Continue the current sequence with the contract of the CUDA engine's `continue_generate`: keep its first `keep`
+    /// tokens, append `tokens`, generate up to `max_new`. `on_token(token, forced)` sees every returned token, a stop
+    /// token included; returning false ends the answer. Afterwards the cache holds `seq_len` tokens: the kept and fed
+    /// ones and every returned token but the last. `presence_penalty` lowers tokens already generated in this call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_generate(&mut self, keep: usize, tokens: &[u32], max_new: usize, s: &Sampling, presence_penalty: f32,
+                             stop: &[u32], think: Option<&Think>, on_token: &mut dyn FnMut(u32, bool) -> bool)
+                             -> Result<(Vec<u32>, ContinueStats)> {
+        if tokens.is_empty() {
+            return Err(Error::msg("no tokens to feed"));
+        }
+        let force_len = think.map_or(0, |t| t.force.len());
+        if keep + tokens.len() + max_new.saturating_sub(1) + force_len > self.opts.max_tokens {
+            return Err(Error::msg(format!("{keep} kept + {} fed + {max_new} new (+{force_len} forced) exceeds the context of {}",
+                                          tokens.len(), self.opts.max_tokens)));
+        }
+        let t0 = Instant::now();
+        self.rewind(keep)?;
+        let mut st = ContinueStats { reused_tokens: keep, prompt_tokens: tokens.len(), ..Default::default() };
+        self.prefill(tokens)?;
+        let mut out: Vec<u32> = Vec::new();
+        if max_new == 0 {
+            st.time_to_first_token_s = t0.elapsed().as_secs_f64();
+            st.seq_len = self.seq;
+            return Ok((out, st));
+        }
+        let mut rng = s.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+        let mut seen = std::collections::HashSet::new();
+        let penalty = presence_penalty != 0.0;
+        let (mut in_think, mut think_done) = (think.is_some_and(|t| t.open), false);
+        let mut tok = self.next_token(s, &mut rng)?;
+        st.time_to_first_token_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let mut pending = Vec::with_capacity(force_len + 1);
+        loop {
+            out.push(tok);
+            seen.insert(tok);
+            pending.clear();
+            pending.push(tok);
+            let is_stop = stop.contains(&tok);
+            let mut forced = false;
+            if let Some(tb) = think {
+                if in_think {
+                    if tok == tb.end {
+                        (in_think, think_done) = (false, true);
+                    } else {
+                        st.think_tokens += 1;
+                    }
+                } else if !think_done && tb.start == Some(tok) {
+                    in_think = true;
+                    st.think_tokens += 1;
+                }
+                if in_think && tb.budget.is_some_and(|b| st.think_tokens >= b) && !is_stop && out.len() < max_new {
+                    forced = true;
+                    (in_think, think_done) = (false, true);
+                    st.think_forced = true;
+                }
+            }
+            if !on_token(tok, false) {
+                st.cancelled = true;
+                break;
+            }
+            if is_stop {
+                st.stopped_on_eos = true;
+                break;
+            }
+            if forced {
+                for &f in think.map_or(&[][..], |t| &t.force).iter().take(max_new - out.len()) {
+                    out.push(f);
+                    seen.insert(f);
+                    pending.push(f);
+                    on_token(f, true);
+                }
+            }
+            if out.len() >= max_new {
+                break;
+            }
+            let greedy = s.is_greedy() && !penalty;
+            self.forward(&pending, greedy)?;
+            tok = if greedy {
+                self.gpu.download_u32(&self.work.argmax, 0, 1)?[0]
+            } else {
+                let mut l = self.logits()?;
+                if penalty {
+                    seen.iter().for_each(|&t| l[t as usize] -= presence_penalty);
+                }
+                sample::sample(&l, s, &mut rng)
+            };
+        }
+        st.decode_s = t1.elapsed().as_secs_f64();
+        st.seq_len = self.seq;
+        Ok((out, st))
+    }
+
     /// Negative log-likelihood of tokens[1..] given the preceding ones (natural log), scoring from an empty
     /// sequence; the cache is left holding `tokens`.
     pub fn score(&mut self, tokens: &[u32]) -> Result<Vec<f64>> {
@@ -702,8 +933,8 @@ impl Engine {
         self.check_room(tokens.len())?;
         let c = self.config.clone();
         let mut out = Vec::with_capacity(tokens.len().saturating_sub(1));
-        for ch0 in (0..tokens.len()).step_by(self.opts.prefill_chunk) {
-            let ch = &tokens[ch0..(ch0 + self.opts.prefill_chunk).min(tokens.len())];
+        for ch0 in (0..tokens.len()).step_by(self.chunk) {
+            let ch = &tokens[ch0..(ch0 + self.chunk).min(tokens.len())];
             let t = ch.len();
             // targets: the next token of each position (the last position of the sequence has none)
             let n_scored = if ch0 + t == tokens.len() { t - 1 } else { t };

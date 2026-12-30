@@ -33,6 +33,16 @@ pub struct NraTensor {
     pub fields: Fields,
 }
 
+/// Level of column j of a dot-trellis row of 4- or 5-bit codes (see [`atse_format::TABLE_DOT`]).
+pub fn dot_level(row: &[u32], j: usize, bits: u32) -> f32 {
+    let (block, e) = (j / 32 * 32, j % 32);
+    let code = |e: usize| pack::get(row, block + (e & 31), bits);
+    let own = code(e);
+    let window = (own & 15) | (code(e + 1) & 15) << 4 | (code(e + 2) & 15) << 8 | (own >> 4) << 12;
+    let p = window.wrapping_mul(if bits == 5 { 0xde8fd157 } else { 0x8fee93dd });
+    p.to_le_bytes().iter().map(|&v| v as i8 as i32).sum::<i32>() as f32 / 128.0
+}
+
 fn shape2(params: &NraParams, shape: &[u64]) -> Result<(usize, usize)> {
     let l = params.layout(shape).map_err(|e| NraError::Invalid(e.to_string()))?;
     Ok((l.rows as usize, l.cols as usize))
@@ -59,6 +69,7 @@ impl NraTensor {
         }
         let table = match (params.table, table_half) {
             (0, Some(h)) if h.len() == lv / 2 => StateMap::from_half(&h)?,
+            _ if params.is_dot() => StateMap::none(lv),
             (0, _) => return invalid("per-tensor table of 2^(bits-1) codes required"),
             (t, _) => StateMap::fixed(t, lv)?,
         };
@@ -205,6 +216,8 @@ impl NraTensor {
                 let c = bytes_to_u16s(take(2 * cols));
                 let table = if params.table == 0 {
                     StateMap::from_half(&bytes_to_u16s(take(l.table_bytes as usize)))?
+                } else if params.is_dot() {
+                    StateMap::none(params.levels())
                 } else {
                     StateMap::fixed(params.table, params.levels())?
                 };
@@ -339,13 +352,14 @@ impl NraTensor {
                 for i in 0..n {
                     let ri = ls16::decode(r[i]);
                     let row = &codes[i * wpr..(i + 1) * wpr];
+                    let dot = self.params.is_dot();
                     for j in 0..k {
-                        let q = pack::get(row, j, b) as usize;
+                        let q = if dot { 0 } else { pack::get(row, j, b) as usize };
                         let mut s = ri * cf[j];
                         if let Some(g) = group {
                             s *= ls16::modifier(pack::get(&mods[i * mpr..(i + 1) * mpr], j / g, 4) as u8);
                         }
-                        out[i * k + j] = s * table.values[q];
+                        out[i * k + j] = s * if dot { dot_level(row, j, b) } else { table.values[q] };
                     }
                 }
             }

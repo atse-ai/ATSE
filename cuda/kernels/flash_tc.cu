@@ -22,7 +22,7 @@ using atse::cuda::set_error;
 
 namespace {
 
-constexpr int TQ = 64, TK = 64, HD = 128, PAD = HD + 8;   // PAD in halves (272 bytes = 68 words per row)
+constexpr int TQ = 64, TK = 64;
 #define kNegInf __int_as_float(0xff800000)
 
 __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
@@ -57,13 +57,15 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t* r, const void* smem)
 // of the channel's 128-position group; the open group from the f16 ring) and V (codes x the row's lo / s) to f16 with
 // the dequant kernel's formula, so the result is bit-identical to kvc8_dequant + the f16 kernel. Groups closed by the
 // time of this launch: positions below (pos[tokens - 1] + 1) / 128 * 128 (consecutive positions, as the engine's).
-template <bool KC8, bool QSPLIT = true>
+// HD (12-24): head width, a multiple of 16 (128; 80 for the picture network, whose heads of 72 are padded with zeros).
+template <bool KC8, bool QSPLIT = true, int HD = 128>
 __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__ q, const void* __restrict__ kbuf,
                                                       const void* __restrict__ vbuf, const int* __restrict__ pos,
                                                       float* __restrict__ out, int tokens, int heads, int kv_heads,
                                                       int max_tokens, float qscale) {
     const __half* kc = reinterpret_cast<const __half*>(kbuf);
     const __half* vc = reinterpret_cast<const __half*>(vbuf);
+    constexpr int PAD = HD + 8;   // in halves (HD 128: 272 bytes = 68 words per row)
     __shared__ __align__(16) __half sK[TK * PAD];
     __shared__ __align__(16) __half sV[TK * PAD];
     __shared__ int sPos[TQ];
@@ -79,13 +81,13 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
     int wmax = -1;
     for (int i = 0; i < 16; ++i) wmax = max(wmax, sPos[16 * warp + i]);
     // Q fragments (A, row-major 16 x 128 per warp): 8 k16 steps x 4 registers, hi and lo parts
-    uint32_t qh[8][4], ql[8][4];
+    uint32_t qh[HD / 16][4], ql[HD / 16][4];
     {
         const float* q0 = q + ((size_t)(t0 + r0) * heads + h) * HD;
         const float* q1 = q + ((size_t)(t0 + r1) * heads + h) * HD;
         const bool ok0 = t0 + r0 < tokens, ok1 = t0 + r1 < tokens;
 #pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
+        for (int kk = 0; kk < HD / 16; ++kk) {
 #pragma unroll
             for (int part = 0; part < 4; ++part) {   // a0: (r0, c), a1: (r1, c), a2: (r0, c + 8), a3: (r1, c + 8)
                 const int c = 16 * kk + 2 * tq + ((part & 2) ? 8 : 0);
@@ -101,9 +103,9 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
             }
         }
     }
-    float o[16][4];
+    float o[HD / 8][4];
 #pragma unroll
-    for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    for (int j = 0; j < HD / 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
     float m0 = kNegInf, m1 = kNegInf, l0 = 0.f, l1 = 0.f;   // running max / partial sums of rows r0, r1
     const size_t head_off = (size_t)kvh * max_tokens * HD;
     int closed = 0;
@@ -155,7 +157,7 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
             s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
             const uint32_t* kr = reinterpret_cast<const uint32_t*>(sK + (8 * j + g) * PAD);
 #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
+            for (int kk = 0; kk < HD / 16; ++kk) {
                 const uint32_t b0 = kr[8 * kk + tq], b1 = kr[8 * kk + 4 + tq];
                 mma16816(s[j], qh[kk], b0, b1);
                 if constexpr (QSPLIT) mma16816(s[j], ql[kk], b0, b1);
@@ -186,7 +188,7 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
         l0 *= c0;
         l1 *= c1;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < HD / 8; ++j) {
             o[j][0] *= c0; o[j][1] *= c0;
             o[j][2] *= c1; o[j][3] *= c1;
         }
@@ -207,7 +209,7 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
 #pragma unroll
-            for (int jj = 0; jj < 8; ++jj) {
+            for (int jj = 0; jj < HD / 16; ++jj) {
                 const int mtx = lane >> 3, row = lane & 7;
                 const __half* src = sV + (16 * kk + row + 8 * (mtx & 1)) * PAD + 16 * jj + 8 * (mtx >> 1);
                 uint32_t b[4];
@@ -225,11 +227,16 @@ __global__ void __launch_bounds__(128) k_attn_flash_tc(const float* __restrict__
     float* o0 = out + ((size_t)(t0 + r0) * heads + h) * HD;
     float* o1 = out + ((size_t)(t0 + r1) * heads + h) * HD;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < HD / 8; ++j) {
         const int c = 8 * j + 2 * tq;
         if (t0 + r0 < tokens) *reinterpret_cast<float2*>(o0 + c) = make_float2(o[j][0] * i0, o[j][1] * i0);
         if (t0 + r1 < tokens) *reinterpret_cast<float2*>(o1 + c) = make_float2(o[j][2] * i1, o[j][3] * i1);
     }
+}
+
+__global__ void k_vis_ends(int* p, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) p[i] = n - 1;
 }
 
 // Q hi / lo split (the precision fixed before C.7): ATSE_TC_QSPLIT=0 drops the lo part (one mma per step for Q K^T,
@@ -247,12 +254,29 @@ extern int atse_kvc8_vbits;   // kvc8.cu: V format of the kvc8 launches (4 or 8)
 
 extern "C" {
 
+// Attention of the picture network (12-24): every row sees all `tokens` rows. q, out f32 [tokens][heads][80], k, v f16
+// [heads][tokens][80]; ends: int32 [tokens], filled here; hd: the real head width (the rest is padding).
+atse_cuda_status atse_cuda_vis_attn(atse_cuda_ctx* ctx, uint64_t q, uint64_t k, uint64_t v, uint64_t ends, uint64_t out, int32_t tokens,
+                                    int32_t heads, int32_t hd) {
+    ATSE_ENTER(ctx);
+    if (tokens <= 0 || heads <= 0 || hd <= 0 || hd > 80 || ((q | k | v | out) & 15)) {
+        set_error("vis_attn: bad shape (heads of up to 80, 16-byte aligned buffers)");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_vis_ends<<<(unsigned)((tokens + 255) / 256), 256, 0, ctx->stream>>>(dptr<int>(ends), tokens);
+    const dim3 grid((unsigned)((tokens + TQ - 1) / TQ), (unsigned)heads);
+    k_attn_flash_tc<false, false, 80><<<grid, 128, 0, ctx->stream>>>(dptr<float>(q), dptr<void>(k), dptr<void>(v), dptr<int>(ends),
+                                                                     dptr<float>(out), tokens, heads, heads, tokens,
+                                                                     1.4426950408889634f / sqrtf((float)hd));
+    return launch_status("vis_attn");
+}
+
 // See k_attn_flash_tc. head_dim 128, f16 caches, 16-byte aligned caches / q / out, tokens >= 1, positions < max_tokens.
 atse_cuda_status atse_cuda_attention_flash_tc(atse_cuda_ctx* ctx, uint64_t q, uint64_t k_cache, uint64_t v_cache,
                                               uint64_t positions, uint64_t out, int32_t tokens, int32_t heads,
                                               int32_t kv_heads, int32_t head_dim, int32_t max_tokens) {
     ATSE_ENTER(ctx);
-    if (tokens <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads || head_dim != HD || max_tokens <= 0 ||
+    if (tokens <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads || head_dim != 128 || max_tokens <= 0 ||
         ((q | k_cache | v_cache | out) & 15)) {
         set_error("attention_flash_tc: bad shape (head_dim 128, f16 cache, 16-byte aligned buffers)");
         return ATSE_CUDA_ERR_INVALID_ARG;
@@ -275,7 +299,7 @@ atse_cuda_status atse_cuda_attention_flash_tc_kvc8(atse_cuda_ctx* ctx, uint64_t 
                                                    uint64_t positions, uint64_t out, int32_t tokens, int32_t heads,
                                                    int32_t kv_heads, int32_t head_dim, int32_t max_tokens) {
     ATSE_ENTER(ctx);
-    if (tokens <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads || head_dim != HD || max_tokens <= 0 ||
+    if (tokens <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads || head_dim != 128 || max_tokens <= 0 ||
         ((q | k_buf | v_buf | out) & 15)) {
         set_error("attention_flash_tc_kvc8: bad shape (head_dim 128, 16-byte aligned buffers)");
         return ATSE_CUDA_ERR_INVALID_ARG;

@@ -68,3 +68,34 @@ fn q6_dequant_and_gemv_match_cpu() {
         assert!(md < 1e-3, "gemv m {m} differs: {md}");
     }
 }
+
+/// 12-26: rows of a 6-bit word table read by id (tied models keep the table packed) equal the CPU dequantizer exactly.
+#[test]
+fn q6_embedding_rows_match_cpu() {
+    let Ok(cuda) = Cuda::load() else {
+        eprintln!("SKIP: ATSE CUDA backend not built");
+        return;
+    };
+    let dev = std::env::var("ATSE_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ctx = cuda.context(dev).unwrap();
+    if !ctx.has_embed_quant6() {
+        panic!("the CUDA backend has no embed_quant6: rebuild it");
+    }
+    for (k, g) in [(1024usize, 32usize), (320, 64), (512, 128)] {
+        let n = 200usize;
+        let raw: Vec<u8> = rnd(n * k, 5).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = QuantParams { bits: 6, symmetric: true, group_size: g as u32, sub6: false, uneven: false };
+        let q = quantize(DType::F32, &[n as u64, k as u64], &raw, p).unwrap();
+        let cpu = dequantize_f32(&[n as u64, k as u64], p, &q.payload).unwrap();
+        let pay = ctx.upload(&q.payload).unwrap();
+        let ids = [199i32, 0, 7, 7, 131];
+        let idb = ctx.upload_i32(&ids).unwrap();
+        let out = ctx.alloc((ids.len() * k * 4) as u64).unwrap();
+        ctx.embed_quant(pay.view(), idb.view(), out.view(), ids.len(), n, k, 6, g, true, &ids).unwrap();
+        let got = ctx.download_f32(out.view(), ids.len() * k).unwrap();
+        for (t, &id) in ids.iter().enumerate() {
+            assert_eq!(&got[t * k..(t + 1) * k], &cpu[id as usize * k..(id as usize + 1) * k], "k {k} g {g} row {id}");
+        }
+        assert!(ctx.embed_quant(pay.view(), idb.view(), out.view(), ids.len(), 150, k, 6, g, true, &ids).is_err());
+    }
+}

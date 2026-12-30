@@ -14,6 +14,9 @@
 #![allow(clippy::too_many_arguments)]
 
 mod ffi;
+pub mod hc;
+mod nvml;
+pub mod vision;
 
 use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
@@ -33,6 +36,10 @@ pub struct VqSpec {
 
 /// V format of the kvc8 launches (atse_cuda_kvc8_v_bits), mirrored host side for the size checks.
 static KVC8_VBITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
+
+/// GPU kind of the dot trellis (12-25): the storage of SSFG b4 group 32, codes read as 12-bit windows (nra.cu).
+/// With 5 bits: the planar b5 layout ([`nra_b5_planar`]), the weight's own fifth bit on top of its window.
+pub const KIND_DOT: u8 = 18;
 
 /// ATSE-NRA weight parameters for the GPU kernels (docs/formats/NRA_EXECUTION.md).
 /// kind: 1 SSF, 2 SSFG, 3 SBE; `bits` = code width or SBE planes; `group` = SSFG modifier group (else 0).
@@ -69,7 +76,26 @@ impl NraSpec {
     /// The file kind (1 SSF, 2 SSFG, 3 SBE, 4 ECSQ); kinds 9 / 10 are the GPU-only planar b5 layouts of SSF / SSFG
     /// (Gen 1, opt-in ATSE_B5_PLANAR=1; see [`nra_b5_planar`]).
     pub fn base_kind(&self) -> u8 {
-        if self.kind >= 8 { self.kind - 8 } else { self.kind }
+        match self.kind {
+            KIND_DOT => 2,
+            9.. => self.kind - 8,
+            k => k,
+        }
+    }
+
+    /// Spec of a file tensor. `dot`: the dot trellis (table 5), GPU-only kind 18.
+    pub fn of_file(kind: u8, bits: u8, group: usize, dot: bool) -> NraSpec {
+        NraSpec { kind: if dot { KIND_DOT } else { kind }, bits, group }
+    }
+
+    /// b4 with a level table (the packed layout, kinds 1 / 2).
+    pub fn table_b4(&self) -> bool {
+        self.bits == 4 && self.kind < 8
+    }
+
+    /// Runs in the int8 decode kernels for one or several tokens: b4, planar b5 or the dot trellis.
+    pub fn q8_any(&self) -> bool {
+        self.table_b4() || self.kind == KIND_DOT || (self.bits == 5 && self.kind >= 8)
     }
 }
 
@@ -366,7 +392,11 @@ impl Cuda {
         // M1: the recurrent-state element size the kernels of this build use (2 with ATSE_HYB_STATE16)
         let eb = self.api.hyb_state_elem_bytes.map_or(4, |f| unsafe { f() }.clamp(2, 4) as u64);
         HYB_STATE_ELEM.store(eb, std::sync::atomic::Ordering::Relaxed);
-        Ok(Context(Arc::new(CtxInner { cuda: self.clone(), raw, device })))
+        let cc_major = self.device_info(device).map_or(0, |i| i.compute_capability.0);
+        let mut info = RawDeviceInfo::default();
+        let nvml = self.check(unsafe { (self.api.device_info)(device, &mut info) }).ok()
+            .and_then(|_| nvml::Nvml::open(info.pci_bus_id, info.pci_device_id));
+        Ok(Context(Arc::new(CtxInner { cuda: self.clone(), raw, device, cc_major, nvml })))
     }
 }
 
@@ -384,6 +414,9 @@ struct CtxInner {
     cuda: Arc<Cuda>,
     raw: *mut c_void,
     device: i32,
+    cc_major: i32,
+    /// 12-29: the driver's view of the card's memory (Windows)
+    nvml: Option<nvml::Nvml>,
 }
 
 // SAFETY: the C context is only used through its own stream; the pool is
@@ -649,6 +682,68 @@ impl Context {
         self.check(unsafe { f(self.raw(), dst.ptr, src.cast(), bytes) })
     }
 
+    /// 12-29: the DLL has the exchange with the processor inside a launch graph (moe_post / moe_take).
+    pub fn has_moe_signal(&self) -> bool {
+        self.api().moe_post.is_some() && self.api().moe_take.is_some()
+    }
+
+    /// 12-29: what `f` enqueues runs on branch `b` (0 or 1) beside the work enqueued after it, until [`Self::join`] (moe_b4_decode of a
+    /// decode step joins before it reads the shared expert). The caller makes sure the two sides share no buffer they write.
+    pub fn branch<E: From<CudaError>>(&self, b: usize, f: impl FnOnce() -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let (Some(fork), Some(unfork), Some(_)) = (self.api().fork, self.api().unfork, self.api().join) else { return f() };
+        self.check(unsafe { fork(self.raw(), b as i32) })?;
+        let r = f();
+        self.check(unsafe { unfork(self.raw()) })?;
+        r
+    }
+
+    /// The context stream goes on after every open branch.
+    pub fn join(&self) -> Result<()> {
+        self.api().join.map_or(Ok(()), |f| self.check(unsafe { f(self.raw()) }))
+    }
+
+    /// 12-29: [`Self::side_h2d`] for several copies at once.
+    ///
+    /// # Safety
+    /// As [`Self::side_h2d`], for every (destination, source, bytes).
+    pub unsafe fn side_h2d_many(&self, c: &[(DView, *const u8, u64)]) -> Result<()> {
+        let Some(f) = self.api().side_h2d_many else {
+            return c.iter().try_for_each(|&(d, s, n)| unsafe { self.side_h2d(d, s, n) });
+        };
+        c.iter().try_for_each(|(d, _, n)| d.need(*n, "side_h2d_many"))?;
+        let d: Vec<u64> = c.iter().map(|x| x.0.ptr).collect();
+        let s: Vec<*const std::ffi::c_void> = c.iter().map(|x| x.1.cast()).collect();
+        let n: Vec<u64> = c.iter().map(|x| x.2).collect();
+        self.check(unsafe { f(self.raw(), i32c(c.len())?, d.as_ptr(), s.as_ptr(), n.as_ptr()) })
+    }
+
+    /// 12-29: hand the launches so far to the card now, without waiting.
+    pub fn flush(&self) -> Result<()> {
+        self.api().flush.map_or(Ok(()), |f| self.check(unsafe { f(self.raw()) }))
+    }
+
+    /// 12-29: x [nx], w [ns], idx [ns] (32-bit words) to `host`, then `flag` (a u32 in page-locked memory) = 1.
+    ///
+    /// # Safety
+    /// `host` and `flag` are page-locked memory of at least nx + 2 ns words / one word that outlives every launch, also from a graph.
+    pub unsafe fn moe_post(&self, x: DView, w: DView, idx: DView, nx: usize, ns: usize, host: *mut u8, flag: *mut u8) -> Result<()> {
+        let f = self.api().moe_post.ok_or_else(|| bad("moe_post: not in this DLL"))?;
+        x.need(nx as u64 * F32, "moe_post x")?;
+        w.need(ns as u64 * F32, "moe_post w")?;
+        idx.need(ns as u64 * I32, "moe_post idx")?;
+        self.check(unsafe { f(self.raw(), x.ptr, w.ptr, idx.ptr, i32c(nx)?, i32c(ns)?, host as u64, flag as u64) })
+    }
+
+    /// 12-29: waits for `flag` != 0; 2: o [n] += `host` [n]. After about a second it gives up and sets `late`.
+    ///
+    /// # Safety
+    /// As [`Self::moe_post`].
+    pub unsafe fn moe_take(&self, o: DView, host: *const u8, n: usize, flag: *const u8, late: *mut u8) -> Result<()> {
+        let f = self.api().moe_take.ok_or_else(|| bad("moe_take: not in this DLL"))?;
+        o.need(n as u64 * F32, "moe_take o")?;
+        self.check(unsafe { f(self.raw(), o.ptr, host as u64, i32c(n)?, flag as u64, late as u64) })
+    }
+
     /// X5c: work enqueued after this waits for the side stream's copies.
     pub fn side_join(&self) -> Result<()> {
         let f = self.api().side_join.ok_or_else(|| bad("side_join: not in this DLL"))?;
@@ -789,6 +884,28 @@ impl Context {
         let (mut f, mut t) = (0, 0);
         self.check(unsafe { (self.api().mem_info)(self.raw(), &mut f, &mut t) })?;
         Ok((f, t))
+    }
+
+    /// 12-29: free device memory with other programs counted: the smaller of CUDA's number and the driver's. For plans
+    /// that can use less (experts on the card, lent memory). A refusal to load keeps [`Self::mem_info`]: Windows can
+    /// still move idle programs out of the way.
+    pub fn mem_free_now(&self) -> Result<u64> {
+        let (f, _) = self.mem_info()?;
+        Ok(self.0.nvml.as_ref().and_then(|n| n.free()).map_or(f, |t| t.min(f)))
+    }
+
+    /// 12-29: a point in the context stream: [`Context::wait_mark`] returns once everything enqueued before it is done, while work
+    /// enqueued after it goes on. Every mark must be waited for (that frees its events).
+    pub fn mark(&self) -> Result<Mark> {
+        let (mut a, mut b) = (0u64, 0u64);
+        self.check(unsafe { (self.api().event_record)(self.raw(), &mut a) })?;
+        self.check(unsafe { (self.api().event_record)(self.raw(), &mut b) })?;
+        Ok(Mark(a, b))
+    }
+
+    pub fn wait_mark(&self, m: Mark) -> Result<()> {
+        let mut ms = 0f32;
+        self.check(unsafe { (self.api().event_elapsed)(self.raw(), m.0, m.1, &mut ms) })
     }
 
     /// Time a closure of enqueued work with CUDA events (synchronizes).
@@ -1439,11 +1556,15 @@ impl Context {
             && a.hyb_kv8_dequant.is_some() && a.hyb_kv8_reopen.is_some() && a.hyb_attn_decode_scratch_bytes.is_some()
     }
 
+    /// Rows per KV head of the 8-bit cache's f16 ring (Q8RG in kernels/q8_layout.cuh).
+    pub const HYB_KV8_RING: u64 = 256;
+
     /// Bytes of one layer's K buffer of the hybrid 8-bit cache: u8 codes [kv_heads][max_tokens][256], f32 lo and
-    /// scale [kv_heads][groups][256] (per channel and 128-position group), f16 ring [kv_heads][128][256] (open group).
+    /// scale [kv_heads][groups][256] (per channel and 128-position group), f16 ring [kv_heads][256][256] (the open group and
+    /// the one before it: a step that crosses into the next group overwrites nothing earlier rows still need).
     pub fn hyb_kv8_k_bytes(kv_heads: usize, max_tokens: usize) -> u64 {
         let (kh, mt) = (kv_heads as u64, max_tokens as u64);
-        kh * mt * 256 + 2 * kh * mt.div_ceil(128) * 256 * 4 + kh * 128 * 256 * 2
+        kh * mt * 256 + 2 * kh * mt.div_ceil(128) * 256 * 4 + kh * Self::HYB_KV8_RING * 256 * 2
     }
 
     /// Bytes of one layer's V buffer of the hybrid 8-bit cache: u8 codes [kv_heads][max_tokens][256], then f32 lo and
@@ -1765,6 +1886,11 @@ impl Context {
         self.api().embed_quant.is_some()
     }
 
+    /// 12-26: rows of a 6-bit symmetric table (`embed_quant` with bits = 6).
+    pub fn has_embed_quant6(&self) -> bool {
+        self.api().embed_quant6.is_some()
+    }
+
     /// Embedding rows `ids` (device, [tokens]) of an RTN-quantized `[vocab][hidden]` table given as its stored
     /// payload; `out` [tokens][hidden] f32. Graph-safe (the ids are read on the device). `host_ids` = the ids, checked.
     #[allow(clippy::too_many_arguments)]
@@ -1778,6 +1904,13 @@ impl Context {
         out.need((tokens * hidden) as u64 * F32, "embed_quant out")?;
         if host_ids.len() != tokens || host_ids.iter().any(|&i| i < 0 || i as usize >= vocab) {
             return Err(bad("embed_quant: token id out of range"));
+        }
+        if bits == 6 {
+            let f6 = self.api().embed_quant6.filter(|_| symmetric).ok_or_else(|| bad("embed_quant: no 6-bit rows in this CUDA backend build"))?;
+            // SAFETY: sizes and ids checked above; the library validates the shape.
+            return self.check(unsafe {
+                f6(self.raw(), payload.ptr, ids.ptr, out.ptr, i32c(tokens)?, i32c(vocab)?, i32c(hidden)?, i32c(group)?)
+            });
         }
         // SAFETY: sizes and ids checked above; the library validates the shape.
         self.check(unsafe {
@@ -1867,7 +2000,7 @@ impl Context {
 
     /// True when the GPU executes this NRA kind (SSF, SSFG, SBE; not ECSQ in v0.1).
     pub fn nra_supported(cols: usize, q: NraSpec) -> bool {
-        (1..=3).contains(&q.kind) && (1..=8).contains(&q.bits) && cols.is_multiple_of(32)
+        ((1..=3).contains(&q.kind) || (q.kind == KIND_DOT && (q.bits == 4 || q.bits == 5) && q.group == 32)) && (1..=8).contains(&q.bits) && cols.is_multiple_of(32)
             && (q.kind != 2 || (q.group > 0 && q.group.is_multiple_of(32) && cols.is_multiple_of(q.group)))
     }
 
@@ -2125,6 +2258,11 @@ impl Context {
         self.has_moe_dev() && self.api().moe_uneven5.map_or(false, |f| unsafe { f() } == 1)
     }
 
+    /// 12-27: the MoE kernels read the 4-bit dot trellis (expert table format 36).
+    pub fn has_moe_dot4(&self) -> bool {
+        self.has_moe_dev() && self.api().moe_dot4.map_or(false, |f| unsafe { f() } == 1)
+    }
+
     /// 12-19: smallest prompt piece (tokens) the tensor-core expert kernels take on this GPU; None: not available.
     pub fn moe_gemm_min_t(&self) -> Option<usize> {
         // SAFETY: live context; the call only reads the device's compute capability.
@@ -2274,8 +2412,35 @@ impl Context {
         self.check(unsafe { f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(k)?, i32c(group)?, i32c(m)?) })
     }
 
+    /// 2026-12-24: true when the backend has [`Context::draft_pick`] and [`Context::q8_i8_gemv_first`].
+    pub fn has_draft_pick(&self) -> bool { self.api().draft_pick.is_some() && self.api().q8_i8_gemv_first.is_some() }
+
+    /// out [rows][2] = { i32 argmax, f32 its softmax probability } of x [rows, cols].
+    pub fn draft_pick(&self, x: DView, out: DView, rows: usize, cols: usize) -> Result<()> {
+        let f = self.api().draft_pick.ok_or_else(|| bad("draft_pick: not in this CUDA backend build"))?;
+        x.need((rows * cols) as u64 * F32, "draft_pick x")?;
+        out.need((rows * 8) as u64, "draft_pick out")?;
+        // SAFETY: sizes checked above.
+        self.check(unsafe { f(self.raw(), x.ptr, out.ptr, i32c(rows)?, i32c(cols)?) })
+    }
+
+    /// [`Context::q8_i8_gemv_mt`] over the first `rows` of the payload's `n` rows; y [m, rows].
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_i8_gemv_first(&self, x: DView, scratch: DView, payload: DView, y: DView, n: usize, rows: usize, k: usize,
+                            group: usize, m: usize) -> Result<()> {
+        let f = self.api().q8_i8_gemv_first.ok_or_else(|| bad("q8_i8_gemv_first: not in this CUDA backend build"))?;
+        x.need((m * k) as u64 * F32, "q8_i8_gemv_first x")?;
+        scratch.need((m * (k + k / 8)) as u64, "q8_i8_gemv_first scratch")?;
+        payload.need(Self::quant_payload_bytes(n, k, group, 8, true), "q8_i8_gemv_first payload")?;
+        y.need((m * rows) as u64 * F32, "q8_i8_gemv_first y")?;
+        // SAFETY: sizes checked above; the library validates the rest.
+        self.check(unsafe {
+            f(self.raw(), x.ptr, scratch.ptr, payload.ptr, y.ptr, i32c(n)?, i32c(rows)?, i32c(k)?, i32c(group)?, i32c(m)?)
+        })
+    }
+
     /// M1 (2026-12-12): true when the backend has the tensor-core int8 GEMM ([`Context::q8_i8_gemm_tc`]).
-    pub fn has_q8_tc(&self) -> bool { self.api().q8_i8_gemm_tc.is_some() }
+    pub fn has_q8_tc(&self) -> bool { self.api().q8_i8_gemm_tc.is_some() && self.0.cc_major >= 8 }   // 12-27: the kernel refuses older cards
 
     /// M1: tensor-core int8 GEMM for batched decode, any m; scratch >= m (k + k/8) bytes; y [m, n]. Not bit-identical
     /// to [`Context::q8_i8_gemv_mt`] (summation order).
@@ -2862,6 +3027,10 @@ impl Graph {
         self.ctx.check(unsafe { (self.ctx.api().graph_launch)(self.ctx.raw(), self.raw) })
     }
 }
+
+/// See [`Context::mark`].
+#[must_use]
+pub struct Mark(u64, u64);
 
 impl Drop for Graph {
     fn drop(&mut self) {

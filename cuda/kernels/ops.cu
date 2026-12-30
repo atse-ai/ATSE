@@ -817,6 +817,38 @@ __global__ void __launch_bounds__(1024) k_argmax_1x(const float* __restrict__ x,
     }
 }
 
+// 2026-12-24: a draft and how sure the drafter is: argmax (lowest index on ties) and its softmax probability. One
+// 1024-thread block per row, two passes (the second reads the row from L2).
+__global__ void __launch_bounds__(1024) k_draft_pick(const float* __restrict__ x, int* __restrict__ out, int cols) {
+    const float* row = x + (size_t)blockIdx.x * cols;
+    float bv = kNegInf;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < cols; i += 1024)
+        if (row[i] > bv) { bv = row[i]; bi = i; }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+        argmax_merge(bv, bi, ov, oi);
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    bv = sv[threadIdx.x & 31]; bi = si[threadIdx.x & 31];
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffff, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+        argmax_merge(bv, bi, ov, oi);
+    }
+    float s = 0.f;
+    for (int i = threadIdx.x; i < cols; i += 1024) s += expf(row[i] - bv);
+    s = block_sum(s);
+    if (threadIdx.x == 0) {
+        out[2 * blockIdx.x] = bi == 0x7fffffff ? 0 : bi;
+        reinterpret_cast<float*>(out)[2 * blockIdx.x + 1] = s > 0.f ? 1.f / s : 0.f;
+    }
+}
+
 bool small_decode_choice() {
     static const bool v = [] { const char* s = getenv("ATSE_DECODE_SMALL"); return s && s[0] == '1'; }();
     return v;
@@ -1312,6 +1344,13 @@ atse_cuda_status atse_cuda_argmax(atse_cuda_ctx* ctx, uint64_t x, uint64_t out, 
     else
         k_argmax<<<rows, kThreads, 0, ctx->stream>>>(dptr<float>(x), dptr<int>(out), cols);
     return launch_status("argmax");
+}
+
+atse_cuda_status atse_cuda_draft_pick(atse_cuda_ctx* ctx, uint64_t x, uint64_t out, int32_t rows, int32_t cols) {
+    ATSE_ENTER(ctx);
+    if (rows <= 0 || cols <= 0) { set_error("draft_pick: empty"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    k_draft_pick<<<rows, 1024, 0, ctx->stream>>>(dptr<float>(x), dptr<int>(out), cols);
+    return launch_status("draft_pick");
 }
 
 atse_cuda_status atse_cuda_lse_update(atse_cuda_ctx* ctx, uint64_t x, int32_t rows, int32_t cols, int32_t col0,

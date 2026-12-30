@@ -49,6 +49,34 @@ pub struct Hybrid {
     pub k_dim: usize,
     pub v_dim: usize,
     pub conv_kernel: usize,
+    /// The linear-attention output gate is a sigmoid (else SiLU).
+    pub sigmoid_gate: bool,
+}
+
+/// Hyper-connection models (2026-12-24, hyper.rs): several residual streams per token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HyperCfg {
+    pub streams: usize,
+    /// Rank of the learned input mixers.
+    pub rank: usize,
+    /// Full-attention layers select blocks of earlier tokens (index tensors present).
+    pub index: bool,
+    pub ngram: Option<NgramCfg>,
+}
+
+/// Hashed n-gram memory of one layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NgramCfg {
+    /// Layer (from 0) whose input it is added to.
+    pub layer: usize,
+    /// Width of all looked-up rows of a token together.
+    pub dim: usize,
+    /// Longest n-gram, hash heads per n-gram length, smallest table size per head, hash seed.
+    pub size: usize,
+    pub per: usize,
+    pub base: usize,
+    pub seed: u64,
+    pub eos: u32,
 }
 
 
@@ -67,6 +95,8 @@ pub struct ModelConfig {
     /// YaRN RoPE scaling from config.json (`rope_scaling` / `rope_parameters` with type "yarn"); the engine can also
     /// set one at load time ([`crate::EngineOptions::rope_yarn`]) to run past the trained context.
     pub rope_yarn: Option<Yarn>,
+    /// Most drafts per step whose states are kept for rollback; 0 = the default. The loader lowers it on a full card.
+    pub tok_snap: usize,
     /// `max_position_embeddings` (the trained context), when given.
     pub max_position: Option<usize>,
     pub tie_embeddings: bool,
@@ -76,6 +106,7 @@ pub struct ModelConfig {
     pub rot_dim: usize,
     /// Hybrid: linear-attention layout.
     pub hybrid: Option<Hybrid>,
+    pub hyper: Option<HyperCfg>,
     /// q / k / v projections have a bias (GLM-4.5).
     pub attn_bias: bool,
     /// Routed MoE MLP ([`Arch::Glm4Moe`]).
@@ -87,7 +118,8 @@ impl ModelConfig {
         let top: Value = serde_json::from_str(text).map_err(|e| RuntimeError::Unsupported(format!("config.json: {e}")))?;
         let mt = top.get("model_type").and_then(Value::as_str).unwrap_or("");
         if matches!(mt, "qwen3_5" | "qwen3_5_text"
-                      | "hybmoe1_0" | "hybmoe1_0_text" | "qwen3_5_moe" | "qwen3_5_moe_text") {
+                      | "hybmoe1_0" | "hybmoe1_0_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+                      | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text") {
             return Self::hybrid(&top);
         }
         let v = top;
@@ -153,6 +185,7 @@ impl ModelConfig {
             rms_eps: v.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
             rope_theta,
             rope_yarn,
+            tok_snap: 0,
             max_position,
             tie_embeddings: v.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             bos_token_id: v.get("bos_token_id").and_then(Value::as_u64).map(|x| x as u32),
@@ -167,6 +200,7 @@ impl ModelConfig {
                 ((hd as f64) * f) as usize
             },
             hybrid: None,
+            hyper: None,
             attn_bias,
             moe,
         })
@@ -228,6 +262,45 @@ impl ModelConfig {
         Ok(Some(m))
     }
 
+    /// The hyper-connection part of a hybrid config (`hc_count` present).
+    fn hyper(v: &Value) -> Result<Option<HyperCfg>> {
+        let get = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let Some(streams) = get("hc_count").filter(|&s| s > 0) else { return Ok(None) };
+        let bad = |m: String| RuntimeError::Unsupported(format!("hyper-connection model: {m}"));
+        let hidden = get("hidden_size").unwrap_or(0);
+        let index = get("indexer_n_heads").is_some();
+        if index {
+            let want = [("indexer_n_heads", 4), ("indexer_kv_heads", 1), ("indexer_head_dim", 128), ("indexer_budget", 2048),
+                        ("indexer_compress_ratio", 4)];
+            if let Some((k, w)) = want.iter().find(|(k, w)| get(k) != Some(*w)) {
+                return Err(bad(format!("{k} = {:?} ({w} is implemented)", get(k))));
+            }
+        }
+        let layers: Vec<usize> = v.get("ple_layer_ids").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()).unwrap_or_default();
+        let ngram = match layers.as_slice() {
+            [] => None,
+            [l] if *l >= 1 => {
+                let size = get("ngram_size").unwrap_or(3);
+                if get("ple_conv_kernel_size").unwrap_or(4) != 4 || size != 3 {
+                    return Err(bad("n-gram memory: only trigrams with a conv kernel of 4 are implemented".into()));
+                }
+                let eos = v.get("eos_token_id").and_then(|e| e.as_u64().or_else(|| e.get(0).and_then(Value::as_u64)));
+                Some(NgramCfg {
+                    layer: l - 1,
+                    dim: get("ple_embed_dim").unwrap_or(hidden),
+                    size,
+                    per: get("heads_per_ngram").unwrap_or(8),
+                    base: get("ngram_vocab_size_base").unwrap_or(20_000_000),
+                    seed: v.get("seed").and_then(Value::as_u64).unwrap_or(1234),
+                    eos: eos.ok_or_else(|| bad("n-gram memory without eos_token_id".into()))? as u32,
+                })
+            }
+            _ => return Err(bad(format!("n-gram memory in layers {layers:?} (one layer is implemented)"))),
+        };
+        Ok(Some(HyperCfg { streams, rank: get("hc_lowrank").unwrap_or(320), index, ngram }))
+    }
+
     /// Hybrid text model (the multimodal wrapper's `text_config`, or a text-only config).
     fn hybrid(top: &Value) -> Result<ModelConfig> {
         let v = top.get("text_config").unwrap_or(top);
@@ -248,14 +321,14 @@ impl ModelConfig {
             return Err(RuntimeError::Unsupported("hybrid: attn_output_gate = false is not implemented".into()));
         }
         if let Some(g) = v.get("output_gate_type").and_then(Value::as_str) {
-            if g != "swish" {
+            if g != "swish" && g != "silu" && g != "sigmoid" {
                 return Err(RuntimeError::Unsupported(format!("hybrid: output_gate_type '{g}'")));
             }
         }
         let rot_dim = ((head_dim as f64) * rf("partial_rotary_factor").unwrap_or(1.0)) as usize;
         let interval = get("full_attention_interval").unwrap_or(4);
         let full: Vec<bool> = match v.get("layer_types").and_then(Value::as_array) {
-            Some(a) => a.iter().map(|t| t.as_str() == Some("full_attention")).collect(),
+            Some(a) => a.iter().map(|t| t.as_str() == Some("full_attention") || t.as_str() == Some("qwen_sparse_attention")).collect(),
             None => (0..layers).map(|i| (i + 1) % interval == 0).collect(),
         };
         if full.len() != layers {
@@ -268,6 +341,7 @@ impl ModelConfig {
             k_dim: req("linear_key_head_dim")?,
             v_dim: req("linear_value_head_dim")?,
             conv_kernel: get("linear_conv_kernel_dim").unwrap_or(4),
+            sigmoid_gate: v.get("output_gate_type").and_then(Value::as_str) == Some("sigmoid"),
         };
         let eos = |x: &Value| match x {
             Value::Number(n) => n.as_u64().map(|x| vec![x as u32]).unwrap_or_default(),
@@ -292,6 +366,7 @@ impl ModelConfig {
             rms_eps: v.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
             rope_theta: rf("rope_theta").unwrap_or(10_000_000.0) as f32,
             rope_yarn: None,
+            tok_snap: 0,
             max_position: get("max_position_embeddings"),
             tie_embeddings: top.get("tie_word_embeddings").or_else(|| v.get("tie_word_embeddings"))
                 .and_then(Value::as_bool).unwrap_or(false),
@@ -299,6 +374,7 @@ impl ModelConfig {
             eos_token_ids: v.get("eos_token_id").or_else(|| top.get("eos_token_id")).map(eos).unwrap_or_default(),
             rot_dim,
             hybrid: Some(hy),
+            hyper: Self::hyper(v)?,
             attn_bias: false,
             moe,
         })

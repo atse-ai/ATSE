@@ -27,8 +27,9 @@ it was stored in and executes it in that form, so what is on disk is what is in 
 
 ## Quick start
 
-Install (no cloning, no admin rights). Windows and Linux use the CUDA engine (NVIDIA GPU, driver 580 or newer);
-macOS (Apple Silicon) uses the CPU engine:
+Install (no cloning, no admin rights). NVIDIA cards from GTX 16 / RTX 20 on use the CUDA engine (driver 580 or
+newer). AMD, Intel, Apple and older NVIDIA graphics use the portable engine: one user at a time, no mixture-of-experts
+models yet:
 
 ```
 # Windows (PowerShell)
@@ -103,7 +104,8 @@ and the default models folder) override the settings.
   - YaRN context extension;
   - speculative decoding;
   - several chat sequences batched together.
-- **Model families:** Llama, Mistral, Qwen3, and hybrid linear-attention models (Gated DeltaNet + gated attention).
+- **Model families:** Llama, Mistral, Qwen3, hybrid linear-attention models (Gated DeltaNet + gated attention, such as Qwen3.6)
+  and Qwen4 (experts split between GPU and RAM, its word table read from the SSD).
 - **Memory is checked before loading:** a model either fits in GPU memory or loading stops with a clear message,
   instead of silently spilling to system RAM.
 - **Portable engine (`portable/`):** the same files on AMD, Intel, NVIDIA and Apple GPUs through wgpu (Vulkan, DX12,

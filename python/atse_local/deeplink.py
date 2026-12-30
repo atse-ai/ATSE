@@ -1,8 +1,8 @@
 """`atse://` links (12-18): a web page (a Hugging Face model page's "Use this model" button, a model card) opens the
 ATSE app on a model.
 
-  atse://open?model=atse-ai/qwen3.6-35b-a3b-atse[&file=quality]      also atse://pull?... (same meaning)
-  atse://open?model=qwen3.6-35b-a3b:quality                           a catalog name works too
+  atse://open?model=atse-ai/qwen3.6-35b-a3b-atse[&file=summa]      also atse://pull?... (same meaning)
+  atse://open?model=qwen3.6-35b-a3b:summa                             a catalog name works too
 
 A link only *proposes*: the app shows what it would download (repo, file, size) and waits for the user to say yes;
 nothing is downloaded or run by the link itself. The model reference is checked as strictly as on the command line

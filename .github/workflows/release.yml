@@ -52,6 +52,11 @@ jobs:
         run: |
           python scripts/build_launcher.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Any-GPU engine (AMD, Intel, older NVIDIA cards; into the package)
+        shell: pwsh
+        run: |
+          python scripts/build_anygpu.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Wheel
         shell: pwsh
         run: |
@@ -67,6 +72,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cd $env:RUNNER_TEMP
           python -c "import atse, os; print(atse.__version__, os.environ['ATSE_CUDA_LIB'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import os; from atse import anygpu; p = anygpu.find(); assert p and os.path.join('atse', 'lib') in p, p; print(p, anygpu.devices())"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           atse --help | Out-Null
           atse doctor
@@ -105,6 +112,10 @@ jobs:
           # the container has no python: uv brings one (12-21: v0.1.6's first build stopped here)
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
           uv run -q --no-project -p 3.12 python scripts/build_launcher.py
+      - name: Any-GPU engine (AMD, Intel, older NVIDIA cards; into the package)
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          uv run -q --no-project -p 3.12 python scripts/build_anygpu.py
       - name: Wheel
         run: |
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -117,6 +128,7 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           uv pip install -q -p /tmp/v "$(ls dist/*.whl)[local,cuda]"
           cd /tmp && /tmp/v/bin/python -c "import atse, os; print(atse.__version__, os.environ['ATSE_CUDA_LIB'])"
+          /tmp/v/bin/python -c "import os; from atse import anygpu; p = anygpu.find(); assert p and os.path.join('atse', 'lib') in p, p; print(p, anygpu.devices())"
           /tmp/v/bin/atse --help > /dev/null
           /tmp/v/bin/atse desktop status | grep -q "launcher: /"     # the launcher is in the wheel
       - uses: actions/upload-artifact@v4
@@ -125,7 +137,7 @@ jobs:
           path: dist/*.whl
 
   macos:
-    # Apple Silicon: no NVIDIA GPUs, so no CUDA engine; the wheel carries the CPU engine. macos-latest (arm64), as in
+    # Apple Silicon: no NVIDIA GPUs, so no CUDA engine; the wheel carries the any-GPU engine (Metal) and the CPU engine. macos-latest (arm64), as in
     # ci.yml: the v0.1.4 release asked for macos-14, got no runner (image retired) and GitHub cancelled the job, so
     # nothing was published
     runs-on: macos-latest
@@ -143,6 +155,8 @@ jobs:
           python-version: "3.12"
       - name: Desktop launcher (atse-app, into the package; ATSE.app is made from it by `atse desktop install`)
         run: python scripts/build_launcher.py
+      - name: Any-GPU engine (Metal; into the package)
+        run: python scripts/build_anygpu.py
       - name: Wheel
         run: |
           pip install "maturin>=1.7,<2"
@@ -152,6 +166,7 @@ jobs:
           pip install "$(ls dist/*.whl)[local]"
           cd "$RUNNER_TEMP"
           python -c "import atse; print(atse.__version__)"
+          python -c "import os; from atse import anygpu; p = anygpu.find(); assert p and os.path.join('atse', 'lib') in p, p; print(p, anygpu.devices())"
           atse --help > /dev/null
           atse doctor
       - uses: actions/upload-artifact@v4
@@ -180,5 +195,6 @@ jobs:
             Windows (PowerShell): `irm https://raw.githubusercontent.com/atse-ai/ATSE/main/install.ps1 | iex`
             Linux and macOS (Apple Silicon): `curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh`
 
-            Then open a new terminal and type `atse`. The CUDA engine (Windows, Linux) needs an NVIDIA driver 580 or
-            newer; on macOS models run on the CPU engine.
+            Then open a new terminal and type `atse`. NVIDIA cards from GTX 16 / RTX 20 on use the CUDA engine (driver 580
+            or newer). AMD, Intel, Apple and older NVIDIA graphics use the any-GPU engine (Vulkan, DX12, Metal): one user
+            at a time, no mixture-of-experts models yet.

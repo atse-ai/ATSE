@@ -17,7 +17,10 @@
 mod config;
 mod engine;
 mod moe_cpu;
+mod pictures;
+mod row_file;
 mod serve;
+pub mod vision;
 
 pub use config::{Arch, Hybrid, ModelConfig, Yarn};
 pub use engine::{dry_penalties, nra_device_fields, sample_nucleus, AntiLoop, ContinueStats, Drafter, EcsqExec, Engine, EngineDrafter, EngineOptions, GenerateStats, mtp_time_report, MtpDrafter, NgramDrafter, ProfileReport, Sampling, SeqState, SpecStats, ThinkBudget, TokenConstraint, BatchSampler, KV_PAGE, MAX_BATCH};

@@ -130,6 +130,22 @@ def _slug(s: str) -> str:
     return s[:64] or "model"
 
 
+# files that belong to a model file next to them (not models themselves): the picture network, the n-gram table
+COMPANIONS = ("-vision.atse", ".ngram.atse")
+
+
+def companions(path: str, files: dict[str, dict]) -> list[dict]:
+    """What to download with the model file `path`: its own companion (same name), else the only one in its folder."""
+    out = []
+    d, stem = os.path.dirname(path), path[: -len(".atse")]
+    for end in COMPANIONS:
+        there = [p for p in files if p.lower().endswith(end) and os.path.dirname(p) == d]
+        p = stem + end if stem + end in there else there[0] if len(there) == 1 else None
+        if p:
+            out.append({"file": p, "as": "model" + end, "bytes": files[p]["bytes"], "sha256": files[p]["sha256"]})
+    return out
+
+
 def quants_from_files(repo: str, files: dict[str, dict]) -> dict[str, dict]:
     """{quant: catalog-style entry} for the .atse files of a repo (top-level and in folders). A sharded set is one
     entry with "shards" (the shard files) and "file" = its index. Quant names drop the repo's own name from the file
@@ -139,7 +155,7 @@ def quants_from_files(repo: str, files: dict[str, dict]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     groups: dict[tuple[str, str], list[str]] = {}
     for p in sorted(files):
-        if not p.lower().endswith(".atse"):
+        if not p.lower().endswith(".atse") or p.lower().endswith(COMPANIONS):
             continue
         d, name = os.path.dirname(p), os.path.basename(p)
         m = SHARD.match(name)
@@ -160,6 +176,9 @@ def quants_from_files(repo: str, files: dict[str, dict]) -> dict[str, dict]:
             if rp in files:
                 e["route"] = {"file": rp, "bytes": files[rp]["bytes"], "sha256": files[rp]["sha256"]}
                 break
+        extra = companions(p, files)
+        if extra:
+            e["with"] = extra
         out[q] = e
     for (d, prefix), shards in groups.items():
         # the index of shards <prefix>-000NN-of-000MM.atse is <prefix>.atse.index.json (model.atse.index.json for
@@ -202,6 +221,9 @@ def _manifest(repo: str, rev: str, files: dict[str, dict], token: str | None) ->
                 raise SystemExit(f"{repo}/{MANIFEST}: {q}'s route file is not in the repo")
             e["route"] = {**r, "bytes": r.get("bytes") or files[r["file"]]["bytes"],
                           "sha256": r.get("sha256") or files[r["file"]]["sha256"]}
+        extra = companions(f, files) if f.lower().endswith(".atse") else []
+        if extra:
+            e["with"] = extra
         quants[str(q).lower()] = e
     return {"title": str(m.get("title") or repo), "license": m.get("license"), "quants": quants}
 
@@ -241,7 +263,7 @@ def pick(m: dict, vram_free: int | None, ram_free: int | None) -> tuple[str, boo
 
 def describe(m: dict) -> str:
     """One line per file, for messages."""
-    return "\n".join(f"  {q:24s} {K.size_mib(e) / 1024:7.1f} GB  {e['file']}" for q, e in m["quants"].items())
+    return "\n".join(f"  {q:24s} {K.size_mib(e) / 1024:7.1f} GB  {e['file']}{'  ' + e['label'] if e.get('label') else ''}" for q, e in m["quants"].items())
 
 
 def installed_for(repo: str, quant: str | None) -> list[dict]:

@@ -33,6 +33,7 @@ COMMANDS = {
     "folders": "where models go, and the free space there",
     "move-models": "<folder>  move your models to another folder (and use it from now on)",
     "doctor": "this PC's GPUs, RAM, CPU and engines",
+    "picture": "<file>  show the model a picture with your next message (/picture off: none)",
     "new": "start a new conversation",
     "undo": "remove the last exchange",
     "stats": "speed and memory of the last reply",
@@ -101,6 +102,7 @@ class Shell:
         self.server: subprocess.Popen | None = None
         self.last = None
         self._stop = threading.Event()
+        self.pics: list[str] = []            # shown with the next message (/picture)
 
     # ---- state ----
     def _state_path(self) -> str:
@@ -125,9 +127,11 @@ class Shell:
         lines = [bold(accent("ATSE")) + bold(" Local ") + dim(f"v{__version__}") + "   big models on your own PC", ""]
         gpus = r.get("gpus") or []
         for g in gpus:
-            lines.append(f"GPU {g['index']}  {g['name']}  " + dim(f"{gb(g['vram_mib'])} VRAM, {gb(g['free_mib'])} free"))
+            mem = ("shares the system RAM" if g.get("shared") else "memory size unknown" if not g["vram_mib"] else
+                   f"{gb(g['vram_mib'])} VRAM" + (f", {gb(g['free_mib'])} free" if g.get("engine") != "portable" else ""))
+            lines.append(f"GPU {g['index']}  {g['name']}  " + dim(mem))
         if not gpus:
-            lines.append(warn("no NVIDIA GPU found") + dim("  (AMD / Intel: the any-GPU engine)"))
+            lines.append(warn("no usable GPU found") + dim("  (is its driver installed?)"))
         ram, c = r.get("ram") or {}, r.get("cpu") or {}
         lines.append(f"RAM    {gb(ram.get('total_mib'))} " + dim(f"({gb(ram.get('free_mib'))} free)") +
                      f"   CPU  {c.get('logical_cpus') or '?'} threads")
@@ -169,7 +173,7 @@ class Shell:
             tag = mark[x["where"]]
             state = good("on this PC") if x["model"] in have else ("" if x["published"] else dim("coming soon"))
             star = accent(" ★ best for this PC") if i == 0 and x["where"] in ("gpu", "split") else ""
-            print(f"  {tag}  {bold(x['model'])}:{x['quant']}  {dim(gb(x['size_mib']) if x['size_mib'] else '')}  "
+            print(f"  {tag}  {bold(x['model'])}:{x['quant']}{dim('  ' + x['label']) if x.get('label') else ''}  {dim(gb(x['size_mib']) if x['size_mib'] else '')}  "
                   f"{state}{star}")
             if x["desc"]:
                 print(dim(f"       {x['desc']}"))
@@ -194,8 +198,8 @@ class Shell:
         if self.chat is not None and self.plan is not None:
             # the open model's own memory counts as free (it is what the settings decide about)
             p = self.plan
-            rep = {**rep, "gpus": [{**g, "free_mib": g["free_mib"] + p["gpu_mib"] + p["kv_mib"] + P.RESERVE_MIB // 2}
-                                   if g["index"] == p["device"] else g for g in rep.get("gpus") or []],
+            rep = {**rep, "gpus": [{**g, "free_mib": (g["free_mib"] or 0) + p["gpu_mib"] + p["kv_mib"] + P.RESERVE_MIB // 2}
+                                   if g["index"] == p["device"] and g.get("engine") != "portable" else g for g in rep.get("gpus") or []],
                    "ram": {**rep.get("ram", {}), "free_mib": (rep.get("ram", {}).get("free_mib") or 0) + p["ram_mib"]}}
         # multi-GPU (2026-12-16): the GPUs and mode the user set (/set gpus, /set gpu-mode), else automatic
         try:
@@ -226,6 +230,8 @@ class Shell:
         t0 = time.time()
         th = self.over.get("thinking")
         opts = {"embedding_on_host": True} if p.get("host_embed") else {}
+        if P.engine_of(p) == "portable":
+            opts["backend"] = "portable"
         if p.get("peer") is not None:
             opts["peer_device"] = p["peer"]
             print(dim(p["gpu_why"]))
@@ -363,7 +369,8 @@ class Shell:
         self._stop.clear()
         old = signal.signal(signal.SIGINT, lambda *_: self._stop.set())
         try:
-            r = self.chat.send(text, on_text=on_text, should_stop=self._stop.is_set)
+            r = self.chat.send(text, on_text=on_text, should_stop=self._stop.is_set, **({"pictures": self.pics} if self.pics else {}))
+            self.pics = []
         finally:
             signal.signal(signal.SIGINT, old)
         print("\x1b[0m" if _COLOR else "")
@@ -372,6 +379,20 @@ class Shell:
         tail = " (stopped)" if self._stop.is_set() else ""
         print(dim(f"  {st['generated_tokens']} tokens, {st['decode_tokens_per_s']:.0f} tok/s, first word "
                   f"{st['time_to_first_token_s'] * 1000:.0f} ms{tail}"))
+
+    def picture(self, path: str) -> None:
+        if path == "off":
+            self.pics = []
+            print(dim("no pictures with the next message"))
+            return
+        path = os.path.expanduser(path)
+        if self.chat is not None and not getattr(self.chat, "pictures", False):
+            print(bad("the open model reads text only"))
+        elif not os.path.isfile(path):
+            print(bad(f"no such file: {path}"))
+        else:
+            self.pics.append(path)
+            print(dim(f"{os.path.basename(path)} goes with your next message"))
 
     def stats(self) -> None:
         if self.last is None:
@@ -401,7 +422,7 @@ class Shell:
             print(bad("does not fit: ") + "; ".join(p["notes"]))
             return
         cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", ref.split(":")[0],
-               "--port", str(port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
+               "--port", str(port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0), "--engine", P.engine_of(p)]
         if p["users"] > 1:
             cmd += ["--parallel", str(p["users"])]
         if p.get("host_embed"):
@@ -446,6 +467,8 @@ class Shell:
                 self.setup()
             elif cmd == "set":
                 self.set(arg)
+            elif cmd == "picture" and arg:
+                self.picture(arg.strip('"'))
             elif cmd in ("new", "clear"):
                 if self.chat is not None:
                     self.chat.reset(system=self.over.get("system"))

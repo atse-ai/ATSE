@@ -82,7 +82,7 @@ def test_catalog_pick_by_vram_and_ram():
     cat = K.load()
     q = next(x for x in cat["models"] if x["name"] == "qwen3.6-35b-a3b")
     # 0.1.4: only the Quality file is published (balanced / small were never built for release)
-    assert q.get("published") and list(q["quants"]) == ["quality"] and q["quants"]["quality"]["split"]
+    assert q.get("published") and list(q["quants"]) == ["summa"] and q["quants"]["summa"]["split"]
 
 
 def test_nvidia_smi_parse_and_device():
@@ -357,7 +357,7 @@ def test_plan_recommend_orders_best_first():
     order = {"gpu": 0, "split": 1, "none": 2, "unknown": 3}   # 0.1.3: unknown size last
     assert [order[r["where"]] for r in recs] == sorted(order[r["where"]] for r in recs)
     big = next(r for r in recs if r["model"] == "qwen3.6-35b-a3b")
-    assert big["quant"] == "quality" and big["where"] == "split"     # 16 GB GPU: split across VRAM + RAM
+    assert big["quant"] == "summa" and big["where"] == "split"     # 16 GB GPU: split across VRAM + RAM
 
 
 def test_atse_no_args_opens_shell(monkeypatch):
@@ -374,6 +374,20 @@ def test_version_tuple_and_min_atse():
     assert K.version_tuple("0.1.10") > K.version_tuple("0.1.9")
     m, _, e = K.find(K.load(), "qwen3.6-35b-a3b", "quality")
     assert e.get("min_atse") and K.version_tuple(e["min_atse"]) >= (0, 1, 4)    # 5-bit experts need 0.1.4
+
+
+def test_earlier_file_name_still_found_and_not_downloaded_again(tmp_path, monkeypatch):
+    import io
+    from atse_local import catalog as K
+    from atse_local import pull, store
+    assert K.find(K.load(), "qwen3.6-35b-a3b", "quality")[1] == "summa"
+    monkeypatch.setenv("ATSE_MODELS_DIR", str(tmp_path))
+    (tmp_path / "m" / "quality").mkdir(parents=True)
+    (tmp_path / "m" / "quality" / "model.atse").write_bytes(b"1234")
+    pull.reuse("m", "summa", {"was": ["quality"], "bytes": 5}, io.StringIO())      # another file: left alone
+    assert not (tmp_path / "m" / "summa").exists()
+    pull.reuse("m", "summa", {"was": ["quality"], "bytes": 4}, io.StringIO())
+    assert (tmp_path / "m" / "summa" / "model.atse").read_bytes() == b"1234" and not (tmp_path / "m" / "quality").exists()
 
 
 def test_ram_parsers_any_os():
@@ -426,3 +440,62 @@ def test_installed_tokenizers_has_what_the_server_calls():
     t = tk.Tokenizer.from_str(t.to_str())
     assert t.encode("a a", add_special_tokens=False).ids == [0, 0]
     assert t.token_to_id("<e>") == 1 and t.token_to_id("nope") is None and t.decode([0]) == "a"
+
+
+# ---- 12-24: the any-GPU engine (AMD, Intel, Apple, older NVIDIA)
+def _adapters():
+    return [{"index": 0, "name": "AMD Radeon RX 7800 XT", "backend": "Vulkan", "kind": "DiscreteGpu", "driver": ""},
+            {"index": 1, "name": "AMD Radeon(TM) Graphics", "backend": "Vulkan", "kind": "IntegratedGpu", "driver": ""},
+            {"index": 2, "name": "AMD Radeon RX 7800 XT", "backend": "Dx12", "kind": "DiscreteGpu", "driver": ""},
+            {"index": 3, "name": "Microsoft Basic Render Driver", "backend": "Dx12", "kind": "Cpu", "driver": ""}]
+
+
+def _portable_rep(adapters=None, vram=None):
+    ram = {"total_mib": 32768, "free_mib": 20000}
+    g = hw.portable_gpus(ram, _adapters() if adapters is None else adapters,
+                         {"AMD Radeon RX 7800 XT": 16384} if vram is None else vram)
+    return {"gpus": g, "ram": ram, "cpu": {}, "backends": {"cuda": False, "portable": True, "cpu": True}}
+
+
+def test_portable_gpus():
+    g = _portable_rep()["gpus"]
+    assert [x["index"] for x in g] == [0, 1]                  # not the second API of the same card, nor software drawing
+    assert (g[0]["vendor"], g[0]["vram_mib"], g[0]["free_mib"], g[0]["shared"]) == ("amd", 16384, 15360, False)
+    assert g[1]["shared"] and g[1]["free_mib"] == 10000
+    two = [_adapters()[0], {**_adapters()[0], "index": 1}]
+    assert len(_portable_rep(two)["gpus"]) == 2               # two equal cards are two cards
+    assert not hw.cuda_ok({"compute_cap": "6.1"}) and hw.cuda_ok({"compute_cap": "7.5"}) and hw.cuda_ok({"compute_cap": "[N/A]"})
+
+
+def test_portable_plan():
+    from atse_local import plan as P
+    rep = _portable_rep()
+    p = P.fit(DENSE, rep)
+    assert (p["backend"], p["device"], p["placement"], p["context"], p["kv"]) == ("portable", 0, "gpu", 8192, "16-bit")
+    assert P.engine_of(p) == "portable" and p["users"] == 1 and p["fits"] and not p["mtp"]
+    assert P.fit_gpus(DENSE, rep, purpose="serve")["users"] == 1
+    assert cli.best_device(rep)[:2] == ("portable", 0)
+    no = P.fit(MOE, rep)
+    assert not no["fits"] and "NVIDIA" in no["notes"][0]
+    assert not P.fit(DENSE, rep, device=1, context=40960)["fits"]             # 10 GB of shared RAM
+    unknown = P.fit(DENSE, _portable_rep(vram={}))                            # size not reported: try, and say so
+    assert unknown["fits"] and any("not known" in n for n in unknown["notes"])
+    none = P.fit(DENSE, _portable_rep([]))
+    assert not none["fits"] and "driver" in none["notes"][0]
+    cat = {"models": [{"name": "m", "title": "m", "tags": ["moe"], "quants": {"b4": {"bytes": 1 << 30}}},
+                      {"name": "d", "title": "d", "tags": [], "quants": {"b4": {"bytes": 1 << 30}}}]}
+    assert {r["model"]: r["where"] for r in P.recommend(cat, rep)} == {"d": "gpu", "m": "none"}
+
+
+def test_report_picks_the_engine(monkeypatch):
+    nv = [{"index": 0, "name": "GeForce GTX 1080", "vram_mib": 8192, "free_mib": 8000, "compute_cap": "6.1"}]
+    monkeypatch.delenv("ATSE_BACKEND", raising=False)
+    monkeypatch.setattr(hw, "nvidia_gpus", lambda: nv)
+    monkeypatch.setattr(hw, "backends", lambda: {"cuda": True, "portable": True, "cpu": True})
+    monkeypatch.setattr(hw, "portable_gpus", lambda ram: [{"index": 0, "name": "GeForce GTX 1080", "engine": "portable"}])
+    r = hw.report()
+    assert r["gpus"][0].get("engine") == "portable" and not r["backends"]["cuda"]      # too old for the CUDA engine
+    nv[0]["compute_cap"] = "8.6"
+    assert "engine" not in hw.report()["gpus"][0]
+    monkeypatch.setenv("ATSE_BACKEND", "portable")
+    assert hw.report()["gpus"][0]["engine"] == "portable"

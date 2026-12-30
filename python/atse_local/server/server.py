@@ -1,12 +1,13 @@
 """ATSE Local model server (`atse-local serve`): one .atse model on the native ATSE CUDA engine, behind an
 OpenAI-compatible /v1 API (the subset llama-server offers), so editors, agents and chat apps can use it.
 
-Routes: POST /v1/chat/completions (SSE streaming and not), GET /v1/models, GET /health, GET /props, POST /tokenize,
+Routes: POST /v1/chat/completions (SSE streaming and not; tools, n), POST /v1/responses (nothing is stored), POST /v1/completions, GET /v1/models, GET /health, GET /props, POST /tokenize,
 POST /detokenize, GET /notice (the model's embedded NOTICE and LICENSE). While the model loads every route answers
 503 "Loading model" (as llama-server does); if loading fails, every route answers 500 with the engine's error.
 
 How it differs from llama-server, by design of the engine and these models:
-  * Text only. The vision encoder in the file is not loaded: a request with an image is refused (HTTP 400).
+  * Images (PNG, JPEG, WebP, GIF, BMP inside the request as data: URLs) are read when the model has its picture network,
+    in the file or in <model>-vision.atse next to it; web addresses are not fetched. No audio or video.
   * One request at a time by default. With --parallel N, up to N requests generate together (continuous batching:
     one batched decode step for every generating request; prompts are read in chunks between steps), each with its
     own KV cache and sampling; --prefix-cache keeps the states of chats and shared beginnings, so a chat's next turn
@@ -15,7 +16,7 @@ How it differs from llama-server, by design of the engine and these models:
   * One request at a time: the KV cache is reused when a prompt extends the previous sequence exactly. The linear-attention
     state of hybrid models cannot be rewound: for a chat's next turn after thinking they need --snapshots.
   * `stop` strings are applied to the answer text. `response_format` (json_object, with or without a schema, and
-    json_schema) is enforced while the answer is written, without drafts; `repeat_penalty`, `frequency_penalty` and DRY are ignored (presence_penalty is supported).
+    json_schema) is enforced while the answer is written, without drafts; `repeat_penalty`, `frequency_penalty` and DRY are ignored; `logprobs` and `logit_bias` are refused (presence_penalty is supported).
   * The engine refuses to load a model that does not fit the GPU instead of spilling into system RAM; that error is
     reported, never retried with offload.
 
@@ -27,6 +28,7 @@ import argparse
 import asyncio
 import collections
 import concurrent.futures
+import dataclasses
 import queue
 import json
 import logging
@@ -40,8 +42,12 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from protocol import (  # noqa: E402
-    OutputSplitter, RequestError, answer_schema, reuse_prefix, sampling_for, snapshot_cuts, stop_strings, text_messages, thinking_for,
+    answer_count, answer_schema, encode_long, OutputSplitter, place_pictures, refuse_unsupported,
+    RequestError, reuse_prefix, sampling_for, snapshot_cuts, splits_words, stop_strings, text_messages,
+    thinking_for,
 )
+import responses  # noqa: E402
+from tool_calls import CLOSE, OPEN, ToolSplitter, decode_with_marks, forced_call, forced_schema, request_tools, template_messages  # noqa: E402
 
 log = logging.getLogger("atse-server")
 MAX_PARALLEL = 8
@@ -61,6 +67,8 @@ class AtseBackend:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atse-engine")
         self.waiting = 0
         self.kv: List[int] = []          # the token sequence in the engine's cache (worker thread only)
+        self.told_frequency = False
+        self.tool_marks: Dict[int, str] = {}
         self.turn_open: Optional[int] = None   # <|im_start|> id when --snapshots is on (snapshot_cuts)
         self.seed = int(args.seed)
         self.loaded_at = 0.0
@@ -99,8 +107,13 @@ class AtseBackend:
             sys.path.insert(0, self.args.atse_python)
         import atse  # noqa: F401 - imported first so a missing package fails with a clear message
         from atse.chat import Chat, read_profile
-        from atse.runtime import Engine, cuda_devices
+        from atse.runtime import cuda_devices
         from tokenizers import Tokenizer
+        portable = self.args.engine == "portable"        # 12-24: AMD, Intel, Apple, older NVIDIA (atse.anygpu)
+        if portable:
+            from atse.anygpu import Engine
+        else:
+            from atse.runtime import Engine
 
         path = self.args.model
         if not os.path.isfile(path):
@@ -110,6 +123,10 @@ class AtseBackend:
         if "tokenizer.json" not in files:
             raise ValueError("the model file has no embedded tokenizer.json")
         self.tokenizer = Tokenizer.from_str(m.read_file("tokenizer.json").decode("utf-8"))
+        self.split_words = splits_words(self.tokenizer)
+        # some models (Qwen4) list the marks around a tool call as special tokens, which decoding leaves out
+        self.tool_marks = {i: t for t in (OPEN, CLOSE) for i in [self.tokenizer.token_to_id(t)]
+                           if i is not None and not self.tokenizer.decode([i], skip_special_tokens=True)}
         tcfg = json.loads(m.read_file("tokenizer_config.json")) if "tokenizer_config.json" in files else {}
         template_src = (m.read_file("chat_template.jinja").decode("utf-8") if "chat_template.jinja" in files
                         else tcfg.get("chat_template"))
@@ -135,6 +152,8 @@ class AtseBackend:
         block = max(1, min(64, (256 << 20) // (heads * (2 * self.ctx + 2 * hd) * 4)))
         free, cc = None, (0, 0)
         try:
+            if portable:
+                raise LookupError("the graphics APIs do not report free memory")
             free, cc = next((d["free_mem_bytes"], d["compute_capability"]) for d in cuda_devices()
                             if d["index"] == self.args.device)
         except Exception:  # noqa: BLE001 - the engine reports device problems itself
@@ -184,6 +203,9 @@ class AtseBackend:
         if info.get("moe_peer_device") is not None:
             log.info("multi-GPU overflow: GPU %s holds %s experts", info["moe_peer_device"], info.get("moe_peer_experts"))
 
+        self.pictures = bool(info.get("pictures"))
+        self.picture_pad = config.get("image_token_id")
+
         def single(s: str) -> Optional[int]:
             i = self.tokenizer.token_to_id(s)
             if i is not None:
@@ -220,9 +242,12 @@ class AtseBackend:
                   think_open=True) if self.think_supported else {}
         self.engine._e.continue_generate(0, warm, 8, 0.6, 20, 0.95, 0.0, 0.0, 0, self.stop_ids, **kw)
         if getattr(self, "lend", False) and hasattr(self.engine._e, "moe_loans"):
-            if self.mtp_single:          # the drafts' buffers exist before the rest of the VRAM is lent
-                self.engine._e.continue_generate(0, warm, 12, 0.0, 0, 1.0, 0.0, 0.0, 0, [], history=list(warm),
-                                                 speculative=min(self.args.mtp, 3), drafter="mtp")
+            # the buffers of drafts and of longer prompts exist before the rest of the VRAM is lent (12-28: a prompt long
+            # enough for the staged path, ATSE_WARM_LONG=1, off until tested; before, ~120 MiB came with the first real question, over the limit of a 6 GB card)
+            long_warm = (warm * (600 // len(warm) + 1))[:max(len(warm), min(600, self.ctx // 2))]
+            for p in ([warm, long_warm] if os.environ.get("ATSE_WARM_LONG", "0") == "1" else [warm]):
+                kd = dict(history=list(p), speculative=min(self.args.mtp, 3), drafter="mtp") if self.mtp_single else {}
+                self.engine._e.continue_generate(0, p, 12, 0.0, 0, 1.0, 0.0, 0.0, 0, [], **kd)
             n_ex, n_by = self.engine._e.moe_loans(True, True)
             if n_ex:
                 log.info("%d more experts (%.0f MiB) in the free VRAM, handed back when other programs need it",
@@ -291,10 +316,10 @@ class AtseBackend:
 
     # ---- text ----
     def encode(self, text: str) -> List[int]:
-        return self.tokenizer.encode(text, add_special_tokens=False).ids
+        return encode_long(self.tokenizer, text, self.split_words)
 
     def decode(self, ids: List[int]) -> str:
-        return self.tokenizer.decode(list(ids), skip_special_tokens=True)
+        return decode_with_marks(lambda x: self.tokenizer.decode(x, skip_special_tokens=True), ids, self.tool_marks)
 
     def render(self, messages: List[Dict[str, Any]], tools: Any, thinking: bool) -> str:
         import jinja2
@@ -312,12 +337,67 @@ class AtseBackend:
     # ---- one request ----
     def prepare(self, req: Dict[str, Any]) -> Dict[str, Any]:
         """Parses and tokenizes a request (raises RequestError for a bad one). Runs off the event loop."""
-        messages = text_messages(req.get("messages"))
+        try:
+            return self._prepare_text(req) if "messages" not in req and "prompt" in req else self._prepare_chat(req)
+        except RequestError:
+            raise
+        except (TypeError, ValueError, AttributeError, KeyError) as exc:      # a value of the wrong kind
+            raise RequestError(f"the request has a value of the wrong kind: {exc}") from exc
+
+    def _prepare_text(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """/v1/completions: the prompt goes on as it is, without the chat template."""
+        refuse_unsupported(req)
+        for key in ("suffix", "echo"):
+            if req.get(key):
+                raise RequestError(f"'{key}' is not supported by this server")
+        prompt = req["prompt"]
+        if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
+            prompt = prompt[0]
+        if isinstance(prompt, str) and prompt:
+            ids = self.encode(prompt)
+        elif isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
+            ids = list(prompt)
+            if not all(0 <= t < self.tokenizer.get_vocab_size() for t in ids):
+                raise RequestError("'prompt' has a token id outside the vocabulary")
+        else:
+            raise RequestError("'prompt' must be one text or one list of token ids")
+        room = self.ctx - len(ids)
+        if room < 1:
+            raise RequestError(f"request ({len(ids)} tokens) exceeds the available context size ({self.ctx} "
+                               f"tokens), try increasing it")
+        want = 16 if req.get("max_tokens") is None else int(req["max_tokens"])       # 16: OpenAI's default here
+        schema = self._schema(answer_schema(req))
+        self.seed += 1
+        return {"schema": schema, "ids": ids, "thinking": False, "opened": False, "budget": None,
+                "max_new": room if want == -1 else max(1, min(want, room)), "raw": True, "tools": [], "choice": "auto",
+                "sampling": sampling_for(req, False, self.profile, self.seed), "stops": stop_strings(req)}
+
+    def _schema(self, schema: Optional[str], what: str = "response_format") -> Optional[str]:
+        if schema is not None:
+            try:
+                self.engine.check_schema(schema)
+            except ValueError as exc:
+                raise RequestError(f"{what}: {exc}") from None
+        return schema
+
+    def _prepare_chat(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        refuse_unsupported(req)
+        if req.get("frequency_penalty") and not self.told_frequency:
+            self.told_frequency = True
+            log.warning("'frequency_penalty' has no effect in this server ('presence_penalty' has); said once")
+        files: Optional[List[bytes]] = [] if self.pictures else None
+        tools, choice = request_tools(req)
+        messages = template_messages(text_messages(req.get("messages"), files))
         thinking, budget = thinking_for(req, self.profile, self.args.reasoning_budget)
         if not self.think_supported:
             thinking, budget = False, None
-        prompt = self.render(messages, req.get("tools"), thinking)
+        prompt = self.render(messages, tools, thinking)
         ids = self.encode(prompt)
+        if files:
+            try:
+                ids = place_pictures(ids, self.picture_pad, [self.engine._e.add_picture(f)[0] for f in files])
+            except ValueError as exc:
+                raise RequestError(str(exc)) from None
         # The template opens <think> in the prompt when thinking is on (Qwen3.5); the output then starts inside it.
         opened = thinking and prompt.rstrip().endswith(self.think_start_text)
         reserve = len(self.force) if thinking else 0
@@ -328,14 +408,11 @@ class AtseBackend:
                                f"tokens), try increasing it")
         want = req.get("max_completion_tokens") or req.get("max_tokens")
         max_new = room if want in (None, -1) else max(1, min(int(want), room))
-        schema = answer_schema(req)
-        if schema is not None:
-            try:
-                self.engine.check_schema(schema)
-            except ValueError as exc:
-                raise RequestError(f"response_format: {exc}") from None
+        forced = forced_schema(tools, choice)
+        schema = self._schema(forced, "tools") if forced else self._schema(answer_schema(req))
         self.seed += 1
-        return {"schema": schema, "ids": ids, "thinking": thinking, "opened": opened, "budget": budget, "max_new": max_new,
+        return {"tools": tools, "choice": choice, "one_call": req.get("parallel_tool_calls") is False, "raw": False,
+                "schema": schema, "ids": ids, "thinking": thinking, "opened": opened, "budget": budget, "max_new": max_new,
                 "sampling": sampling_for(req, thinking, self.profile, self.seed), "stops": stop_strings(req)}
 
     def run(self, job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event) -> Dict[str, Any]:
@@ -358,11 +435,15 @@ class AtseBackend:
         # 32K on the split 35B (12-16 server runs): with MTP drafts + host embedding async 154-159
         # tok/s vs sync 102-111; without drafts async 32-34 vs sync 109-112 (the thread waking per token competes with
         # the 11 CPU-expert threads). So: async with drafts, sync without. ATSE_ASYNC_CB=1 / 0 forces one.
-        drafts = (bool(self.args.speculative) or self.mtp_single) and job["schema"] is None
+        # 12-29: answers with a schema draft too, same text as without (9B, Qwen4); ATSE_SCHEMA_DRAFTS=0 = off
+        plain = job["schema"] is not None and os.environ.get("ATSE_SCHEMA_DRAFTS", "1") != "1"
+        drafts = (bool(self.args.speculative) or self.mtp_single) and not plain
         if os.environ.get("ATSE_ASYNC_CB", "1" if drafts else "0") == "1":
             kw["async_callback"] = True
         if job["schema"] is not None:
             kw.update(schema=job["schema"], schema_after=self.think_end if job["opened"] else None)
+        if plain:
+            pass
         elif self.args.speculative:
             kw.update(speculative=self.args.speculative, history=list(ids), ngram_min=2)
         elif self.mtp_single:
@@ -635,7 +716,7 @@ def build_app(backend: AtseBackend):
     async def health():
         return {"status": "ok", "engine": "atse", "model": alias, "queue": backend.queued(),
                 "slots": backend.args.parallel, "active": backend.batch.active() if backend.batch else None,
-                "vram_fits": backend.fit}
+                "vram_fits": backend.fit, "vision": backend.pictures}
 
     @app.get("/v1/models")
     @app.get("/models")
@@ -643,7 +724,7 @@ def build_app(backend: AtseBackend):
         return {"object": "list", "data": [{
             "id": alias, "object": "model", "created": int(backend.loaded_at), "owned_by": "atse",
             "meta": {"engine": "atse", "file": os.path.basename(backend.args.model), "n_ctx": backend.ctx,
-                     "vision": False, **backend.engine_info},
+                     "vision": backend.pictures, **backend.engine_info},
         }]}
 
     @app.get("/props")
@@ -659,7 +740,7 @@ def build_app(backend: AtseBackend):
                         "drafts_per_round": (min(backend.args.mtp, 3) if backend.mtp_single else 1 if backend.mtp else 0),
                         **(dict(zip(("drafted", "accepted"), backend.engine.batch_spec()[2:]))
                            if backend.mtp and backend.batch is not None else {})},
-                "modalities": {"vision": False, "audio": False},
+                "modalities": {"vision": backend.pictures, "audio": False},
                 "default_generation_settings": {"n_ctx": backend.ctx}, "engine": "atse"}
 
     @app.get("/notice", response_class=PlainTextResponse)
@@ -678,31 +759,90 @@ def build_app(backend: AtseBackend):
         body = await request.json()
         return {"content": backend.tokenizer.decode(list(body.get("tokens") or []), skip_special_tokens=False)}
 
+    @app.get("/v1/models/{model_id:path}")
+    async def one_model(model_id: str):
+        entry = (await models())["data"][0]
+        if model_id != entry["id"]:
+            return JSONResponse(oai_error(f"the model '{model_id}' does not exist here (loaded: {entry['id']})", 404), status_code=404)
+        return entry
+
+    @app.post("/v1/embeddings")
+    async def embeddings():
+        return JSONResponse(oai_error("this server writes text; it does not make embeddings", 400), status_code=400)
+
+    @app.exception_handler(404)
+    async def no_such_address(request: Request, exc: Exception):
+        return JSONResponse(oai_error(f"no such address: {request.method} {request.url.path}", 404), status_code=404)
+
     @app.post("/v1/chat/completions")
     @app.post("/chat/completions")
     async def chat_completions(request: Request):
+        return await _answer(request, chat=True)
+
+    @app.post("/v1/responses")
+    async def responses_(request: Request):
+        try:
+            req = await request.json()
+            if not isinstance(req, dict):
+                raise RequestError("the body must be a JSON object")
+            chat_req = responses.chat_request(req)
+        except RequestError as exc:
+            return JSONResponse(oai_error(str(exc), 400), status_code=400)
+        except (TypeError, ValueError, AttributeError) as exc:
+            return JSONResponse(oai_error(f"the body has a value of the wrong kind: {exc}", 400), status_code=400)
+        jobs = await _jobs(chat_req)
+        if not isinstance(jobs, list):
+            return jobs
+        resp = responses.shell(req, alias)
+        if req.get("stream"):
+            return StreamingResponse(responses.events(resp, _stream(jobs, resp["id"], resp["created_at"], True, True)),
+                                     media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        done = await _complete(jobs, resp["id"], resp["created_at"], True)
+        return responses.from_chat(resp, done) if isinstance(done, dict) else done
+
+    @app.post("/v1/completions")
+    async def completions(request: Request):
+        return await _answer(request, chat=False)
+
+    async def _answer(request: Request, chat: bool):
         try:
             req = await request.json()
         except ValueError:
             return JSONResponse(oai_error("the body is not JSON", 400), status_code=400)
+        need = "messages" if chat else "prompt"
+        if not isinstance(req, dict) or need not in req or ("messages" in req) != chat:
+            return JSONResponse(oai_error(f"'{need}' is missing or belongs to the other address "
+                                          "(/v1/chat/completions: 'messages', /v1/completions: 'prompt')", 400), status_code=400)
+        jobs = await _jobs(req)
+        if not isinstance(jobs, list):
+            return jobs
+        cid = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        if req.get("stream"):
+            include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
+            return StreamingResponse(_stream(jobs, cid, created, include_usage, chat), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return await _complete(jobs, cid, created, chat)
+
+    async def _jobs(req: Dict[str, Any]) -> Any:
+        """The request's answers to generate, or the refusal to send back."""
         try:
+            n = answer_count(req)
             job = await asyncio.to_thread(backend.prepare, req)
         except RequestError as exc:
             return JSONResponse(oai_error(str(exc), 400), status_code=400)
         if backend.full():
             return JSONResponse(oai_error(f"{alias} is busy ({backend.queued()} requests waiting); try again shortly",
                                           503, "unavailable_error"), status_code=503)
-        cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
-        if req.get("stream"):
-            include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
-            return StreamingResponse(_stream(job, cid, created, include_usage), media_type="text/event-stream",
-                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-        return await _complete(job, cid, created)
+        # n answers: the same prompt with one seed each
+        return [job] + [{**job, "sampling": dataclasses.replace(job["sampling"], seed=job["sampling"].seed + 7919 * i)}
+                        for i in range(1, n)]
 
     def _splitter(job: Dict[str, Any], emit=None) -> OutputSplitter:
-        return OutputSplitter(decode=backend.decode, stop_ids=backend.stop_ids, think_start=backend.think_start,
-                              think_end=backend.think_end, in_think=job["opened"], stops=job["stops"], emit=emit)
+        raw = job["raw"]
+        return OutputSplitter(decode=backend.decode, stop_ids=backend.stop_ids, think_start=None if raw else backend.think_start,
+                              think_end=None if raw else backend.think_end, in_think=job["opened"], stops=job["stops"],
+                              emit=emit, keep_space=raw)
 
     async def _submit(job: Dict[str, Any], splitter: OutputSplitter, cancel: threading.Event):
         backend.waiting += 1
@@ -713,59 +853,126 @@ def build_app(backend: AtseBackend):
         fut.add_done_callback(lambda _f: setattr(backend, "waiting", backend.waiting - 1))
         return fut
 
-    async def _complete(job: Dict[str, Any], cid: str, created: int):
-        splitter = _splitter(job)
+    def _usage(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """The prompt counts once, the answers all count."""
+        first = results[0]["usage"]
+        made = sum(r["usage"]["completion_tokens"] for r in results)
+        return {**first, "completion_tokens": made, "total_tokens": first["prompt_tokens"] + made}
+
+    def _finish_reason(res: Dict[str, Any], calls: Any) -> str:
+        return "tool_calls" if calls and res["finish_reason"] == "stop" else res["finish_reason"]
+
+    async def _complete(jobs: List[Dict[str, Any]], cid: str, created: int, chat: bool):
         cancel = threading.Event()
+        splitters = [_splitter(j) for j in jobs]
+        futs = [await _submit(j, s, cancel) for j, s in zip(jobs, splitters)]
         try:
-            res = await (await _submit(job, splitter, cancel))
+            results = await asyncio.gather(*futs)
         except asyncio.CancelledError:
             cancel.set()
             raise
         except Exception as exc:  # noqa: BLE001
+            cancel.set()                 # the other answers of this request
+            await asyncio.gather(*futs, return_exceptions=True)
             log.exception("generation failed")
             return JSONResponse(oai_error(f"generation failed: {exc}", 500, "server_error"), status_code=500)
-        message: Dict[str, Any] = {"role": "assistant", "content": splitter.content}
-        if splitter.reasoning:
-            message["reasoning_content"] = splitter.reasoning
-        return {"id": cid, "object": "chat.completion", "created": created, "model": alias,
-                "choices": [{"index": 0, "message": message, "finish_reason": res["finish_reason"]}],
-                "usage": res["usage"], "timings": res["timings"]}
+        choices = []
+        for i, (job, splitter, res) in enumerate(zip(jobs, splitters, results)):
+            if not chat:
+                choices.append({"index": i, "text": splitter.content, "logprobs": None, "finish_reason": res["finish_reason"]})
+                continue
+            text, calls = splitter.content, []
+            if job["choice"] != "auto":
+                call = forced_call(text)
+                text, calls = ("", [call]) if call else (text, [])
+            elif job["tools"]:
+                ts = ToolSplitter(job["tools"], only_one=job["one_call"])
+                ts.push(text)
+                ts.finish(res["finish_reason"] == "length")
+                text, calls = ts.text, ts.calls
+            message: Dict[str, Any] = {"role": "assistant", "content": text if text or not calls else None}
+            if splitter.reasoning:
+                message["reasoning_content"] = splitter.reasoning
+            if calls:
+                message["tool_calls"] = calls
+            choices.append({"index": i, "message": message, "finish_reason": _finish_reason(res, calls)})
+        return {"id": cid, "object": "chat.completion" if chat else "text_completion", "created": created, "model": alias,
+                "choices": choices, "usage": _usage(results), "timings": results[0]["timings"]}
 
-    async def _stream(job: Dict[str, Any], cid: str, created: int, include_usage: bool) -> AsyncIterator[str]:
+    async def _stream(jobs: List[Dict[str, Any]], cid: str, created: int, include_usage: bool, chat: bool) -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
         q: "asyncio.Queue[tuple]" = asyncio.Queue()
         cancel = threading.Event()
 
-        def emit(kind: str, text: str) -> None:       # engine thread -> event loop
-            loop.call_soon_threadsafe(q.put_nowait, (kind, text))
-
-        def chunk(delta: Dict[str, Any], finish: Optional[str] = None, **extra: Any) -> str:
-            body = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": alias,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra}
+        def chunk(i: int, delta: Dict[str, Any], finish: Optional[str] = None, **extra: Any) -> str:
+            choice = ({"index": i, "delta": delta, "finish_reason": finish} if chat else
+                      {"index": i, "text": delta.get("content", ""), "logprobs": None, "finish_reason": finish})
+            body = {"id": cid, "object": "chat.completion.chunk" if chat else "text_completion", "created": created,
+                    "model": alias, "choices": [choice], **extra}
             return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
 
-        splitter = _splitter(job, emit)
-        fut = await _submit(job, splitter, cancel)
-        fut.add_done_callback(lambda _f: q.put_nowait(("done", "")))
+        def emitter(i: int):                          # engine thread -> event loop
+            return lambda kind, text: loop.call_soon_threadsafe(q.put_nowait, (i, kind, text))
+
+        ready: List[str] = []                         # what the tool splitters hand out, in order
+
+        def tool_splitter(i: int, job: Dict[str, Any]) -> Optional[ToolSplitter]:
+            if not job["tools"] or job["choice"] != "auto":
+                return None
+            return ToolSplitter(job["tools"], lambda t: ready.append(chunk(i, {"content": t})),
+                                lambda k, c: ready.append(chunk(i, {"tool_calls": [{"index": k, **c}]})), job["one_call"])
+
+        splitters = [_splitter(j, emitter(i)) for i, j in enumerate(jobs)]
+        tools = [tool_splitter(i, j) for i, j in enumerate(jobs)]
+        results: List[Any] = [None] * len(jobs)
+        futs: List[Any] = []
         try:
-            yield chunk({"role": "assistant", "content": None})
-            while True:
-                kind, text = await q.get()
-                if kind == "done":
-                    break
-                yield chunk({"reasoning_content": text} if kind == "reasoning" else {"content": text})
-            try:
-                res = fut.result()
-            except Cancelled:
-                return
-            except Exception as exc:  # noqa: BLE001 - llama-server reports failures as an in-stream error event
-                log.exception("generation failed")
-                yield f"data: {json.dumps(oai_error(f'generation failed: {exc}', 500, 'server_error'))}\n\n"
-                return
-            yield chunk({}, res["finish_reason"], timings=res["timings"])
+            for i, j in enumerate(jobs):
+                futs.append(await _submit(j, splitters[i], cancel))
+                futs[i].add_done_callback(lambda _f, i=i: q.put_nowait((i, "done", "")))
+            if chat:
+                for i in range(len(jobs)):
+                    yield chunk(i, {"role": "assistant", "content": None})
+            left = len(jobs)
+            while left:
+                i, kind, text = await q.get()
+                job, ts = jobs[i], tools[i]
+                if kind == "reasoning":
+                    yield chunk(i, {"reasoning_content": text})
+                    continue
+                if kind == "content":
+                    if ts is not None:
+                        ts.push(text)
+                        for part in ready:
+                            yield part
+                        ready.clear()
+                    elif job["choice"] == "auto":     # a forced call is one piece of JSON: it goes out whole at the end
+                        yield chunk(i, {"content": text})
+                    continue
+                left -= 1
+                try:
+                    res = results[i] = futs[i].result()
+                except (Cancelled, asyncio.CancelledError):
+                    return
+                except Exception as exc:  # noqa: BLE001 - llama-server reports failures as an in-stream error event
+                    log.exception("generation failed")
+                    yield f"data: {json.dumps(oai_error(f'generation failed: {exc}', 500, 'server_error'))}\n\n"
+                    return
+                calls: Any = None
+                if ts is not None:
+                    ts.finish(res["finish_reason"] == "length")
+                    for part in ready:
+                        yield part
+                    ready.clear()
+                    calls = ts.calls
+                elif job["choice"] != "auto":
+                    call = forced_call(splitters[i].content)
+                    calls = [call] if call else None
+                    yield chunk(i, {"tool_calls": [{"index": 0, **call}]} if call else {"content": splitters[i].content})
+                yield chunk(i, {}, _finish_reason(res, calls), timings=res["timings"])
             if include_usage:
-                last = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": alias,
-                        "choices": [], "usage": res["usage"], "timings": res["timings"]}
+                last = {"id": cid, "object": "chat.completion.chunk" if chat else "text_completion", "created": created,
+                        "model": alias, "choices": [], "usage": _usage(results), "timings": results[0]["timings"]}
                 yield f"data: {json.dumps(last)}\n\n"
             yield "data: [DONE]\n\n"
         finally:
@@ -786,7 +993,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--host-embed", action="store_true",
                     help="keep the token-embedding table in host RAM (saves ~1 GB of GPU memory on big-vocab models; "
                          "lookups are a host copy per step, measured within 1%% of decode speed)")
-    ap.add_argument("--device", type=int, default=0, help="CUDA device index")
+    ap.add_argument("--device", type=int, default=0, help="CUDA device index (--engine portable: `atse-anygpu devices`)")
+    ap.add_argument("--engine", choices=["cuda", "portable"], default="cuda",
+                    help="portable: the any-GPU engine (AMD, Intel, Apple, older NVIDIA cards)")
     ap.add_argument("--peer-device", type=int, default=None,
                     help="multi-GPU overflow: a second CUDA device that holds the MoE experts which would otherwise run "
                          "on the CPU (MoE files split between GPU and RAM; atse-local picks it with --gpu-mode auto)")
@@ -827,6 +1036,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("--mtp and --speculative: choose one")
     if args.reasoning_budget is not None and args.reasoning_budget < 0:
         args.reasoning_budget = None
+    if args.engine == "portable":
+        if args.parallel > 1:
+            ap.error("--engine portable runs one request at a time (no --parallel)")
+        args.mtp = args.speculative = 0
+        args.snapshots = args.snapshots or 4     # small there, and without them a chat's every turn is read from the start
     args.alias = args.alias or os.path.splitext(os.path.basename(args.model))[0]
     args.model = os.path.abspath(args.model)
     if args.snapshots > 0:

@@ -4,7 +4,10 @@ Kept apart from server.py (which needs the native engine and a GPU) so the backe
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -13,15 +16,55 @@ class RequestError(ValueError):
     """A request this server refuses (HTTP 400). The message is shown to the caller as is."""
 
 
-_IMAGE_PART_TYPES = {"image_url", "input_image", "image", "video", "video_url", "input_audio", "audio"}
+_PICTURE_PARTS = {"image_url", "input_image", "image"}
+_OTHER_PARTS = {"video", "video_url", "input_audio", "audio"}
+MAX_PICTURE_BYTES = 32 << 20
 
 
-def text_messages(messages: Any) -> List[Dict[str, Any]]:
-    """OpenAI chat messages -> the template's messages, text only.
+def picture_bytes(part: Dict[str, Any]) -> bytes:
+    """The file inside an image part: a data: URL or bare base64. Web addresses are not fetched (a request could make this
+    computer read pages of its own network)."""
+    src = part.get("image_url") or part.get("image") or part.get("url")
+    if isinstance(src, dict):
+        src = src.get("url")
+    if not isinstance(src, str) or not src:
+        raise RequestError("an image part needs 'image_url': {'url': 'data:image/...;base64,...'}")
+    if src[:5].lower() == "data:":
+        head, _, src = src.partition(",")
+        if not head.lower().endswith(";base64"):
+            raise RequestError("image data URLs must be base64")
+    elif "://" in src[:12]:
+        raise RequestError("images must be sent inside the request (data:image/...;base64,...): web addresses are not fetched")
+    if len(src) > MAX_PICTURE_BYTES * 4 // 3 + 4:
+        raise RequestError(f"image larger than {MAX_PICTURE_BYTES >> 20} MiB")
+    try:
+        return base64.b64decode("".join(src.split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise RequestError("image data is not valid base64") from None
 
-    Content-part lists are joined into one string. Image, audio and video parts are refused: the vision encoder in an
-    .atse file is not loaded by the engine, and silently dropping a picture would let the model answer about a picture
-    it never saw."""
+
+def place_pictures(ids: Sequence[int], pad: Optional[int], pictures: Sequence[Sequence[int]]) -> List[int]:
+    """The prompt with each picture's token ids in place of the one placeholder the chat template wrote for it."""
+    if not pictures:
+        return list(ids)
+    if sum(i == pad for i in ids) != len(pictures):
+        raise RequestError("the chat template did not write one place per image")
+    out: List[int] = []
+    nxt = iter(pictures)
+    for i in ids:
+        if i == pad:
+            out.extend(next(nxt))
+        else:
+            out.append(i)
+    return out
+
+
+def text_messages(messages: Any, pictures: Optional[List[bytes]] = None) -> List[Dict[str, Any]]:
+    """OpenAI chat messages -> the template's messages.
+
+    Content-part lists are joined into one string. Pictures are added to `pictures` in order and stay in the content as
+    image parts; without that list (a model without a picture network) they are refused, as are audio and video: silently
+    dropping one would let the model answer about something it never saw."""
     if not isinstance(messages, list) or not messages:
         raise RequestError("'messages' must be a non-empty list")
     out: List[Dict[str, Any]] = []
@@ -33,14 +76,20 @@ def text_messages(messages: Any) -> List[Dict[str, Any]]:
             parts = []
             for p in content:
                 kind = p.get("type") if isinstance(p, dict) else None
-                if kind in _IMAGE_PART_TYPES:
-                    raise RequestError("This model runs on the ATSE engine, which reads text only: images, audio and "
-                                       "video are not supported. Use the GGUF model for images.")
-                if kind in ("text", "input_text"):
-                    parts.append(str(p.get("text") or ""))
+                if kind in _OTHER_PARTS or (kind in _PICTURE_PARTS and pictures is None):
+                    raise RequestError("This model reads text only here: images need a model with a picture network, "
+                                       "audio and video are not supported.")
+                if kind in _PICTURE_PARTS:
+                    pictures.append(picture_bytes(p))
+                    parts.append({"type": "image"})
+                elif kind in ("text", "input_text"):
+                    parts.append({"type": "text", "text": str(p.get("text") or "")})
                 elif isinstance(p, str):
-                    parts.append(p)
-            content = "".join(parts)
+                    parts.append({"type": "text", "text": p})
+            if any(p["type"] == "image" for p in parts):
+                content = parts
+            else:
+                content = "".join(p["text"] for p in parts)
         elif content is None:
             content = ""
         elif not isinstance(content, str):
@@ -124,6 +173,23 @@ def stop_strings(req: Dict[str, Any]) -> List[str]:
     return [s for s in stop if s][:16]
 
 
+def refuse_unsupported(req: Dict[str, Any]) -> None:
+    """Options that change the answer and that this server does not have: refused, not silently left out."""
+    if req.get("logprobs") not in (None, False) or req.get("top_logprobs"):
+        raise RequestError("'logprobs' is not supported by this server")
+    if req.get("logit_bias"):
+        raise RequestError("'logit_bias' is not supported by this server")
+
+
+def answer_count(req: Dict[str, Any], most: int = 8) -> int:
+    n = req.get("n")
+    if n is None:
+        return 1
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= most:
+        raise RequestError(f"'n' must be a whole number from 1 to {most}")
+    return n
+
+
 def answer_schema(req: Dict[str, Any]) -> Optional[str]:
     """The JSON schema the answer must follow (JSON text), from `response_format`; None = free text. Takes OpenAI's forms
     and llama-server's {"type": "json_object", "schema": {...}}."""
@@ -183,6 +249,41 @@ def snapshot_cuts(ids: Sequence[int], keep: int, boundary: Optional[int], last: 
     return cuts[-last:]
 
 
+_CUT = re.compile(r"(?<=[A-Za-z]{2}) (?=[A-Za-z]{2})")
+
+
+def encode_long(tokenizer: Any, text: str, split: bool, part: int = 8192) -> List[int]:
+    """The tokens of `text`; a long one in parts side by side (12-29: 12,000 words 18 -> 5 ms). It is cut only at a space between two
+    letters: there these tokenizers start a new word anyway, so the tokens are those of the whole text (`split`: splits_words)."""
+    if not split or len(text) < 2 * part:
+        return tokenizer.encode(text, add_special_tokens=False).ids
+    cuts = [0]
+    while cuts[-1] + 2 * part < len(text):
+        m = _CUT.search(text, cuts[-1] + part)
+        if m is None:
+            break
+        cuts.append(m.start())
+    parts = [text[a:b] for a, b in zip(cuts, cuts[1:] + [len(text)])]
+    out: List[int] = []
+    for e in tokenizer.encode_batch(parts, add_special_tokens=False):
+        out += e.ids
+    return out
+
+
+def splits_words(tokenizer: Any) -> bool:
+    """Whether the tokenizer cuts its text into words first, each with the space before it, so that a long text may be read in
+    parts: a "Split" step before byte-level BPE, no step that treats a text's start as special, no added token with a space."""
+    try:
+        d = json.loads(tokenizer.to_str())
+        pre, norm = d.get("pre_tokenizer") or {}, d.get("normalizer") or {}
+        steps = pre.get("pretokenizers") or [pre]
+        return (steps[0].get("type") in ("Split", "ByteLevel") and not any(x.get("add_prefix_space") for x in steps)
+                and norm.get("type") in (None, "NFC") and (d.get("model") or {}).get("type") == "BPE"
+                and not any(" " in (t.get("content") or "") for t in d.get("added_tokens") or []))
+    except (ValueError, AttributeError, IndexError):
+        return False
+
+
 class IncrementalDecoder:
     """Token ids -> text pieces, never splitting a multi-byte character (vLLM's prefix/read offsets)."""
 
@@ -224,6 +325,7 @@ class OutputSplitter:
     in_think: bool
     stops: List[str] = field(default_factory=list)
     emit: Optional[Callable[[str, str], None]] = None   # (kind, text), kind = "reasoning" | "content"
+    keep_space: bool = False     # text completion: the answer continues the prompt, its first space belongs to it
     reasoning: str = ""
     content: str = ""
     stopped: bool = False        # a stop string matched: generation should end
@@ -243,7 +345,8 @@ class OutputSplitter:
 
     def _add(self, text: str) -> None:
         # Like llama-server: no leading blank lines in either part ("<think>\n", "</think>\n\n").
-        if (self._kind == "reasoning" and not self.reasoning) or (self._kind == "content" and not self.content):
+        if not self.keep_space and ((self._kind == "reasoning" and not self.reasoning)
+                                    or (self._kind == "content" and not self.content)):
             text = text.lstrip()
         if not text:
             return

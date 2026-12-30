@@ -157,7 +157,7 @@ class App:
 
         def free():                                    # no quant named: the best file this machine runs (VRAM + RAM)
             rep = hw.report()
-            gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"], reverse=True)
+            gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"] or 0, reverse=True)
             return (gpus[0]["free_mib"] if gpus else None), rep["ram"].get("free_mib")
         try:                                           # catalog name or (12-18) any Hub repo with ATSE files;
             name, quant, m, e, _ = pull.choose(ref, cat, free)   # too old an engine: said now, not after 20 GB
@@ -193,7 +193,7 @@ class App:
 
         def free():
             rep = hw.report()
-            gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"], reverse=True)
+            gpus = sorted(rep["gpus"], key=lambda g: g["free_mib"] or 0, reverse=True)
             return (gpus[0]["free_mib"] if gpus else None), rep["ram"].get("free_mib")
         try:
             name, quant, m, e, note = pull.choose(ref, K.load(self.catalog_source), free)
@@ -214,13 +214,14 @@ class App:
             self.served = None
             return {"running": False, "exited": code, "ref": s["ref"], "log": s.get("log"),
                     "last_lines": tail(s.get("log"))}
-        ready = False
+        ready = vision = False
         try:
             with _LOCAL.open(f"http://127.0.0.1:{s['port']}/health", timeout=2) as r:
                 ready = r.status == 200
-        except (urllib.error.URLError, OSError):
+                vision = bool(json.loads(r.read()).get("vision"))
+        except (urllib.error.URLError, OSError, ValueError):
             pass
-        return {"running": True, "ready": ready, "ref": s["ref"], "port": s["port"],
+        return {"running": True, "ready": ready, "vision": vision, "ref": s["ref"], "port": s["port"],
                 "url": f"http://127.0.0.1:{s['port']}/v1", "seconds": round(time.time() - s["started"])}
 
     def serve(self, ref: str, context: int = 0, command: list[str] | None = None, gpus: str | None = None,
@@ -240,7 +241,8 @@ class App:
                            gpus=gpus or None, mode=gpu_mode or None)
             notes = ([f"GPUs ({p['gpu_mode']}): {p['gpu_why']}"] if p.get("gpu_why") else []) + p["notes"]
             cmd = [sys.executable, "-m", "atse_local.server.server", "--model", path, "--alias", ref,
-                   "--port", str(self.serve_port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0)]
+                   "--port", str(self.serve_port), "--ctx", str(p["context"]), "--device", str(p["device"] or 0),
+                   "--engine", P.engine_of(p)]
             if p.get("host_embed"):
                 cmd.append("--host-embed")
             if p.get("peer") is not None:
@@ -300,7 +302,7 @@ def make_handler(app: App):
 
         def _body(self) -> dict:
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 1 << 22:
+            if n > (1 << 28 if self.path == "/api/chat" else 1 << 22):      # a chat carries its pictures
                 raise ValueError("request too large")
             return json.loads(self.rfile.read(n) or b"{}")
 

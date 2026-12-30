@@ -19,11 +19,15 @@ USAGE:
   atse-anygpu bench <model>                 prefill and decode speed
   atse-anygpu selftest <model>              check the GPU kernels against the CPU reference decoders
 
+  atse-anygpu worker <model>                engine process of ATSE Local (JSON lines on stdin / stdout)
+
 OPTIONS:
   --backend <auto|vulkan|dx12|metal|gl>   graphics API (default auto: Vulkan, then DX12 / Metal)
   --device <i>                             adapter index from `devices` (default 0)
   --ctx <n>                                context length / KV-cache positions (default 4096)
-  --chunk <n>                              prefill tokens per submission (default 256)
+  --chunk <n>                              prefill tokens per submission, at most (default 256; less on slow GPUs)
+  --snapshots <n>                          state snapshots kept for chat reuse, hybrid models (worker; default 0)
+  --json                                   `devices` as JSON
   -p, --prompt <text>                      prompt (run)
   --raw                                    no chat template (run)
   --print-ids                              print prompt and output token ids as JSON (run; no stop tokens)
@@ -50,7 +54,7 @@ impl Args {
         let mut i = 0;
         while i < rest.len() {
             let a = &rest[i];
-            if matches!(a.as_str(), "--raw" | "--think" | "--print-ids") {
+            if matches!(a.as_str(), "--raw" | "--think" | "--print-ids" | "--json") {
                 flags.push(a.clone());
             } else if let Some(k) = a.strip_prefix("--").or_else(|| a.strip_prefix('-').filter(|s| s.len() == 1)) {
                 let v = rest.get(i + 1).ok_or_else(|| Error::msg(format!("{a} needs a value")))?;
@@ -92,7 +96,7 @@ impl Args {
             backend: self.get("backend").map(str::to_owned),
             device: self.get("device").map(|v| v.parse()).transpose().map_err(|_| Error::msg("--device: bad index"))?,
             rope_yarn: None,
-
+            snapshots: self.num("snapshots", 0)?,
         })
     }
 
@@ -212,6 +216,12 @@ fn real_main() -> Result<()> {
     match a.cmd.as_str() {
         "devices" => {
             let list = gpu::list_adapters(a.get("backend"))?;
+            if a.flag("--json") {
+                let v: Vec<_> = list.iter().map(|d| serde_json::json!({"index": d.index, "name": d.name,
+                    "backend": format!("{:?}", d.backend), "kind": format!("{:?}", d.kind), "driver": d.driver})).collect();
+                println!("{}", serde_json::Value::from(v));
+                return Ok(());
+            }
             if list.is_empty() {
                 println!("no GPU adapters found");
             }
@@ -346,7 +356,8 @@ fn real_main() -> Result<()> {
                 );
             }
         }
-"selftest" => {
+        "worker" => atse_anygpu::worker::run(a.model()?, a.options()?)?,
+        "selftest" => {
             let path = a.model()?;
             let model = atse_shards::ShardedModel::open(path).map_err(|err| Error::msg(err.to_string()))?;
             let name = "atse.file/config.json";

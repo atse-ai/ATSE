@@ -165,6 +165,12 @@ impl File {
         codecs.sort_unstable();
         codecs.dedup();
         d.set_item("codecs", codecs)?;
+        // Where the raw bytes lie in the file, when they are stored as they are in one piece (readers that bypass the mapping)
+        let plain = t.blocks.iter().all(|b| b.codec.name() == "raw")
+            && t.blocks.windows(2).all(|w| w[0].offset + w[0].stored_size == w[1].offset);
+        if let (true, Some(b)) = (plain, t.blocks.first()) {
+            d.set_item("file_offset", b.offset)?;
+        }
         if t.encoding == Encoding::Quant {
             let p = atse_format::QuantParams::decode(&t.encoding_params).map_err(|e| CorruptFileError::new_err(e.to_string()))?;
             let q = PyDict::new(py);
@@ -687,6 +693,7 @@ impl Engine {
         // A4 paged KV: a multi-user sequence's caches grow in pages from its prompt's length
         d.set_item("kv_growable", e.kv_growable())?;
         d.set_item("mtp", e.has_mtp())?;
+        d.set_item("pictures", e.has_pictures())?;
         d.set_item("kv_page", atse_runtime::KV_PAGE)?;
         d.set_item("seq_bytes_page", e.seq_bytes_cap(atse_runtime::KV_PAGE))?;
         d.set_item("seq_bytes_1k", e.seq_bytes_cap(1024))?;
@@ -735,6 +742,14 @@ impl Engine {
         }
         d.set_item("work_buffers", wb)?;
         Ok(d)
+    }
+
+    /// 12-24: read a picture file (PNG, JPEG, WebP, GIF, BMP): the token ids that stand for it in a prompt, rows down, rows across.
+    fn add_picture(&self, py: Python<'_>, file: &[u8]) -> PyResult<(Vec<u32>, usize, usize)> {
+        py.detach(|| {
+            let mut e = self.inner.lock().map_err(|_| PyRuntimeError::new_err("engine lock poisoned"))?;
+            e.add_picture(file).map_err(runtime_err)
+        })
     }
 
     /// Greedy (temperature <= 0) or temperature/top-k sampling.
@@ -991,6 +1006,12 @@ impl Engine {
         Ok(self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?.moe_use_counts())
     }
 
+    /// 12-29: where every expert is (Engine::moe_where), as bytes.
+    fn moe_where<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, pyo3::types::PyBytes>> {
+        let v = self.inner.lock().map_err(|_| AtseError::new_err("engine lock poisoned"))?.moe_where();
+        Ok(pyo3::types::PyBytes::new(py, &v))
+    }
+
     /// Drop every state of the prompt-prefix cache.
     fn batch_prefix_clear(&self) -> PyResult<()> {
         self.sched.lock().map_err(|_| AtseError::new_err("scheduler lock poisoned"))?.clear_prefix_cache();
@@ -1064,9 +1085,6 @@ impl Engine {
             "mtp" => true,
             other => return Err(PyValueError::new_err(format!("drafter {other:?}: ngram or mtp"))),
         };
-        if schema.is_some() && speculative.is_some() {
-            return Err(PyValueError::new_err("a schema cannot be combined with speculative decoding"));
-        }
         let mut con = schema.map(|s| self.schema(&s)).transpose()?;
         let sampling = atse_runtime::Sampling::Nucleus { temperature, top_k, top_p, min_p, presence_penalty, seed };
         let stop = stop.unwrap_or_default();
@@ -1180,6 +1198,7 @@ impl Engine {
         d.set_item("accepted", s.accepted)?;
         d.set_item("plain_steps", s.plain_steps)?;
         d.set_item("lookup_rounds", s.lookup_rounds)?;
+        d.set_item("format_rounds", s.format_rounds)?;
         Ok((toks, d))
     }
 
@@ -1323,6 +1342,15 @@ impl Engine {
             .map_err(runtime_err)?;
         let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// 12-29: the streams after the last layer for every token of a fresh text, bf16 bytes [tokens][streams * hidden].
+    fn stream_rows<'p>(&self, py: Python<'p>, tokens: Vec<u32>) -> PyResult<Bound<'p, PyBytes>> {
+        let b = py.detach(|| {
+            let mut e = self.inner.lock().map_err(|_| atse_runtime::RuntimeError::Input("engine lock poisoned".into()))?;
+            e.stream_rows(&tokens)
+        }).map_err(runtime_err)?;
+        Ok(PyBytes::new(py, &b))
     }
 
     /// log p(tokens[j+1] | tokens[..=j]) for each position (fresh sequence).

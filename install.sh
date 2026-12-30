@@ -5,8 +5,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/atse-ai/ATSE/main/install.sh | sh -s -- --app
 #
 # What it does: downloads uv (a single-file Python manager, https://github.com/astral-sh/uv) into the install folder,
-# makes a private Python 3.12 environment there, installs the latest ATSE release wheel (Linux: CUDA engine inside,
-# cuBLAS from NVIDIA's PyPI package; macOS: the CPU engine, no CUDA) and links `atse` into ~/.local/bin. Everything lives in one folder (default
+# makes a private Python 3.12 environment there, installs the latest ATSE release wheel (any-GPU engine
+# inside; Linux: the CUDA engine too, and with an NVIDIA card cuBLAS from NVIDIA's PyPI package) and links `atse` into ~/.local/bin. Everything lives in one folder (default
 # ~/.local/share/atse; models go to ~/.atse). Uninstall: rm -rf that folder and ~/.local/bin/atse ~/.local/bin/atse-local.
 #
 # Options: --app (desktop app: needs GTK or Qt on the system), --version v0.1.0, --dir <folder> (the app),
@@ -39,7 +39,7 @@ fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$@"; else wget -q
 printf '\n  ATSE installer\n'
 OS=$(uname -s); ARCH=$(uname -m)
 case "$OS/$ARCH" in
-    Linux/x86_64) WHL='linux[^"]*x86_64'; UVPKG=uv-x86_64-unknown-linux-gnu; extras=local,cuda ;;
+    Linux/x86_64) WHL='linux[^"]*x86_64'; UVPKG=uv-x86_64-unknown-linux-gnu; extras=local ;;
     Darwin/arm64) WHL='macosx[^"]*arm64'; UVPKG=uv-aarch64-apple-darwin; extras=local ;;
     Linux/*) fail "Linux on $ARCH: only x86_64 has a release wheel" ;;
     Darwin/*) fail "macOS on $ARCH: only Apple Silicon (arm64) has a release wheel" ;;
@@ -47,13 +47,18 @@ case "$OS/$ARCH" in
 esac
 
 if [ "$OS" = Darwin ]; then
-    say "macOS: the CPU engine (no NVIDIA GPUs on Macs); models that fit in RAM run on the CPU"
-elif command -v nvidia-smi >/dev/null 2>&1; then
+    say "macOS: models run on the Apple GPU (Metal, the any-GPU engine)"
+elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null \
+        | awk '{ if ($1 + 0 >= 7.5 || $1 !~ /^[0-9]/) ok = 1 } END { exit !ok }'; then
+    # GTX 16 / RTX 20 (compute capability 7.5) and newer; any other GPU: the any-GPU engine, no 1 GB of NVIDIA libraries
+    extras=local,cuda
     drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
     say "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -1), driver $drv"
     [ "${drv%%.*}" -ge 580 ] 2>/dev/null || say "warning: driver $drv is older than 580; update it for the CUDA engine"
 else
-    say "warning: no NVIDIA GPU found (nvidia-smi missing): the CUDA engine needs one"
+    say "using the any-GPU engine through Vulkan (AMD, Intel, older NVIDIA cards)"
+    { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q libvulkan.so.1 \
+        || say "warning: libvulkan.so.1 not found; install your distribution's Vulkan packages (Ubuntu: libvulkan1 mesa-vulkan-drivers)"
 fi
 
 if [ "$VERSION" = latest ]; then api=https://api.github.com/repos/$REPO/releases/latest
@@ -84,7 +89,7 @@ export UV_PYTHON_INSTALL_DIR=$DIR/python UV_CACHE_DIR=$DIR/cache
 say "Python 3.12 environment"
 "$BIN/uv" venv --quiet --python 3.12 --allow-existing "$VENV"
 [ "$APP" = 1 ] && extras=$extras,app
-if [ "$OS" = Darwin ]; then say "installing ATSE (resumes from the cache when run again)"
+if [ "$extras" = "${extras#local,cuda}" ]; then say "installing ATSE (resumes from the cache when run again)"
 else say "installing ATSE (about 1 GB with NVIDIA cuBLAS; resumes from the cache when run again)"; fi
 "$BIN/uv" pip install --quiet --python "$VENV/bin/python" "atse[$extras] @ $url" "tokenizers<1"   # tokenizers 1.0 dropped functions that releases up to 0.1.7 call
 
