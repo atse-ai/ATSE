@@ -2,7 +2,7 @@
 name = "atse-anygpu"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "ATSE on any GPU (AMD, Intel, NVIDIA, Apple) through wgpu: Vulkan, DX12, Metal. Separate from the CUDA engine."
 
 # Standalone workspace: the main ATSE workspace does not build this crate, and this crate changes nothing there.

@@ -25,6 +25,6 @@ jobs:
               owner, repo, issue_number: pr.number,
               body: "Thanks for your interest. This project does not accept outside contributions, so this pull " +
                     "request was closed automatically (see CONTRIBUTING.md). You are welcome to keep your changes " +
-                    "in a fork under the Apache-2.0 license.",
+                    "in a fork under the MIT license.",
             });
             await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: "closed" });

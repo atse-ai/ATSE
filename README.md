@@ -6,7 +6,7 @@
 A model format and engine built for consumer GPUs, with a desktop app and a CLI.</p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-1240e0"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1240e0"></a>
 </p>
 
 ---
@@ -166,6 +166,6 @@ network you do not trust. To report a vulnerability, see [SECURITY.md](SECURITY.
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE). Each model keeps its own license (shown by `atse-local models`). The bundled
+MIT, see [LICENSE](LICENSE). Versions up to 0.1.10 were released under Apache-2.0. Each model keeps its own license (shown by `atse-local models`). The bundled
 fonts (Space Grotesk, Inter) are under the SIL Open Font License, see
 [python/atse_local/app/static/FONTS_LICENSE.txt](python/atse_local/app/static/FONTS_LICENSE.txt).

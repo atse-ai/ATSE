@@ -4,7 +4,7 @@ Pick a ready ATSE model from the catalog (`atse pull`), then chat in the termina
 OpenAI-compatible API (`serve`).
 `atse-local doctor` shows what your machine can run.
 
-Licensed under the Apache License, Version 2.0.
+Licensed under the MIT License.
 """
 try:                                        # the installed package's version (atse-local ships in the atse wheel)
     from importlib.metadata import version as _v

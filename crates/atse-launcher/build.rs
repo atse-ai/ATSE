@@ -36,7 +36,7 @@ BEGIN
       VALUE "FileDescription", "ATSE Local"
       VALUE "FileVersion", "{ver}"
       VALUE "InternalName", "ATSE"
-      VALUE "LegalCopyright", "Apache-2.0"
+      VALUE "LegalCopyright", "Copyright (c) 2026 The ATSE authors, MIT License"
       VALUE "OriginalFilename", "ATSE.exe"
       VALUE "ProductName", "ATSE Local"
       VALUE "ProductVersion", "{ver}"

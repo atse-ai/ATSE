@@ -75,4 +75,4 @@ Hugging Face models; `HF_ENDPOINT` selects a mirror; `ATSE_CATALOG_URL` points t
 `serve` answers one request at a time and listens on 127.0.0.1 by default. There is no authentication, so do not
 expose it to a network you do not trust.
 
-License: Apache-2.0. Each model keeps its own license (shown by `atse-local models`).
+License: MIT. Each model keeps its own license (shown by `atse-local models`).
