@@ -214,6 +214,11 @@ impl Pictures {
         let b: Vec<u8> = before.into_iter().chain(rows).flatten().flat_map(|x| x.to_le_bytes()).collect();
         Ok(self.rope.upload(&b)?)
     }
+
+    /// Where [`Self::rope`] puts its rows, for a caller that copies them itself.
+    pub fn rope_view(&self) -> atse_cuda::DView {
+        self.rope.view()
+    }
 }
 
 #[cfg(test)]

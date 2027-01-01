@@ -104,6 +104,11 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_host_free_pinned(void* ptr);
  * atse_cuda_side_join: the context stream waits for the side stream's copies. */
 ATSE_CUDA_API atse_cuda_status atse_cuda_side_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes);
 ATSE_CUDA_API atse_cuda_status atse_cuda_side_join(atse_cuda_ctx* ctx);
+/* 12-31: copies on the side stream that wait only for the work enqueued before side_mark; `half` (0 / 1): the part of a small
+ * page-locked ring the bytes come from, free again after side_wait. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_mark(atse_cuda_ctx* ctx);
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_put(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes, int32_t half);
+ATSE_CUDA_API atse_cuda_status atse_cuda_side_wait(atse_cuda_ctx* ctx, int32_t half);
 
 /* 12-29: a layer's exchange with the processor inside a launch graph (kernels/moe_signal.cu). post: x [nx], w [ns], idx [ns] (32-bit words)
  * to page-locked `host`, then *flag = 1. take: waits until *flag != 0 (about 1 s, then *late = 1); 2: o [n] += host [n], 1: nothing. */
@@ -192,6 +197,10 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_q8_i8_gemv_first(atse_cuda_ctx* ctx, ui
  * Initialize state to (-inf, 0, nan). log p(target) = state[2] - (state[0] + log(state[1])). */
 ATSE_CUDA_API atse_cuda_status atse_cuda_lse_update(atse_cuda_ctx* ctx, uint64_t x, int32_t rows, int32_t cols,
                                                     int32_t col0, uint64_t targets, uint64_t state);
+/* (12-30) Running top-k over the same column tiles: vals f32 [rows, k] / ids i32 [rows, k], sorted largest first,
+ * updated with x [rows, cols] of columns [col0, col0+cols). Initialize vals to -inf, ids to -1. k <= 64. */
+ATSE_CUDA_API atse_cuda_status atse_cuda_topk_update(atse_cuda_ctx* ctx, uint64_t x, int32_t rows, int32_t cols,
+                                                     int32_t col0, int32_t k, uint64_t vals, uint64_t ids);
 
 /* ---- quantized ops (FORMAT_SPEC §4.5 payload) --------------------------- */
 /* Reconstruct rows [row0, row0+nrows) of W [rows, cols] as bf16 [nrows, cols] from a quantized
@@ -706,11 +715,6 @@ ATSE_CUDA_API atse_cuda_status atse_cuda_hc_norm(atse_cuda_ctx* ctx, uint64_t x,
 ATSE_CUDA_API atse_cuda_status atse_cuda_hc_act(atse_cuda_ctx* ctx, uint64_t lo, int32_t tokens, int32_t rank, int32_t streams);
 ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
     uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden);
-// 12-28: hc_add then hc_norm, and both parts of hc_mix, in one pass each; the same bits as the separate calls.
-ATSE_CUDA_API atse_cuda_status atse_cuda_hc_add_norm(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, uint64_t inject, uint64_t w,
-                                                     uint64_t y, int32_t tokens, int32_t streams, int32_t hidden, float eps);
-ATSE_CUDA_API atse_cuda_status atse_cuda_hc_mix_inject(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
-                                                       uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden);
 ATSE_CUDA_API atse_cuda_status atse_cuda_hc_add(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, uint64_t inject, int32_t tokens,
     int32_t streams, int32_t hidden);
 ATSE_CUDA_API atse_cuda_status atse_cuda_hc_ple(atse_cuda_ctx* ctx, uint64_t x, uint64_t key, uint64_t val, uint64_t wk, uint64_t wq,

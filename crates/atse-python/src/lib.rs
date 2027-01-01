@@ -1361,6 +1361,20 @@ impl Engine {
         })
         .map_err(runtime_err)
     }
+
+    /// For every token of a fresh text the k most likely next tokens: (ids u32 bytes, log-probabilities f32
+    /// bytes), both [tokens, k], most likely first.
+    fn teacher_scores<'py>(&self, py: Python<'py>, tokens: Vec<u32>, k: usize) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let (ids, logp) = py
+            .detach(|| {
+                let mut e = self.inner.lock().map_err(|_| atse_runtime::RuntimeError::Input("engine lock poisoned".into()))?;
+                e.teacher_scores(&tokens, k)
+            })
+            .map_err(runtime_err)?;
+        let ids: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let logp: Vec<u8> = logp.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Ok((PyBytes::new(py, &ids), PyBytes::new(py, &logp)))
+    }
 }
 
 /// X5: CPU facts of the MoE expert kernels (dict: logical_cpus, avx2, fma, avx512f, avx512vnni, expert_kernel,

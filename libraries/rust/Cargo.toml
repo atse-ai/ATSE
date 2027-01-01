@@ -1,0 +1,15 @@
+[package]
+name = "atse-engine"
+keywords = ["llm", "inference", "cuda"]
+readme = "README.md"
+description = "Run .atse language models on an NVIDIA card: the ATSE engine for Rust programs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only the binding: the engine itself is atse_engine.dll / libatse_engine.so, loaded when first used.
+[dependencies]
+libloading = "0.8"
+serde.workspace = true
+serde_json.workspace = true

@@ -979,6 +979,44 @@ __global__ void k_silu_q8(const float* __restrict__ g, const float* __restrict__
 
 }  // namespace
 
+// 12-30: the k best logits of each row over the column tiles seen so far, kept sorted (largest first).
+// One warp per row: each lane keeps the best k of its every-32nd column (only what beats the row's k-th so far), then
+// lane 0 inserts the 32 short lists into the row's list.
+#define ATSE_TOPK_MAX 64
+#define ATSE_TOPK_LANES 32
+__device__ __forceinline__ void topk_insert(float* v, int* id, int k, float a, int c) {
+    int i = k - 1;
+    for (; i > 0 && a > v[i - 1]; --i) { v[i] = v[i - 1]; id[i] = id[i - 1]; }
+    v[i] = a;
+    id[i] = c;
+}
+
+__global__ void k_topk_update(const float* __restrict__ x, int cols, int col0, int k, float* __restrict__ vals,
+                              int* __restrict__ ids) {
+    const int r = blockIdx.x, t = threadIdx.x;
+    extern __shared__ float sv[];        // dynamic: [lanes, k] values, then [lanes, k] ids
+    int* si = reinterpret_cast<int*>(sv + ATSE_TOPK_LANES * k);
+    float v[ATSE_TOPK_MAX];
+    int id[ATSE_TOPK_MAX];
+    const float thr = vals[(size_t)r * k + k - 1];
+    for (int i = 0; i < k; ++i) { v[i] = thr; id[i] = -1; }
+    const float* row = x + (size_t)r * cols;
+    for (int c = t; c < cols; c += ATSE_TOPK_LANES) {
+        const float a = row[c];
+        if (a > v[k - 1]) topk_insert(v, id, k, a, col0 + c);
+    }
+    for (int i = 0; i < k; ++i) { sv[t * k + i] = v[i]; si[t * k + i] = id[i]; }
+    __syncthreads();
+    if (t != 0) return;
+    for (int i = 0; i < k; ++i) { v[i] = vals[(size_t)r * k + i]; id[i] = ids[(size_t)r * k + i]; }
+    for (int l = 0; l < ATSE_TOPK_LANES; ++l)
+        for (int i = 0; i < k; ++i) {
+            if (si[l * k + i] < 0 || !(sv[l * k + i] > v[k - 1])) break;     // each list is sorted
+            topk_insert(v, id, k, sv[l * k + i], si[l * k + i]);
+        }
+    for (int i = 0; i < k; ++i) { vals[(size_t)r * k + i] = v[i]; ids[(size_t)r * k + i] = id[i]; }
+}
+
 extern "C" {
 
 atse_cuda_status atse_cuda_f32_to_bf16(atse_cuda_ctx* ctx, uint64_t src, uint64_t dst, uint64_t n) {
@@ -1351,6 +1389,17 @@ atse_cuda_status atse_cuda_draft_pick(atse_cuda_ctx* ctx, uint64_t x, uint64_t o
     if (rows <= 0 || cols <= 0) { set_error("draft_pick: empty"); return ATSE_CUDA_ERR_INVALID_ARG; }
     k_draft_pick<<<rows, 1024, 0, ctx->stream>>>(dptr<float>(x), dptr<int>(out), cols);
     return launch_status("draft_pick");
+}
+
+atse_cuda_status atse_cuda_topk_update(atse_cuda_ctx* ctx, uint64_t x, int32_t rows, int32_t cols, int32_t col0,
+                                       int32_t k, uint64_t vals, uint64_t ids) {
+    ATSE_ENTER(ctx);
+    if (rows <= 0 || cols <= 0 || col0 < 0 || k < 1 || k > ATSE_TOPK_MAX) {
+        set_error("topk_update: bad shape");
+        return ATSE_CUDA_ERR_INVALID_ARG;
+    }
+    k_topk_update<<<rows, ATSE_TOPK_LANES, ATSE_TOPK_LANES * k * 8, ctx->stream>>>(dptr<float>(x), cols, col0, k, dptr<float>(vals), dptr<int>(ids));
+    return launch_status("topk_update");
 }
 
 atse_cuda_status atse_cuda_lse_update(atse_cuda_ctx* ctx, uint64_t x, int32_t rows, int32_t cols, int32_t col0,

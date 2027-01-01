@@ -39,6 +39,7 @@ COMMANDS = {
     "stats": "speed and memory of the last reply",
     "serve": "[port]  OpenAI-compatible API for other apps, with the settings for this PC",
     "stop": "stop the API",
+    "agent": "<folder>  the open model works in a folder: reads, searches and changes files (asks first)",
     "rm": "<model>  delete a model from this PC",
     "app": "open the desktop app",
     "quit": "leave (also /exit, Ctrl+D)",
@@ -445,6 +446,20 @@ class Shell:
         self.server = None
         print("API stopped")
 
+    def agent(self, folder: str) -> None:
+        import argparse
+
+        from .agent import cli as agent_cli
+        if not self.ref:
+            print("no model: /use <model> first")
+            return
+        if self.server is not None and self.server.poll() is None:
+            self.stop_server()
+        self.close()                         # the agent loads the model on a server of its own
+        agent_cli.main(argparse.Namespace(model=self.ref, url=None, folder=folder, message=None, helpers=0, context=self.over.get("context"),
+                                          read_only=False, allow_edits=False))
+        print(dim("back in the chat (the model opens again with your next message)"))
+
     # ---- loop ----
     def run_command(self, line: str) -> bool:
         """Runs a /command; False = leave."""
@@ -506,6 +521,8 @@ class Shell:
                 self.serve(arg)
             elif cmd == "stop":
                 self.stop_server()
+            elif cmd == "agent" and arg:
+                self.agent(arg.strip('"'))
             elif cmd == "app":
                 subprocess.Popen([sys.executable, "-m", "atse_local", "app"])
                 print(dim("the app is opening in its own window"))

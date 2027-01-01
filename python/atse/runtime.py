@@ -193,6 +193,14 @@ class Engine:
         """log p(ids[j+1] | ids[:j+1]) for every position (fresh sequence)."""
         return self._e.score(list(ids))
 
+    def teacher_scores(self, ids: Sequence[int], k: int = 32):
+        """For every token of a fresh text the k most likely next tokens: (ids uint32 [n, k], log-probabilities
+        float32 [n, k]), most likely first. What a small model can learn from."""
+        import numpy as np
+
+        top, logp = self._e.teacher_scores(list(ids), k)
+        return (np.frombuffer(top, dtype=np.uint32).reshape(-1, k), np.frombuffer(logp, dtype=np.float32).reshape(-1, k))
+
     def perplexity(self, ids: Sequence[int], *, window: int = 1024) -> tuple[float, int]:
         """Perplexity over non-overlapping windows of ``window`` tokens
         (same protocol as benchmarks/bench_compression.py)."""

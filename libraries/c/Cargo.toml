@@ -1,0 +1,18 @@
+[package]
+name = "atse-engine-c"
+description = "atse_engine.dll / libatse_engine.so: the C interface every other language uses."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "atse_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+atse-engine-core = { path = "../core" }
+serde_json.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"

@@ -744,6 +744,33 @@ impl Context {
         self.check(unsafe { f(self.raw(), o.ptr, host as u64, i32c(n)?, flag as u64, late as u64) })
     }
 
+    /// 12-31: the DLL has side_mark / side_put / side_wait.
+    pub fn has_side_ring(&self) -> bool {
+        self.api().side_mark.is_some() && self.api().side_put.is_some() && self.api().side_wait.is_some()
+    }
+
+    /// 12-31: the [`Self::side_put`] copies after this wait for the work enqueued so far, not for what is enqueued later.
+    pub fn side_mark(&self) -> Result<()> {
+        let f = self.api().side_mark.ok_or_else(|| bad("side_mark: not in this DLL"))?;
+        self.check(unsafe { f(self.raw()) })
+    }
+
+    /// 12-31: copy from half `half` (0 / 1) of a page-locked ring to `dst` on the side stream.
+    ///
+    /// # Safety
+    /// As [`Self::side_h2d`]; that half stays unchanged until [`Self::side_wait`] returns.
+    pub unsafe fn side_put(&self, dst: DView, src: *const u8, bytes: u64, half: usize) -> Result<()> {
+        dst.need(bytes, "side_put")?;
+        let f = self.api().side_put.ok_or_else(|| bad("side_put: not in this DLL"))?;
+        self.check(unsafe { f(self.raw(), dst.ptr, src.cast(), bytes, half as i32) })
+    }
+
+    /// 12-31: wait on the host until the copies from this half are done.
+    pub fn side_wait(&self, half: usize) -> Result<()> {
+        let f = self.api().side_wait.ok_or_else(|| bad("side_wait: not in this DLL"))?;
+        self.check(unsafe { f(self.raw(), half as i32) })
+    }
+
     /// X5c: work enqueued after this waits for the side stream's copies.
     pub fn side_join(&self) -> Result<()> {
         let f = self.api().side_join.ok_or_else(|| bad("side_join: not in this DLL"))?;
@@ -1952,6 +1979,16 @@ impl Context {
         state.need((rows * 3) as u64 * F32, "lse_update state")?;
         self.check(unsafe {
             (self.api().lse_update)(self.raw(), x.ptr, i32c(rows)?, i32c(cols)?, i32c(col0)?, targets.ptr, state.ptr)
+        })
+    }
+
+    /// Running top-k of each row over column tiles (see `atse_cuda.h`): `vals` f32 and `ids` i32, [rows, k].
+    pub fn topk_update(&self, x: DView, rows: usize, cols: usize, col0: usize, k: usize, vals: DView, ids: DView) -> Result<()> {
+        x.need((rows * cols) as u64 * F32, "topk_update x")?;
+        vals.need((rows * k) as u64 * F32, "topk_update vals")?;
+        ids.need((rows * k) as u64 * I32, "topk_update ids")?;
+        self.check(unsafe {
+            (self.api().topk_update)(self.raw(), x.ptr, i32c(rows)?, i32c(cols)?, i32c(col0)?, i32c(k)?, vals.ptr, ids.ptr)
         })
     }
 

@@ -53,6 +53,13 @@ log = logging.getLogger("atse-server")
 MAX_PARALLEL = 8
 
 
+def check_limit(req: Dict[str, Any]) -> None:
+    """A negative word limit is a mistake of the caller; -1 means none, as in llama.cpp."""
+    for k in ("max_tokens", "max_completion_tokens"):
+        if req.get(k) is not None and int(req[k]) < -1:
+            raise RequestError(f"'{k}' must not be negative (-1: no limit)")
+
+
 class Cancelled(Exception):
     """The client went away before its request reached the engine."""
 
@@ -168,7 +175,11 @@ class AtseBackend:
         # read prompts ~12% faster (cards with tensor cores; older ones run those experts on the CPU)
         if (self.ctx >= 8192 and int(text_cfg.get("num_experts") or 0) > 0 and cc[0] >= 8
                 and free is not None and os.path.getsize(path) > free):
-            chunks = [4096] + chunks
+            # 12-31: cards up to ~10 GB read prompts layer by layer, which needs no large pieces: at 8 GB pieces of 2,048 leave room for
+            # ~240 more experts (answers +5 %, 12K prompts -5 %, 4K prompts +9 %)
+            kept = sum(int(os.environ.get(k) or 0) for k in ("ATSE_VRAM_RESERVE_MIB",)) << 20
+            if free - kept > 9 << 30:
+                chunks = [4096] + chunks
             # 12-20: more VRAM kept free than a running desktop needs now, lent to experts after the warm-up and handed
             # back when a browser or a video takes it (with 300 MiB free and nothing to hand back the speed halved)
             if self.args.parallel <= 1 and os.environ.get("ATSE_MOE_LOANS", "1").strip() != "0":
@@ -365,6 +376,7 @@ class AtseBackend:
         if room < 1:
             raise RequestError(f"request ({len(ids)} tokens) exceeds the available context size ({self.ctx} "
                                f"tokens), try increasing it")
+        check_limit(req)
         want = 16 if req.get("max_tokens") is None else int(req["max_tokens"])       # 16: OpenAI's default here
         schema = self._schema(answer_schema(req))
         self.seed += 1
@@ -406,6 +418,7 @@ class AtseBackend:
             # llama-server's wording: the backend recognizes it and tells the user to shorten the message.
             raise RequestError(f"request ({len(ids)} tokens) exceeds the available context size ({self.ctx} "
                                f"tokens), try increasing it")
+        check_limit(req)
         want = req.get("max_completion_tokens") or req.get("max_tokens")
         max_new = room if want in (None, -1) else max(1, min(int(want), room))
         forced = forced_schema(tools, choice)
@@ -1011,9 +1024,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="with --mtp: token ids most frequent first (scripts/draft_vocab.py); drafts score only the top "
                          "--draft-vocab-size of them (cheaper drafts, same output)")
     ap.add_argument("--draft-vocab-size", type=int, default=32768)
-    ap.add_argument("--snapshots", type=int, default=0,
-                    help="Qwen3.5 recurrent-state snapshots kept for chat reuse (edits / regeneration); 0 = off "
-                         "(sets ATSE_HYB_SNAPSHOTS before the engine loads)")
+    ap.add_argument("--snapshots", type=int, default=None,
+                    help="states of the model kept so that a chat's next turn, an edit or a request with the same system message reads "
+                         "only what is new (hybrid models, one request at a time; default 4 in system RAM, 0 = off; "
+                         "sets ATSE_HYB_SNAPSHOTS before the engine loads)")
     ap.add_argument("--snapshots-in-ram", action="store_true",
                     help="keep those snapshots in system RAM: no GPU memory, for models that fill the card")
     ap.add_argument("--parallel", type=int, default=1,
@@ -1030,6 +1044,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
     if not 1 <= args.parallel <= MAX_PARALLEL:
         ap.error(f"--parallel must be 1-{MAX_PARALLEL}")
+    if args.snapshots is None:      # 12-31: Qwen4 at 8 GB, questions with one system message: first word 0.44 -> 0.21 s, same speed
+        args.snapshots = 4 if args.parallel == 1 and args.engine != "portable" else 0
+        args.snapshots_in_ram = args.snapshots_in_ram or args.snapshots > 0
     if args.parallel > 1 and (args.speculative or args.snapshots):
         ap.error("--parallel > 1 does not support --speculative or --snapshots (use --mtp)")
     if args.mtp and args.speculative:
@@ -1052,7 +1069,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     backend = AtseBackend(args)
     threading.Thread(target=backend.load, name="atse-load", daemon=True).start()
-    uvicorn.run(build_app(backend), host=args.host, port=args.port, log_level="warning", access_log=False)
+    uvicorn.run(build_app(backend), host=args.host, port=args.port, log_level="warning", access_log=False,
+                http="h11")      # 12-31: with httptools the body of a request that offers HTTP/2 is lost (every Java HttpClient does by default)
     return 0
 
 

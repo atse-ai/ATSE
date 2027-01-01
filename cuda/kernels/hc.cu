@@ -129,48 +129,6 @@ __global__ void k_hc_add(float* __restrict__ x, const float* __restrict__ o, con
     for (int s = 0; s < S; ++s) x[((size_t)t * S + s) * h + i] += v * inj[(size_t)t * S + s];
 }
 
-// 12-28: k_hc_add and k_hc_norm in one pass over the streams (prompt pieces): same operations in the same order, so the
-// same bits, with x read once instead of three times. h a multiple of 256, at most 2048. grid tokens * S, block 256
-__global__ void k_hc_add_norm(float* __restrict__ x, const float* __restrict__ o, const float* __restrict__ inject,
-                              const float* __restrict__ w, float* __restrict__ y, int S, int h, float eps) {
-    __shared__ float sh[8];
-    const int t = blockIdx.x / S, s = blockIdx.x % S, n = h / 256;
-    const size_t b = (size_t)blockIdx.x * h + threadIdx.x, ob = (size_t)t * h + threadIdx.x;
-    const float g = inject[blockIdx.x];
-    float r[8], a[1] = {0.f};
-    for (int j = 0; j < n; ++j) {
-        float e = x[b + j * 256];
-        const float v = o[ob + j * 256];
-        e += v * g;
-        x[b + j * 256] = r[j] = e;
-        a[0] += e * e;
-    }
-    hc_sum<1>(a, sh);
-    const float inv = rsqrtf(a[0] / h + eps);
-    for (int j = 0; j < n; ++j) y[b + j * 256] = r[j] * inv * w[s * h + j * 256 + threadIdx.x];
-}
-
-// 12-28: k_hc_mix and k_hc_inject in one pass (xn read once instead of S + 1 times), same bits. S = 4, h as above.
-// grid tokens, block 256
-__global__ void k_hc_mix_inject(const float* __restrict__ xn, const float* __restrict__ u, const float* __restrict__ inj,
-                                float* __restrict__ out, float* __restrict__ inject, int h) {
-    constexpr int S = 4;
-    __shared__ float sh[S * 8];
-    const int n = h / 256, C = S * h;
-    const size_t b = (size_t)blockIdx.x * C + threadIdx.x;
-    float m[8] = {0.f}, a[S] = {0.f};
-    for (int s = 0; s < S; ++s)
-        for (int j = 0; j < n; ++j) {
-            const int i = s * h + j * 256;
-            const float v = xn[b + i];
-            m[j] += v * hc_sigmoid(u[b + i]);
-            for (int q = 0; q < S; ++q) a[q] += v * inj[(size_t)q * C + i + threadIdx.x];
-        }
-    for (int j = 0; j < n; ++j) out[(size_t)blockIdx.x * h + j * 256 + threadIdx.x] = m[j] / S;
-    hc_sum<S>(a, sh);
-    if (threadIdx.x < S) inject[(size_t)blockIdx.x * S + threadIdx.x] = 2.f * hc_sigmoid(a[threadIdx.x] / S);
-}
-
 // S copies of the embedding row
 __global__ void k_hc_spread(const float* __restrict__ e, float* __restrict__ x, int S, int h) {
     const int nb = (h + 255) / 256, t = blockIdx.x / nb, i = (blockIdx.x % nb) * 256 + threadIdx.x;
@@ -838,26 +796,6 @@ atse_cuda_status atse_cuda_hc_add(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, ui
     k_hc_add<<<(unsigned)(tokens * ((hidden + 255) / 256)), 256, 0, ctx->stream>>>(
         dptr<float>(x), dptr<float>(o), dptr<float>(inject), streams, hidden);
     return launch_status("hc_add");
-}
-
-atse_cuda_status atse_cuda_hc_add_norm(atse_cuda_ctx* ctx, uint64_t x, uint64_t o, uint64_t inject, uint64_t w, uint64_t y,
-                                       int32_t tokens, int32_t streams, int32_t hidden, float eps) {
-    ATSE_ENTER(ctx);
-    if (hc_bad("hc_add_norm: hidden a multiple of 256, at most 2048", tokens <= 0 || streams <= 0 || hidden <= 0 || hidden % 256 || hidden > 2048))
-        return ATSE_CUDA_ERR_INVALID_ARG;
-    k_hc_add_norm<<<(unsigned)(tokens * streams), 256, 0, ctx->stream>>>(dptr<float>(x), dptr<float>(o), dptr<float>(inject),
-                                                                         dptr<float>(w), dptr<float>(y), streams, hidden, eps);
-    return launch_status("hc_add_norm");
-}
-
-atse_cuda_status atse_cuda_hc_mix_inject(atse_cuda_ctx* ctx, uint64_t xn, uint64_t up, uint64_t inj, uint64_t mixed,
-                                         uint64_t inject, int32_t tokens, int32_t streams, int32_t hidden) {
-    ATSE_ENTER(ctx);
-    if (hc_bad("hc_mix_inject: 4 streams, hidden a multiple of 256, at most 2048", tokens <= 0 || streams != 4 || hidden <= 0 || hidden % 256 || hidden > 2048))
-        return ATSE_CUDA_ERR_INVALID_ARG;
-    k_hc_mix_inject<<<(unsigned)tokens, 256, 0, ctx->stream>>>(dptr<float>(xn), dptr<float>(up), dptr<float>(inj),
-                                                               dptr<float>(mixed), dptr<float>(inject), hidden);
-    return launch_status("hc_mix_inject");
 }
 
 atse_cuda_status atse_cuda_hc_ple(atse_cuda_ctx* ctx, uint64_t x, uint64_t key, uint64_t val, uint64_t wk, uint64_t wq,

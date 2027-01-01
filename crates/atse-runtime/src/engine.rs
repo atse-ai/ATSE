@@ -218,6 +218,27 @@ fn guests_late_env() -> bool {
     std::env::var("ATSE_GUESTS_LATE").map_or(true, |v| v.trim() != "0")
 }
 
+/// Words whose streams the load leaves room for on a card of 8 GB and more.
+const LAYER_WORDS: usize = 12_288;
+
+/// Whether a prompt read layer by layer is faster than piece by piece: `cold` bytes of experts in RAM over `layers`, pieces of `t` words.
+/// Qwen4, 12K prompt, pieces of 4,096 (words/s, pieces / layers): 390 MiB a layer 4,892 / 6,414, 344: 5,798 / 6,435, 294: 6,870 / 6,479,
+/// 193: 7,126 / 6,747. Smaller pieces copy the experts more often.
+fn layer_pays(cold: u64, layers: usize, t: usize) -> bool {
+    cold / layers.max(1) as u64 * 4096 / t.max(1) as u64 >= 320 << 20
+}
+
+/// ATSE_LAYER_KEEP_MIB: card memory the load leaves for a prompt's streams between two layers (32 KB a word on Qwen4: 400 MiB
+/// hold 12,800 words). Between prompts it is lent to experts (moe_loans_fill). 0: none.
+fn layer_keep_env() -> Option<u64> {
+    std::env::var("ATSE_LAYER_KEEP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|v| v << 20)
+}
+
+/// ATSE_MOE_GUESS: experts of the next layer the processor reads ahead at most (default 12; 0: off).
+fn moe_guess_most() -> usize {
+    std::env::var("ATSE_MOE_GUESS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12)
+}
+
 fn step_time_env() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("ATSE_STEP_TIME").is_ok())
@@ -1294,6 +1315,28 @@ impl WorkShare {
             + logits as u64 + RUNTIME
     }
 
+    /// 12-31: the stretches of the block (offset, bytes) that a step of `small`'s few rows leaves alone: every part is used from its
+    /// front. Everything from the scores on counts as used.
+    fn idle(&self, small: &WorkShare) -> Vec<(u64, u64)> {
+        const ROOM: u64 = 64 << 10;   // rounding inside the kernels' own layouts
+        const LEAST: u64 = 4 << 20;
+        let end = self.parts.iter().find(|p| p.0 == "scores").map_or(0, |p| p.1);
+        let mut used: Vec<(u64, u64)> = self.parts.iter().filter(|p| p.1 < end).map(|&(n, off, len)| {
+            let need = small.parts.iter().find(|q| q.0 == n).map_or(len, |q| q.2);
+            (off, off + (need + ROOM).min(len))
+        }).collect();
+        used.push((end, end));
+        used.sort_unstable();
+        let (mut at, mut out) = (0u64, Vec::new());
+        for (a, b) in used {
+            if a > at && a - at >= LEAST {
+                out.push((at, a - at));
+            }
+            at = at.max(b.div_ceil(4096) * 4096);
+        }
+        out
+    }
+
     fn get(&self, whole: &std::sync::Arc<DeviceBuffer>, name: &str) -> Result<DeviceBuffer> {
         let &(_, off, len) = self.parts.iter().find(|p| p.0 == name).expect("a planned part");
         Ok(DeviceBuffer::part(whole, off, len)?)
@@ -1961,6 +2004,8 @@ struct Scoring {
     state: DeviceBuffer,
     /// f32 logits tile [m, tile_rows].
     tile: DeviceBuffer,
+    /// [`Engine::teacher_scores`]: (k, best logits f32 [chunk, k], their ids i32 [chunk, k]).
+    top: Option<(usize, DeviceBuffer, DeviceBuffer)>,
 }
 
 /// Activation buffers sized for `prefill_chunk` tokens.
@@ -2162,6 +2207,14 @@ pub struct Engine {
     moe_sig: Option<atse_cuda::PinnedBuffer>,
     /// X5c: the MoE layer whose page-locked block was last copied into each arena (copies are in flight or done)
     moe_arena_copy: std::cell::Cell<[usize; 2]>,
+    /// 12-31: a prompt is being read layer by layer ([`Engine::read_layers`])
+    by_layer: std::cell::Cell<bool>,
+    layer_pays: bool,
+    /// the layer whose experts' copy the context stream waited for last, while `by_layer`
+    layer_joined: std::cell::Cell<usize>,
+    /// its streams between two layers: on the card (borrowed from the lent experts' memory) or page-locked
+    layer_keep: Option<DeviceBuffer>,
+    layer_host: Option<atse_cuda::PinnedBuffer>,
     /// 12-20: the experts kept in the arenas while no prompt is staged (layer, expert, arena offset), and whether they
     /// are there now (a staged chunk overwrites them; the next step through moe_host_step copies them back)
     moe_guests: RefCell<Vec<MoePlace>>,
@@ -2173,6 +2226,9 @@ pub struct Engine {
     moe_conv_step: RefCell<(usize, Vec<(usize, Vec<i32>)>)>,
     moe_prior: Vec<f64>,
     moe_heat: RefCell<MoeShift>,
+    /// 12-31: every MoE layer's router in 8 bits: the processor guesses the next layer's experts and reads them into its cache while
+    /// the card computes (moe_guess_build)
+    moe_guess: RefCell<Vec<Option<crate::moe_cpu::Guess>>>,
     moe_conv_buf: Option<DeviceBuffer>,
     moe_conv_n: std::cell::Cell<usize>,
     /// one conversation runs: its routing is recorded and the places follow it
@@ -2648,6 +2704,18 @@ fn moe_trace_add(t: usize, v: [f64; 4], slots: usize) {
     }
 }
 
+/// 12-31: how many experts were read ahead a layer, and how many of them were used.
+fn moe_guess_note(t: usize, read: usize, used: usize) {
+    static S: std::sync::Mutex<[[usize; 3]; 10]> = std::sync::Mutex::new([[0; 3]; 10]);
+    let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
+    let g = &mut g[t.min(9)];
+    (g[0], g[1], g[2]) = (g[0] + 1, g[1] + read, g[2] + used);
+    if g[0] == 400 {
+        eprintln!("[moe guess] t {t} per layer: {:.1} experts read ahead, {:.1} of them used", g[1] as f64 / 400.0, g[2] as f64 / 400.0);
+        *g = [0; 3];
+    }
+}
+
 /// X5c (2026-12-14): prompt chunks of at least ATSE_MOE_STAGE_MIN_T tokens (default: set at load from the measured
 /// copy bandwidth and the routing weight left on the CPU, see moe_split_plan; off when no chunk reaches it) run every
 /// expert on the GPU
@@ -2860,10 +2928,19 @@ fn moe_stage_build(ctx: &Context, layers: &mut [Layer], experts: usize, one: boo
 /// 12-28: half of the page-locked ring for cold experts outside the page-locked blocks.
 const MOE_RING_HALF: usize = 32 << 20;
 
+/// ATSE_MOE_RING_PART_MIB (tests): bytes per copy, at most half the ring. 4 MiB stay in the processor's cache until the card has them
+/// (a layer of 440 MiB at 6 GB: 34 -> 26 ms).
+fn moe_ring_part() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("ATSE_MOE_RING_PART_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(4 << 20, |m| (m << 20).clamp(1 << 20, MOE_RING_HALF)))
+}
+
 /// 12-28: a split layer without a page-locked block (Windows locks about half of the RAM: on 6 and 8 GB cards the last quarter of
 /// the 35B's layers): its cold experts to the arena at `base` through a small page-locked ring that the CPU's threads fill, one half
 /// while the other is copied (the driver's own copy of ordinary memory ran at 5.5 GB/s on one thread).
-fn moe_ring_copy(ctx: &Context, ring: &atse_cuda::PinnedBuffer, m: &MoeLayer, arena: DView, base: u64) -> Result<()> {
+/// `beside`: after a side_mark, beside the work enqueued since; the caller waits (side_join) before it uses the arena.
+fn moe_ring_copy(ctx: &Context, ring: &atse_cuda::PinnedBuffer, m: &MoeLayer, arena: DView, base: u64, beside: bool) -> Result<()> {
     // the layer's block as (offset, bytes), in order: what a page-locked block holds
     let mut parts: Vec<(usize, &[u8])> = Vec::with_capacity(m.experts.len() * 6);
     let mut end = 0usize;
@@ -2878,10 +2955,13 @@ fn moe_ring_copy(ctx: &Context, ring: &atse_cuda::PinnedBuffer, m: &MoeLayer, ar
     }
     let hold = SendPtr(ring.as_mut_ptr());
     const TASK: usize = 512 << 10;
-    for (i, a) in (0..end).step_by(MOE_RING_HALF).enumerate() {
-        let n = MOE_RING_HALF.min(end - a);
+    let part = moe_ring_part();
+    for (i, a) in (0..end).step_by(part).enumerate() {
+        let n = part.min(end - a);
         let half = (i % 2) * MOE_RING_HALF;
-        if i >= 2 {
+        if beside {
+            ctx.side_wait(i % 2)?;     // also the layer's before, whose copies may still run
+        } else if i >= 2 {
             // this half's last copy is done after this; the other half's may still run (its side_join comes later)
             ctx.synchronize()?;
         }
@@ -2893,10 +2973,15 @@ fn moe_ring_copy(ctx: &Context, ring: &atse_cuda::PinnedBuffer, m: &MoeLayer, ar
                 let (lo, hi) = (o.max(x), (o + b.len()).min(y));
                 if lo < hi {
                     // SAFETY: [lo, hi) lies in this task's range of the half, which no copy reads now (synchronized above)
-                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(lo - o), hold.get().add(half + lo - a), hi - lo) };
+                    unsafe { copy_past_cache(b.as_ptr().add(lo - o), hold.get().add(half + lo - a), hi - lo) };
                 }
             }
         });
+        if beside {
+            // SAFETY: this half is written again only after side_wait
+            unsafe { ctx.side_put(arena.slice(base + a as u64, n as u64)?, hold.0.add(half), n as u64, i % 2)? };
+            continue;
+        }
         if i >= 1 {
             // the context stream waits for the copies so far, not for the one below
             ctx.side_join()?;
@@ -2904,9 +2989,41 @@ fn moe_ring_copy(ctx: &Context, ring: &atse_cuda::PinnedBuffer, m: &MoeLayer, ar
         // SAFETY: the half stays unchanged until the copy is done (the synchronize two pieces later or below)
         unsafe { ctx.side_h2d(arena.slice(base + a as u64, n as u64)?, hold.0.add(half), n as u64)? };
     }
+    if beside {
+        return Ok(());
+    }
     // the ring is free for the next layer
     ctx.side_join()?;
     Ok(ctx.synchronize()?)
+}
+
+/// 12-31: copy without reading the target into the cache first (a plain copy of a layer's 440 MB moves 1.3 GB through the memory).
+///
+/// # Safety
+/// As `copy_nonoverlapping`.
+unsafe fn copy_past_cache(src: *const u8, dst: *mut u8, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let head = dst.align_offset(16).min(n);
+        // SAFETY: the caller's; loads are unaligned, stores 16-byte aligned after `head`
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            let blocks = (n - head) / 64;
+            for i in 0..blocks {
+                let (s, d) = (src.add(head + i * 64), dst.add(head + i * 64));
+                for j in 0..4 {
+                    _mm_stream_si128(d.add(j * 16).cast(), _mm_loadu_si128(s.add(j * 16).cast()));
+                }
+            }
+            let done = head + blocks * 64;
+            std::ptr::copy_nonoverlapping(src.add(done), dst.add(done), n - done);
+            _mm_sfence();
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: the caller's
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
 }
 
 struct SendPtr(*mut u8);
@@ -3834,6 +3951,15 @@ impl Engine {
                 let layer = exp_bytes.iter().map(|l| l.iter().sum::<u64>()).max().unwrap_or(0) + 1536 * m.experts as u64;
                 let free = free.saturating_sub(std::env::var("ATSE_VRAM_RESERVE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) << 20);
                 let asked = opts.prefill_chunk;
+                // 12-31: room for a prompt read layer by layer, where that pays (layer_pays), lent to experts between prompts
+                if let Some(y) = &c.hyper {
+                    let words = |n: usize| (n.min(opts.max_tokens) * (y.streams * c.hidden + c.hidden + y.streams) * 4) as u64;
+                    let fixed = need + 2 * layer + moe_work(asked);
+                    let all: u64 = exp_bytes.iter().flatten().sum();
+                    let auto = if !layer_pays(all.saturating_sub(free.saturating_sub(fixed)), exp_bytes.len(), asked) { 0 }
+                        else if fixed + words(LAYER_WORDS) <= free { words(LAYER_WORDS) } else { words(4096) };
+                    need += layer_keep_env().unwrap_or(auto);
+                }
                 while opts.prefill_chunk > 512 && need + 2 * layer + moe_work(opts.prefill_chunk) > free {
                     // 4,096 3,072 2,048 1,536 1,024 768 512
                     let t = opts.prefill_chunk;
@@ -3851,6 +3977,23 @@ impl Engine {
                     && std::env::var("ATSE_MOE_ONE_ARENA").map_or(true, |v| v.trim() != "0") {
                     one_arena = true;
                     eprintln!("[atse] MoE split: two staging arenas do not fit next to the work buffers: one");
+                    // 12-31: the pieces were cut for two arenas; with one, the other's memory goes to larger pieces (each piece copies
+                    // the experts once: 6 GB card, 4K prompt in 8 pieces of 512 = 630 tok/s). ATSE_MOE_ONE_ROOM_MIB: room kept in
+                    // this choice; ATSE_MOE_ONE_REPICK=0: as before
+                    if std::env::var("ATSE_MOE_ONE_REPICK").map_or(true, |v| v.trim() != "0") {
+                        let room = std::env::var("ATSE_MOE_ONE_ROOM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20;
+                        let mut t = asked;
+                        // the work estimate is ~600 MiB above what one arena took (6 GB, pieces of 1,024: 5,450 of 5,790 MiB without
+                        // the lent experts): 128 MiB of that are used, so that a few MiB of the desktop do not halve the pieces
+                        while t > opts.prefill_chunk && need + layer + moe_work(t) + room > free + (128 << 20) {
+                            t = if t.is_power_of_two() { t / 4 * 3 } else { t / 3 * 2 }.max(512);
+                        }
+                        opts.prefill_chunk = opts.prefill_chunk.max(t);
+                        if moe_trace() {
+                            eprintln!("[moe plan] one arena: need {} + {} + work {} + room {} MiB against {} free: pieces {}", need >> 20, layer >> 20,
+                                      moe_work(opts.prefill_chunk) >> 20, room >> 20, free >> 20, opts.prefill_chunk);
+                        }
+                    }
                 }
                 if opts.prefill_chunk < asked {
                     share = WorkShare::plan(&ctx, &c, &opts, mtp_on, lean, lean && hyb_kv8);
@@ -3897,6 +4040,13 @@ impl Engine {
                 } else { 0 };
                 if mtp_mem_env() {
                     let mb = |x: u64| x >> 20;
+                    if let Some(sh) = &share {
+                        let few = EngineOptions { prefill_chunk: MOE_DEV_MAX, ..opts.clone() };
+                        let idle = WorkShare::plan(&ctx, &c, &few, mtp_on, lean, lean && hyb_kv8).map_or(Vec::new(), |x| sh.idle(&x));
+                        eprintln!("[atse] shared block at {} words: {:?}; unused by answers: {:?} MiB", opts.prefill_chunk,
+                                  sh.parts.iter().map(|p| (p.0, mb(p.1), mb(p.2))).collect::<Vec<_>>(),
+                                  idle.iter().map(|p| (mb(p.0), mb(p.1))).collect::<Vec<_>>());
+                    }
                     eprintln!("[atse] memory plan: weights and caches outside the experts {} MiB, work allowance {} MiB (shared block {} MiB, apart {} MiB; stream buffers {} MiB)",
                               mb(need), mb(margin), mb(share.as_ref().map_or(0, |s| s.total)), mb(share.as_ref().map_or(0, |s| s.apart)),
                               mb(c.hyper.as_ref().map_or(0, |y| hyper::extra_bytes(&c, y, opts.prefill_chunk, opts.max_tokens))));
@@ -3987,7 +4137,8 @@ impl Engine {
                             + (std::env::var("ATSE_VRAM_ROOM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) << 20),
                         _ => 768 << 20,
                     };
-                    if need + margin > free {
+                    let overflow = false;
+                    if need + margin > free && !overflow {
                         return Err(RuntimeError::Unsupported(format!(
                             "not enough GPU memory: weights + KV cache need {:.0} MiB plus ~{:.0} MiB for work buffers,                              {:.0} MiB are free; lower max_tokens (context) or use a smaller model / format                              (ATSE does not spill to system RAM; ATSE_VRAM_MARGIN_MIB adjusts the allowance)",
                             need as f64 / 1048576.0, margin as f64 / 1048576.0, free as f64 / 1048576.0
@@ -4531,6 +4682,9 @@ impl Engine {
             Some(m) => Some(ctx.alloc(((c.layers - m.first_dense) * MOE_FOLLOW_T * m.top_k * 4) as u64)?),
             None => None,
         };
+        // ATSE_LAYER_READ set: as asked (tests)
+        let layer_cold = std::env::var_os("ATSE_LAYER_READ").is_some() || layer_pays(layers.iter().filter_map(|l| l.moe.as_ref())
+            .flat_map(|m| m.experts.iter()).map(|x| if let ExpertW::Host(hx) = x { moe_stage_bytes(&hx.0) } else { 0 }).sum(), layers.len(), opts.prefill_chunk);
         for m in layers.iter_mut().filter_map(|l| l.moe.as_mut()).filter(|m| m.n_host > 0) {
             m.loan = vec![std::cell::Cell::new(false); m.experts.len()];
             // every split layer can get guests during an answer, also one that starts without any
@@ -4582,11 +4736,17 @@ impl Engine {
             moe_stage_t: stage_min_t.unwrap_or(usize::MAX),
             moe_arena_held: RefCell::new((usize::MAX, Vec::new())),
             moe_arena_copy: std::cell::Cell::new([usize::MAX; 2]),
+            by_layer: std::cell::Cell::new(false),
+            layer_pays: layer_cold,
+            layer_joined: std::cell::Cell::new(usize::MAX),
+            layer_keep: None,
+            layer_host: None,
             moe_guests: RefCell::new(moe_guests),
             moe_conv: RefCell::new(vec![0.0; moe_prior.len()]),
             moe_conv_step: RefCell::new((0, Vec::new())),
             moe_prior,
             moe_heat: RefCell::new(MoeShift::default()),
+            moe_guess: RefCell::new(Vec::new()),
             moe_conv_buf,
             moe_conv_n: std::cell::Cell::new(0),
             moe_conv_on: std::cell::Cell::new(false),
@@ -5437,7 +5597,7 @@ impl Engine {
     }
 
     /// The last lent block back to the driver (its experts run on the CPU again); false when none is lent.
-    fn moe_loan_return(&self) -> Result<bool> {
+    pub(super) fn moe_loan_return(&self) -> Result<bool> {
         self.moe_shift_settle()?;
         let Some(loan) = self.moe_loans.borrow_mut().pop() else { return Ok(false) };
         for &MoePlace { l, e, .. } in &loan.ex {
@@ -5476,6 +5636,9 @@ impl Engine {
         self.moe_loan_lv.set((low + room, high + room));
         let env = std::env::var("ATSE_MOE_LOANS").map_or(true, |v| v.trim() != "0");
         self.moe_loan_on.set(on && env && !self.moe_loan_rank.is_empty());
+        if on && single && self.moe_guess.borrow().is_empty() && moe_guess_most() > 0 {
+            self.moe_guess_build()?;
+        }
         if self.moe_loan_on.get() {
             self.ctx.pool_trim()?;
             self.moe_loans_fill()?;
@@ -5483,6 +5646,54 @@ impl Engine {
             while self.moe_loan_return()? {}
         }
         Ok(self.moe_loans_now())
+    }
+
+    /// The routers of the layers with experts in RAM, read back through the card (one-hot inputs: whatever format they are stored in).
+    fn moe_guess_build(&self) -> Result<()> {
+        const ROWS: usize = 256;
+        let Some(mc) = self.config.moe.as_ref().filter(|m| m.softmax) else { return Ok(()) };
+        let (h, ne, n) = (self.config.hidden, mc.experts, ROWS.min(self.opts.prefill_chunk));
+        let (x, y) = (self.ctx.alloc((n * h * 4) as u64)?, self.ctx.alloc((n * ne * 4) as u64)?);
+        let mut out = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let Some(m) = l.moe.as_ref().filter(|m| m.n_host > 0) else {
+                out.push(None);
+                continue;
+            };
+            let mut w = vec![0f32; ne * h];
+            for a in (0..h).step_by(n) {
+                let c = n.min(h - a);
+                let mut one = vec![0u8; c * h * 4];
+                (0..c).for_each(|r| one[(r * h + a + r) * 4..][..4].copy_from_slice(&1f32.to_le_bytes()));
+                self.ctx.upload_into(x.view().slice(0, (c * h * 4) as u64)?, &one)?;
+                self.linear(&m.router, x.view().slice(0, (c * h * 4) as u64)?, y.view().slice(0, (c * ne * 4) as u64)?, c)?;
+                let v = self.ctx.download_f32(y.view(), c * ne)?;
+                (0..c).for_each(|r| (0..ne).for_each(|e| w[e * h + a + r] = v[r * ne + e]));
+            }
+            out.push(Some(crate::moe_cpu::Guess::new(&w, h)));
+        }
+        *self.moe_guess.borrow_mut() = out;
+        drop((x, y));
+        self.ctx.pool_trim()?;
+        Ok(())
+    }
+
+    /// While the card works on layer `li`: its likely experts, judged by the input `x` of the layer before, into the processor's cache.
+    fn moe_guess_read(&self, li: usize, x: &[f32], t: usize, stop: &(dyn Fn() -> bool + Sync)) -> Vec<usize> {
+        let g = self.moe_guess.borrow();
+        let (Some(Some(g)), Some(m)) = (g.get(li), self.layers[li].moe.as_ref()) else { return Vec::new() };
+        // plain copies: the cells are not for other threads
+        let cold: Vec<bool> = m.experts.iter().enumerate().map(|(e, x)| matches!(x, ExpertW::Host(_))
+            && !m.on_peer.get(e).copied().unwrap_or(false) && !m.guest.get(e).is_some_and(|c| c.get()) && !m.loan.get(e).is_some_and(|c| c.get())).collect();
+        let pool = crate::moe_cpu::pool();
+        let o = g.rank(pool, x, t, &|e| cold[e], moe_guess_most().min(3 * t + 3));
+        let ex: Vec<&crate::moe_cpu::HostExpert> = o.iter().filter_map(|&e| match &m.experts[e] {
+            ExpertW::Host(hx) => Some(&hx.0),
+            _ => None,
+        }).collect();
+        let parts = crate::moe_cpu::Guess::fetch(pool, &ex, stop);
+        // whole experts read, for the trace
+        o[..(parts * ex.len()).checked_div(ex.iter().map(|e| (e.g.n() + e.u.n() + e.d.n()).div_ceil(64)).sum::<usize>()).unwrap_or(0).min(o.len())].to_vec()
     }
 
     /// VRAM check before allocating `need` bytes (ATSE_VRAM_MARGIN_MIB allowance; ended users' pooled memory is
@@ -6469,19 +6680,15 @@ impl Engine {
             let yt = v(&sc.tile, m * rows * 4)?;
             ctx.gemm_bf16(xb, w, yt, m, rows, k, 0.0)?;
             ctx.lse_update(yt, m, rows, r0, targets, state)?;
+            if let Some((k, vals, ids)) = &sc.top {
+                ctx.topk_update(yt, m, rows, r0, *k, v(vals, m * k * 4)?, v(ids, m * k * 4)?)?;
+            }
             r0 += rows;
         }
         Ok(())
     }
 
-    /// Run `tokens` (≤ prefill_chunk) through the model at the current
-    /// position. Writes logits of the last token, or (scoring) updates the
-    /// per-token log-sum-exp state of every token.
-    fn step(&mut self, tokens: &[u32], scoring: Option<&Scoring>) -> Result<()> {
-        let t = tokens.len();
-        if t == 0 || t > self.opts.prefill_chunk {
-            return Err(RuntimeError::Input(format!("step of {t} tokens (chunk {})", self.opts.prefill_chunk)));
-        }
+    fn seq_fits(&self, t: usize) -> Result<()> {
         if self.seq_len + t > self.kv_cap {
             if self.seq_len + t <= self.opts.max_tokens {
                 return Err(RuntimeError::Input(format!(
@@ -6489,47 +6696,28 @@ impl Engine {
             }
             return Err(RuntimeError::Input(format!("sequence would exceed max_tokens = {}", self.opts.max_tokens)));
         }
-        let ts = Instant::now();
-        // A7: the MTP head catches up first (it uses the work buffers)
-        self.mtp_pre(tokens)?;
-        let t_pre = ts.elapsed();
-        if let Some(p) = &self.pics {
-            p.note(&mut self.spans, self.seq_len, tokens);
-        }
-        let ids = self.input_ids(tokens.iter().copied());
-        let pos: Vec<i32> = (self.seq_len..self.seq_len + t).map(|p| p as i32).collect();
-        self.rope_rows(std::iter::once((self.seq_len..self.seq_len + t, &self.spans[..])))?;
-        let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        if self.seq_len == 0 {
-            // Hybrid: a new sequence starts from zero conv and delta-rule states
-            for l in &self.layers {
-                if let Some(x) = &l.lin {
-                    self.ctx.memset(x.conv_state.view(), 0)?;
-                    self.ctx.memset(x.state.view(), 0)?;
-                }
+        Ok(())
+    }
+
+    /// Whether prompts can be read layer by layer: experts partly in RAM, copied to the card for every piece.
+    fn by_layer_ok(&self) -> bool {
+        self.moe_arena.as_ref().is_some_and(|a| a.2) && self.opts.prefill_chunk >= self.moe_stage_t && self.prof.is_none()
+            && self.batch_segs.borrow().is_none() && !self.verify.get() && moe_stats_path().is_none() && moe_dump_dir().is_none()
+            && self.layers.iter().all(|l| l.hc.is_some() && l.moe.is_some()) && self.layer_pays
+    }
+
+    fn zero_states(&self) -> Result<()> {
+        for l in &self.layers {
+            if let Some(x) = &l.lin {
+                self.ctx.memset(x.conv_state.view(), 0)?;
+                self.ctx.memset(x.state.view(), 0)?;
             }
         }
-        self.gather_host_embed(&ids)?;
-        let mut tm = [ts.elapsed(); 3];
-        {
-            let w = &self.work;
-            self.op("upload", || {
-                // 12-29: the processor's part first: the first upload waits until the card has done the piece before
-                self.hyper_upload(&self.words(tokens), self.seq_len)?;
-                tm[0] = ts.elapsed();
-                self.upload_host_embed(&ids)?;
-                tm[1] = ts.elapsed();
-                w.ids.upload(&as_bytes(&ids))?;
-                w.pos.upload(&as_bytes(&pos))?;
-                tm[2] = ts.elapsed();
-                Ok(())
-            })?;
-        }
-        if step_time_env() {
-            eprintln!("[step] {t} at {}: {:.1} ms since the last; draft layer {:.1}, rows {:.1}, words {:.1}, ids {:.1}", self.seq_len,
-                      self.step_end.replace(Instant::now()).elapsed().as_secs_f64() * 1e3, t_pre.as_secs_f64() * 1e3,
-                      (tm[0] - t_pre).as_secs_f64() * 1e3, (tm[1] - tm[0]).as_secs_f64() * 1e3, (tm[2] - tm[1]).as_secs_f64() * 1e3);
-        }
+        Ok(())
+    }
+
+    /// Before a step at `seq_len`: the 8-bit cache's group the sequence now ends in.
+    fn cache_reopen(&mut self) -> Result<()> {
         // ATSE_KVC8=1: a truncation into quantized K groups re-opens the group the sequence now ends in (its rows go
         // back to the f16 ring, dequantized); groups past it are ignored by position.
         if self.kvc8 && self.seq_len < self.kvc8_closed {
@@ -6555,6 +6743,55 @@ impl Engine {
             }
             self.kvc8_closed = self.seq_len / 128 * 128;
         }
+        Ok(())
+    }
+
+    /// Run `tokens` (≤ prefill_chunk) through the model at the current
+    /// position. Writes logits of the last token, or (scoring) updates the
+    /// per-token log-sum-exp state of every token.
+    fn step(&mut self, tokens: &[u32], scoring: Option<&Scoring>) -> Result<()> {
+        let t = tokens.len();
+        if t == 0 || t > self.opts.prefill_chunk {
+            return Err(RuntimeError::Input(format!("step of {t} tokens (chunk {})", self.opts.prefill_chunk)));
+        }
+        self.seq_fits(t)?;
+        let ts = Instant::now();
+        // A7: the MTP head catches up first (it uses the work buffers)
+        self.mtp_pre(tokens)?;
+        let t_pre = ts.elapsed();
+        if let Some(p) = &self.pics {
+            p.note(&mut self.spans, self.seq_len, tokens);
+        }
+        let ids = self.input_ids(tokens.iter().copied());
+        let pos: Vec<i32> = (self.seq_len..self.seq_len + t).map(|p| p as i32).collect();
+        self.rope_rows(std::iter::once((self.seq_len..self.seq_len + t, &self.spans[..])))?;
+        let as_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        if self.seq_len == 0 {
+            // Hybrid: a new sequence starts from zero conv and delta-rule states
+            self.zero_states()?;
+        }
+        self.gather_host_embed(&ids)?;
+        let mut tm = [ts.elapsed(); 3];
+        {
+            let w = &self.work;
+            self.op("upload", || {
+                // 12-29: the processor's part first: the first upload waits until the card has done the piece before
+                self.hyper_upload(&self.words(tokens), self.seq_len)?;
+                tm[0] = ts.elapsed();
+                self.upload_host_embed(&ids)?;
+                tm[1] = ts.elapsed();
+                w.ids.upload(&as_bytes(&ids))?;
+                w.pos.upload(&as_bytes(&pos))?;
+                tm[2] = ts.elapsed();
+                Ok(())
+            })?;
+        }
+        if step_time_env() {
+            eprintln!("[step] {t} at {}: {:.1} ms since the last; draft layer {:.1}, rows {:.1}, words {:.1}, ids {:.1}", self.seq_len,
+                      self.step_end.replace(Instant::now()).elapsed().as_secs_f64() * 1e3, t_pre.as_secs_f64() * 1e3,
+                      (tm[0] - t_pre).as_secs_f64() * 1e3, (tm[1] - tm[0]).as_secs_f64() * 1e3, (tm[2] - tm[1]).as_secs_f64() * 1e3);
+        }
+        self.cache_reopen()?;
         // 1c: experts split GPU / CPU: segment graphs between the per-layer host steps
         if t == 1 && scoring.is_none() && self.moe_seg_graphs && self.prof.is_none() && !self.pics_waiting() {
             if self.moe_seg.is_none() {
@@ -6605,6 +6842,29 @@ impl Engine {
         self.seq_len += t;
         if self.kvc8 {
             self.kvc8_closed = self.seq_len / 128 * 128;
+        }
+        Ok(())
+    }
+
+    /// The step's word rows (and picture rows) into `x` [t][hidden].
+    fn enqueue_words(&self, ids: &[i32], x: DView) -> Result<()> {
+        let (c, ctx, w, t, h) = (&self.config, &self.ctx, &self.work, ids.len(), self.config.hidden);
+        if let Some(eq) = self.packed_table() {
+            let Weights::Quant { p, group, bits, sym, .. } = &eq.w else {
+                return Err(RuntimeError::Unsupported("quantized embedding: not an RTN table".into()));
+            };
+            self.op("embedding", || {
+                Ok(ctx.embed_quant(p.view(), v(&w.ids, t * 4)?, x, t, c.vocab, h, *bits, *group, *sym, ids)?)
+            })?;
+        } else if let Some(embed) = &self.embed {
+            if self.host_embed.is_none() {
+                self.op("embedding", || Ok(ctx.embedding(embed.view(), v(&w.ids, t * 4)?, x, t, h, c.vocab, ids)?))?;
+            }
+        } else if let Some(hf) = &self.host_fast {
+            self.op("embedding", || Ok(ctx.embedding(hf.rows.view(), hf.iota.view(), x, t, h, t, &hf.iota_h[..t])?))?;
+        }
+        if let Some(p) = &self.pics {
+            p.put(ctx, x)?;
         }
         Ok(())
     }
@@ -7174,10 +7434,16 @@ impl Engine {
         let _free = Free(&word, sg.steps.len());
         sg.graphs[0].launch()?;
         self.ctx.flush()?;
+        let mut before: Option<(usize, crate::moe_cpu::Scratch)> = None;   // the last layer's rows and input
         for (i, st) in sg.steps.iter().enumerate() {
             let m = self.layers[st.li].moe.as_ref().expect("a captured MoE layer");
             let t = st.t;
             let t0 = Instant::now();
+            let flag = word(i);
+            let ahead = match before.take().filter(|b| b.0 == t && moe_guess_most() > 0) {
+                Some((_, x)) => self.moe_guess_read(st.li, &x, t, &|| flag.load(Ordering::Relaxed) != 0),
+                None => Vec::new(),
+            };
             let mut n = 0u32;
             while word(i).load(Ordering::Acquire) == 0 {
                 std::hint::spin_loop();
@@ -7193,16 +7459,20 @@ impl Engine {
             let all = unsafe { std::slice::from_raw_parts(hin.as_ptr().cast::<f32>(), t * h + 2 * t * k) };
             let ix: Vec<i32> = all[t * h + t * k..].iter().map(|f| f.to_bits() as i32).collect();
             let slots = self.moe_host_slots(m, &ix, &all[t * h..t * h + t * k], false);
+            if moe_trace() && !ahead.is_empty() {
+                moe_guess_note(t, ahead.len(), ahead.iter().filter(|&&e| ix.contains(&(e as i32))).count());
+            }
             let t1 = Instant::now();
+            let mut xh = crate::moe_cpu::Scratch::f32(t * h);
+            xh.copy_from_slice(&all[..t * h]);
             if !slots.is_empty() {
                 // SAFETY: the card reads hout only after the flag below
                 let out = unsafe { std::slice::from_raw_parts_mut(hout.as_mut_ptr().cast::<f32>(), t * h) };
-                let mut xh = crate::moe_cpu::Scratch::f32(t * h);
-                xh.copy_from_slice(&all[..t * h]);
                 crate::moe_cpu::experts(crate::moe_cpu::pool(), &xh, h, mc.inter, t, &slots, out);
             }
             let t2 = Instant::now();
             word(SIG_LAYERS + i).store(if slots.is_empty() { 1 } else { 2 }, Ordering::SeqCst);
+            before = Some((t, xh));
             if moe_trace() {
                 moe_trace_add(t, [tw, (t1 - t0).as_secs_f64() - tw, (t2 - t1).as_secs_f64(), 0.0], slots.len());
             }
@@ -7483,6 +7753,53 @@ impl Engine {
         Ok(())
     }
 
+    /// This split layer's RAM experts to their staging arena, unless `cp` (the layer each arena holds) says they are there.
+    fn moe_stage_in(&self, mm: &MoeLayer, cp: &mut [usize; 2], beside: bool) -> Result<()> {
+        let ctx = &self.ctx;
+        let Some((arena, amax, _)) = &self.moe_arena else { return Ok(()) };
+        if cp[mm.spar] != mm.layer {
+            self.moe_guest_ok.set(false);
+            if let Some(pb) = mm.pin.as_ref() {
+                let dst = arena.view().slice(mm.spar as u64 * amax, pb.len() as u64)?;
+                // SAFETY: the block is page-locked, owned by the layer and never written after load
+                unsafe { ctx.side_h2d(dst, pb.as_ptr(), pb.len() as u64)? };
+            } else if let Some(ring) = &self.moe_stage_ring {
+                moe_ring_copy(ctx, ring, mm, arena.view(), mm.spar as u64 * amax, beside)?;
+            } else {
+                for (e, ex) in mm.experts.iter().enumerate() {
+                    let ExpertW::Host(hx) = ex else { continue };
+                    let mut p = mm.spar as u64 * amax + mm.soff[e];
+                    for part in [&hx.0.g, &hx.0.u, &hx.0.d].into_iter().flat_map(|q| q.dev_bytes()) {
+                        let n = part.len() as u64;
+                        if n > 0 {
+                            // SAFETY: the host expert lives as long as the engine and is never written
+                            unsafe { ctx.side_h2d(arena.view().slice(p, n)?, part.as_ptr(), n)? };
+                        }
+                        p += (n + 255) & !255;
+                    }
+                }
+            }
+            cp[mm.spar] = mm.layer;
+        }
+        Ok(())
+    }
+
+    /// Layer by layer: this layer's copy runs beside the mixers of its pieces. `first`: before they are enqueued (a page-locked block
+    /// starts now, a ring copy only marks what it has to wait for); then again after them.
+    pub(super) fn moe_stage_ahead(&self, m: &MoeLayer, first: bool) -> Result<()> {
+        if m.stab.is_none() || m.n_host == 0 || self.moe_arena_copy.get()[m.spar] == m.layer {
+            return Ok(());
+        }
+        let ring = m.pin.is_none() && self.moe_stage_ring.is_some() && self.ctx.has_side_ring();
+        if first && ring {
+            return Ok(self.ctx.side_mark()?);
+        }
+        let mut cp = self.moe_arena_copy.get();
+        let r = self.moe_stage_in(m, &mut cp, ring);
+        self.moe_arena_copy.set(cp);
+        r
+    }
+
     fn moe_mlp(&self, l: &Layer, m: &MoeLayer, xn: DView, o: DView, t: usize) -> Result<()> {
         let c = &self.config;
         let mc = c.moe.as_ref().ok_or_else(|| RuntimeError::Unsupported("MoE layer without a MoE config".into()))?;
@@ -7517,8 +7834,10 @@ impl Engine {
                 ctx.silu_mul(gu[0], gu[1], gu[0], t * mc.shared_inter, false)?;
                 self.linear(&l.down, gu[0], so, t)
             });
-            let staged = m.stab.is_some() && self.moe_arena.is_some() && t >= self.moe_stage_t && self.moe_seg_rec.borrow().is_none();
-            let mix = (MOE_MIX_MIN..=moe_mix_t()).contains(&t) && self.moe_mix_ok(m, t, t * h + 2 * t * mc.top_k, mw.logits.bytes());
+            // layer by layer: a prompt's short last piece finds its layer's experts in the arena already
+            let held = self.by_layer.get() && self.moe_arena.as_ref().is_some_and(|a| a.2) && self.moe_arena_copy.get()[m.spar] == m.layer;
+            let staged = m.stab.is_some() && self.moe_arena.is_some() && (t >= self.moe_stage_t || held) && self.moe_seg_rec.borrow().is_none();
+            let mix = !held && (MOE_MIX_MIN..=moe_mix_t()).contains(&t) && self.moe_mix_ok(m, t, t * h + 2 * t * mc.top_k, mw.logits.bytes());
             let staged = staged && !mix;
             let early = moe_early() && m.n_host > 0 && !staged && self.prof.is_none() && self.moe_hio.as_ref().is_some_and(|io| t <= io.2)
                 && mw.logits.bytes() >= ((t * h + 2 * t * mc.top_k) * 4) as u64;
@@ -7550,40 +7869,16 @@ impl Engine {
             }
             // X5c: a prompt chunk: its cold experts to their arena slots, then every expert on the GPU
             if let (Some(stab), Some((arena, amax, pipe))) = (m.stab.as_ref(), self.moe_arena.as_ref()) {
-                if t >= self.moe_stage_t && self.moe_seg_rec.borrow().is_none() && *pipe {
+                if staged && *pipe {
                     // pipelined: this layer's block (unless already copied), the context stream waits for it, then the
                     // next split layer's block starts copying into the other arena while this layer runs
                     self.op("moe.stage", || {
                         let mut cp = self.moe_arena_copy.get();
-                        let copy = |mm: &MoeLayer, cp: &mut [usize; 2]| -> Result<()> {
-                            if cp[mm.spar] != mm.layer {
-                                self.moe_guest_ok.set(false);
-                                if let Some(pb) = mm.pin.as_ref() {
-                                    let dst = arena.view().slice(mm.spar as u64 * amax, pb.len() as u64)?;
-                                    // SAFETY: the block is page-locked, owned by the layer and never written after load
-                                    unsafe { ctx.side_h2d(dst, pb.as_ptr(), pb.len() as u64)? };
-                                } else if let Some(ring) = &self.moe_stage_ring {
-                                    moe_ring_copy(ctx, ring, mm, arena.view(), mm.spar as u64 * amax)?;
-                                } else {
-                                    for (e, ex) in mm.experts.iter().enumerate() {
-                                        let ExpertW::Host(hx) = ex else { continue };
-                                        let mut p = mm.spar as u64 * amax + mm.soff[e];
-                                        for part in [&hx.0.g, &hx.0.u, &hx.0.d].into_iter().flat_map(|q| q.dev_bytes()) {
-                                            let n = part.len() as u64;
-                                            if n > 0 {
-                                                // SAFETY: the host expert lives as long as the engine and is never written
-                                                unsafe { ctx.side_h2d(arena.view().slice(p, n)?, part.as_ptr(), n)? };
-                                            }
-                                            p += (n + 255) & !255;
-                                        }
-                                    }
-                                }
-                                cp[mm.spar] = mm.layer;
-                            }
-                            Ok(())
-                        };
-                        copy(m, &mut cp)?;
-                        ctx.side_join()?;
+                        self.moe_stage_in(m, &mut cp, false)?;
+                        // a layer's later pieces: the copy has been waited for; a second wait would be for the next layer's
+                        if !(held && self.layer_joined.replace(m.layer) == m.layer) {
+                            ctx.side_join()?;
+                        }
                         let li = self.layers.iter().position(|x| std::ptr::eq(x, l)).unwrap_or(0);
                         fn split(x: &Layer) -> Option<&MoeLayer> {
                             x.moe.as_ref().filter(|q| q.stab.is_some())
@@ -7591,7 +7886,7 @@ impl Engine {
                         let next = self.layers[li + 1..].iter().find_map(split)
                             .or_else(|| self.layers[..li].iter().find_map(split));
                         if let Some(nm) = next.filter(|nm| nm.spar != m.spar && nm.pin.is_some()) {
-                            copy(nm, &mut cp)?;
+                            self.moe_stage_in(nm, &mut cp, false)?;
                         }
                         self.moe_arena_copy.set(cp);
                         if let Some(b) = self.moe_conv_buf.as_ref().filter(|_| m.layer + mc.first_dense < c.layers) {
@@ -7901,23 +8196,7 @@ impl Engine {
         let o = v(&w.o, t * h * 4)?;
         let g = v(&w.g, t.min(self.mlp_tile.unwrap_or(t)) * i * 4)?;
         let posv = v(&w.pos, t * 4)?;
-        if let Some(eq) = self.packed_table() {
-            let Weights::Quant { p, group, bits, sym, .. } = &eq.w else {
-                return Err(RuntimeError::Unsupported("quantized embedding: not an RTN table".into()));
-            };
-            self.op("embedding", || {
-                Ok(ctx.embed_quant(p.view(), v(&w.ids, t * 4)?, x, t, c.vocab, h, *bits, *group, *sym, ids)?)
-            })?;
-        } else if let Some(embed) = &self.embed {
-            if self.host_embed.is_none() {
-                self.op("embedding", || Ok(ctx.embedding(embed.view(), v(&w.ids, t * 4)?, x, t, h, c.vocab, ids)?))?;
-            }
-        } else if let Some(hf) = &self.host_fast {
-            self.op("embedding", || Ok(ctx.embedding(hf.rows.view(), hf.iota.view(), x, t, h, t, &hf.iota_h[..t])?))?;
-        }
-        if let Some(p) = &self.pics {
-            p.put(&ctx, x)?;
-        }
+        self.enqueue_words(ids, x)?;
         // Track 1.1 (opt-in ATSE_DECODE_ANQ=1): fused single-token prologues; the residual add after down is deferred
         // into the next layer's fused add + norm + quantization (`pending`)
         let anq = t == 1 && decode_q8() && decode_anq() && ctx.has_anq() && !Context::q8_res() && q8_res_roles().is_none()
@@ -8291,6 +8570,20 @@ impl Engine {
     /// head runs in vocabulary tiles with an online log-sum-exp on the GPU,
     /// so no [chunk, vocab] logits buffer is allocated.
     pub fn score(&mut self, tokens: &[u32]) -> Result<Vec<f64>> {
+        Ok(self.score_run(tokens, 0)?.0)
+    }
+
+    /// What a small model that learns from this one needs (12-30). For every position of a fresh text the `k` most likely next tokens
+    /// and their log-probabilities (over the whole vocabulary), both [tokens, k], most likely first.
+    pub fn teacher_scores(&mut self, tokens: &[u32], k: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+        if !(1..=64).contains(&k) || k > self.config.vocab {
+            return Err(RuntimeError::Input(format!("teacher_scores: k = {k} (1..64)")));
+        }
+        let (_, ids, logp) = self.score_run(tokens, k)?;
+        Ok((ids, logp))
+    }
+
+    fn score_run(&mut self, tokens: &[u32], k: usize) -> Result<(Vec<f64>, Vec<u32>, Vec<f32>)> {
         self.validate(tokens)?;
         self.reset();
         let vocab = self.config.vocab;
@@ -8300,7 +8593,12 @@ impl Engine {
             targets: self.ctx.alloc((chunk * 4) as u64)?,
             state: self.ctx.alloc((chunk * 12) as u64)?,
             tile: self.ctx.alloc(tile_bytes as u64)?,
+            top: match k {
+                0 => None,
+                _ => Some((k, self.ctx.alloc((chunk * k * 4) as u64)?, self.ctx.alloc((chunk * k * 4) as u64)?)),
+            },
         };
+        let (mut top_ids, mut top_logp) = (Vec::with_capacity(tokens.len() * k), Vec::with_capacity(tokens.len() * k));
         let mut out = Vec::with_capacity(tokens.len().saturating_sub(1));
         let mut start = 0;
         while start < tokens.len() {
@@ -8310,6 +8608,10 @@ impl Engine {
             sc.targets.upload(&targets.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
             let init: Vec<u8> = (0..n).flat_map(|_| [f32::NEG_INFINITY, 0.0, f32::NAN]).flat_map(|x| x.to_le_bytes()).collect();
             sc.state.upload(&init)?;
+            if let Some((k, vals, ids)) = &sc.top {
+                vals.upload(&f32::NEG_INFINITY.to_le_bytes().repeat(chunk * k))?;
+                ids.upload(&(-1i32).to_le_bytes().repeat(chunk * k))?;
+            }
             self.tokens_ahead(&tokens[end..]);
             self.step(&tokens[start..end], Some(&sc))?;
             let st = self.ctx.download_f32(sc.state.view(), n * 3)?;
@@ -8318,9 +8620,17 @@ impl Engine {
                     out.push(s[2] as f64 - (s[0] as f64 + (s[1] as f64).ln()));
                 }
             }
+            if let Some((k, vals, ids)) = &sc.top {
+                let vals = self.ctx.download_f32(vals.view(), n * k)?;
+                top_ids.extend(self.ctx.download_i32(ids.view(), n * k)?.into_iter().map(|x| x as u32));
+                for (j, row) in vals.chunks(*k).enumerate() {
+                    let lz = st[j * 3] as f64 + (st[j * 3 + 1] as f64).ln();
+                    top_logp.extend(row.iter().map(|&x| (x as f64 - lz) as f32));
+                }
+            }
             start = end;
         }
-        Ok(out)
+        Ok((out, top_ids, top_logp))
     }
 
     fn sample(&self, logits_on_gpu: bool, sampling: Sampling, rng: &mut u64) -> Result<u32> {
@@ -8506,10 +8816,24 @@ impl Engine {
             self.snaps.swap_remove(i).buf
         } else if let Some(b) = self.snap_free.pop() {
             b
-        } else if snapshots_on_host() {
-            SnapBuf::Host(self.ctx.pinned(self.snapshot_bytes() as usize)?)
         } else {
-            SnapBuf::Gpu(self.ctx.alloc(self.snapshot_bytes())?)
+            // 12-31: no memory for another one (page-locked memory runs out on a small card): the ones there take turns, and
+            // without any the prompt is read as if snapshots were off
+            let new = if snapshots_on_host() {
+                self.ctx.pinned(self.snapshot_bytes() as usize).map(SnapBuf::Host)
+            } else {
+                self.ctx.alloc(self.snapshot_bytes()).map(SnapBuf::Gpu)
+            };
+            match new {
+                Ok(b) => b,
+                Err(_) => {
+                    self.snap_cap = self.snaps.len();
+                    match (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].tick) {
+                        Some(i) => self.snaps.swap_remove(i).buf,
+                        None => return Ok(false),
+                    }
+                }
+            }
         };
         self.snap_copy(&mut buf, true)?;
         self.snaps.push(HybSnap { pos: self.seq_len, tick, buf });

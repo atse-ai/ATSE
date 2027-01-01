@@ -1,0 +1,24 @@
+[package]
+name = "atse-engine-core"
+description = "Text in, text out on the ATSE engine: model, chat template, tokenizer, many requests at once."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+atse-grammar = { path = "../../crates/atse-grammar" }
+atse-runtime = { path = "../../crates/atse-runtime" }
+atse-cuda = { path = "../../crates/atse-cuda" }
+atse-shards = { path = "../../crates/atse-shards" }
+serde.workspace = true
+serde_json.workspace = true
+# the tokenizer and regex library the Python server uses, so both give the same tokens
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["preserve_order", "loop_controls", "json"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+# NVIDIA's cuBLAS, fetched once when the program asks for it (cublas.rs)
+ureq = "2"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+libloading = "0.8"

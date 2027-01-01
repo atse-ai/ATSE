@@ -272,41 +272,6 @@ impl Context {
         self.check(unsafe { f(self.raw(), x.ptr, o.ptr, inject.ptr, i32c(t)?, i32c(streams)?, i32c(hidden)?) })
     }
 
-    /// 12-28: [`Self::hc_add_norm`] and [`Self::hc_mix_inject`] are in this backend build and take this shape.
-    pub fn has_hc_fused(&self, streams: usize, hidden: usize) -> bool {
-        self.api().hc_add_norm.is_some() && self.api().hc_mix_inject.is_some() && streams == 4 && hidden % 256 == 0 && hidden <= 2048
-    }
-
-    /// [`Self::hc_add`] then [`Self::hc_norm`] in one pass, with the same bits.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hc_add_norm(&self, x: DView, o: DView, inject: DView, w: DView, y: DView, t: usize, streams: usize, hidden: usize,
-                       eps: f32) -> Result<()> {
-        let f = self.api().hc_add_norm.ok_or_else(|| bad("hc_add_norm: not in this CUDA backend build"))?;
-        let c = (streams * hidden) as u64 * F32;
-        x.need(t as u64 * c, "hc_add_norm x")?;
-        y.need(t as u64 * c, "hc_add_norm y")?;
-        w.need(c, "hc_add_norm w")?;
-        o.need((t * hidden) as u64 * F32, "hc_add_norm o")?;
-        inject.need((t * streams) as u64 * F32, "hc_add_norm inject")?;
-        // SAFETY: sizes checked above.
-        self.check(unsafe { f(self.raw(), x.ptr, o.ptr, inject.ptr, w.ptr, y.ptr, i32c(t)?, i32c(streams)?, i32c(hidden)?, eps) })
-    }
-
-    /// [`Self::hc_mix`] with its inject weights in one pass, with the same bits.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hc_mix_inject(&self, xn: DView, up: DView, inj: DView, mixed: DView, inject: DView, t: usize, streams: usize,
-                         hidden: usize) -> Result<()> {
-        let f = self.api().hc_mix_inject.ok_or_else(|| bad("hc_mix_inject: not in this CUDA backend build"))?;
-        let c = (streams * hidden) as u64 * F32;
-        xn.need(t as u64 * c, "hc_mix_inject xn")?;
-        up.need(t as u64 * c, "hc_mix_inject up")?;
-        inj.need(streams as u64 * c, "hc_mix_inject inj")?;
-        mixed.need((t * hidden) as u64 * F32, "hc_mix_inject mixed")?;
-        inject.need((t * streams) as u64 * F32, "hc_mix_inject inject")?;
-        // SAFETY: sizes checked above.
-        self.check(unsafe { f(self.raw(), xn.ptr, up.ptr, inj.ptr, mixed.ptr, inject.ptr, i32c(t)?, i32c(streams)?, i32c(hidden)?) })
-    }
-
     /// The n-gram memory's contribution, added to `x`: `key` [t][C] (overwritten) and `val` [t][hidden] are the
     /// projections of the looked-up rows; `norms` = key, query, conv norm weights [C] (1 + w); `conv` [C][4];
     /// `scratch` [t][C]; `hist` [HC_HIST][C] is the sequence's state.

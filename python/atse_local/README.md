@@ -40,6 +40,15 @@ atse run qwen3-8b:int4-g64                     # the terminal app with this mode
 atse serve qwen3-8b:int4-g64                   # OpenAI-compatible API at http://127.0.0.1:8080/v1
 ```
 
+## An agent in your folder
+
+```
+atse agent qwen3.6-35b-a3b --folder ./my-project
+```
+
+The model lists, searches and reads the files of that one folder, and changes them after you said yes to each change; `/undo` puts a whole job back. Commands run
+only when you say yes to that command. `--helpers 3` lets it hand parts of a question to helpers that read at the same time; on one card the model alone was faster on the reading job we timed, so this is off unless you ask for it. `--read-only` takes changes and commands away.
+
 ## Quant types
 
 Smaller quants use less memory and run faster; larger ones answer better. `convert` without `--quant` picks the

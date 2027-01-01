@@ -894,6 +894,16 @@ fn quant_natural(x: &[f32], c: &[f32], q: &mut [i8], s: &mut [f32]) {
 /// 12-27, the 4-bit dot trellis: rows r0..r1 for up to TILE inputs, exact weights and int32 block sums (as the card's one-word
 /// kernel): y[j * (r1 - r0) + i - r0].
 fn dot_rows(m: &HostNra, r0: usize, r1: usize, xs: &[(&[i8], &[f32])], y: &mut [f32]) {
+    // tests only, ATSE_DOT_CPU=9: reads the rows and calculates nothing: how fast an expert could be with a free calculation
+    if cfg!(test) && dot_kernel() == 9 {
+        let w = r1 - r0;
+        for i in r0..r1 {
+            let (a, b) = (&m.words[i * m.wpr..(i + 1) * m.wpr], &m.words[m.n * m.wpr + i * m.mpr..m.n * m.wpr + (i + 1) * m.mpr]);
+            let v = a.iter().chain(b).step_by(8).fold(0u32, |z, &x| z ^ x);
+            (0..xs.len()).for_each(|j| y[j * w + i - r0] = (v & 255) as f32 * 1e-3);
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if simd() {
         // SAFETY: the CPU's features are checked at run time.
@@ -1854,6 +1864,257 @@ impl Drop for Scratch {
     }
 }
 
+// ------------------------------------------------------------------------ guessing the next layer's experts (12-31)
+
+/// Logical CPUs that share one L3 cache (CPUID), 0 = unknown.
+fn l3_share() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let v = __cpuid(0);
+        let leaf = if v.ebx == 0x6874_7541 { 0x8000_001d } else if v.ebx == 0x756e_6547 { 4 } else { return 0 };
+        if __cpuid(leaf & 0x8000_0000).eax < leaf {
+            return 0;
+        }
+        for i in 0..8 {
+            let r = __cpuid_count(leaf, i);
+            match (r.eax & 31, r.eax >> 5 & 7) {
+                (0, _) => break,
+                (_, 3) => return (r.eax >> 14 & 0xfff) as usize + 1,
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
+/// Caches the workers are spread over, and logical CPUs per cache. The tasks of a row range always go to the same cache first, so
+/// what [`Guess::fetch`] read ahead is found there. One cache: no difference.
+fn sides() -> (usize, usize) {
+    static V: OnceLock<(usize, usize)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |v| v.get());
+        // ATSE_MOE_L3: logical CPUs per L3 cache, for tests (0: as one cache)
+        let share = std::env::var("ATSE_MOE_L3").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(l3_share);
+        if share == 0 || share >= logical { (1, logical.max(1)) } else { (logical.div_ceil(share).min(8), share) }
+    })
+}
+
+fn current_cpu() -> usize {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcessorNumber() -> u32;
+        }
+        // SAFETY: plain Win32 call
+        unsafe { GetCurrentProcessorNumber() as usize }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn sched_getcpu() -> i32;
+        }
+        // SAFETY: plain libc call
+        unsafe { sched_getcpu().max(0) as usize }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// Tasks 0 .. n shared out by cache: cache s starts with its own stretch and then helps the others.
+struct Split {
+    next: [AtomicUsize; 8],
+    n: usize,
+    k: usize,
+    share: usize,
+}
+
+impl Split {
+    fn new(n: usize) -> Split {
+        let (k, share) = sides();
+        Split { next: std::array::from_fn(|s| AtomicUsize::new(n * s.min(k) / k)), n, k, share }
+    }
+
+    fn side(&self) -> usize {
+        if self.k == 1 { 0 } else { (current_cpu() / self.share).min(self.k - 1) }
+    }
+
+    /// One task for this thread; None when all are taken. `help`: also other caches' tasks.
+    fn take(&self, help: bool) -> Option<usize> {
+        let s = self.side();
+        for d in 0..if help { self.k } else { 1 } {
+            let q = (s + d) % self.k;
+            let end = self.n * (q + 1) / self.k;
+            if self.next[q].load(Ordering::Relaxed) < end {
+                let i = self.next[q].fetch_add(1, Ordering::Relaxed);
+                if i < end {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// f(0..n), every task once, each by the cache its number belongs to if that one has time.
+fn run_split(pool: &Pool, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if sides().0 == 1 || pool.threads() == 1 {
+        return pool.run(n, f);
+    }
+    let q = Split::new(n);
+    // n calls and n tasks: a call finds every stretch empty only if n other calls have taken one
+    pool.run(n, &|_| f(q.take(true).expect("as many tasks as calls")));
+}
+
+/// Reads bytes into this core's cache; false: `stop` came.
+#[inline]
+fn warm(b: &[u8], stop: &dyn Fn() -> bool) -> bool {
+    for c in b.chunks(4096) {
+        if stop() {
+            return false;
+        }
+        let mut x = 0u8;
+        for l in c.iter().step_by(64) {
+            // SAFETY: a valid reference; volatile so that the read is not removed
+            x ^= unsafe { std::ptr::read_volatile(l) };
+        }
+        std::hint::black_box(x);
+    }
+    true
+}
+
+impl HostMat {
+    /// The bytes rows_tile reads for rows r0 .. r1 (codes, then scales).
+    fn row_bytes(&self, r0: usize, r1: usize) -> [&[u8]; 2] {
+        fn cut(b: &[u8], n: usize, r0: usize, r1: usize) -> &[u8] {
+            let w = b.len() / n.max(1);
+            &b[r0 * w..r1 * w]
+        }
+        match self {
+            HostMat::Nra(m) => {
+                let w = m.words_bytes();
+                let (a, b) = w.split_at((m.n * m.wpr * 4).min(w.len()));
+                [cut(a, m.n, r0, r1), cut(b, m.n, r0, r1)]
+            }
+            HostMat::Q6(m) => {
+                // SAFETY: f32 slice reinterpreted as its bytes
+                let s = unsafe { std::slice::from_raw_parts(m.scales.as_ptr().cast::<u8>(), m.scales.len() * 4) };
+                [cut(m.dev_codes(), m.n, r0, r1), cut(s, m.n, r0, r1)]
+            }
+            HostMat::Bf16(m) => [cut(m.bytes(), self.n(), r0, r1), &[]],
+        }
+    }
+}
+
+/// A layer's router in 8 bits (one scale a row), to guess the layer's experts from the input of the layer before it. The guess only
+/// decides what is read into the cache early: results never depend on it.
+pub struct Guess {
+    w: Vec<i8>,
+    s: Vec<f32>,
+    h: usize,
+}
+
+impl Guess {
+    /// w: router weights [experts][h].
+    pub fn new(w: &[f32], h: usize) -> Guess {
+        let (mut q, mut s) = (Vec::with_capacity(w.len()), Vec::with_capacity(w.len() / h));
+        for r in w.chunks_exact(h) {
+            let m = r.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30) / 127.0;
+            s.push(m);
+            q.extend(r.iter().map(|v| (v / m).round() as i8));
+        }
+        Guess { w: q, s, h }
+    }
+
+    fn dot(w: &[i8], x: &[f32]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if simd() {
+            // SAFETY: checked above
+            return unsafe { dot_i8_f32(w, x) };
+        }
+        w.iter().zip(x).map(|(&a, &b)| a as f32 * b).sum()
+    }
+
+    /// The likeliest experts of `cold` for the t rows of x, best first, at most `most`.
+    pub fn rank(&self, pool: &Pool, x: &[f32], t: usize, cold: &(dyn Fn(usize) -> bool + Sync), most: usize) -> Vec<usize> {
+        let (h, ne) = (self.h, self.s.len());
+        let mut y = vec![0f32; t * ne];
+        let yp = SyncPtr(y.as_mut_ptr());
+        let yp = &yp;
+        const PART: usize = 16;
+        pool.run(ne.div_ceil(PART), &|p| {
+            for e in p * PART..((p + 1) * PART).min(ne) {
+                for r in 0..t {
+                    let v = Self::dot(&self.w[e * h..(e + 1) * h], &x[r * h..(r + 1) * h]) * self.s[e];
+                    // SAFETY: entry (r, e) belongs to this task only
+                    unsafe { *yp.0.add(r * ne + e) = v };
+                }
+            }
+        });
+        let mut p = vec![0f32; ne];
+        for r in y.chunks_exact(ne) {
+            let m = r.iter().fold(f32::MIN, |m, &v| m.max(v));
+            let e: Vec<f32> = r.iter().map(|v| (v - m).exp()).collect();
+            let z = 1.0 / e.iter().sum::<f32>();
+            p.iter_mut().zip(&e).for_each(|(a, b)| *a += b * z);
+        }
+        let mut o: Vec<usize> = (0..ne).filter(|&e| cold(e)).collect();
+        let n = most.min(o.len());
+        if n > 0 && n < o.len() {
+            o.select_nth_unstable_by(n - 1, |&a, &b| p[b].total_cmp(&p[a]));
+        }
+        o.truncate(n);
+        o.sort_unstable_by(|&a, &b| p[b].total_cmp(&p[a]));
+        o
+    }
+
+    /// Reads the guessed experts into the caches of the cores that will compute their rows, until `stop`. Returns the parts read.
+    pub fn fetch(pool: &Pool, ex: &[&HostExpert], stop: &(dyn Fn() -> bool + Sync)) -> usize {
+        let k = sides().0;
+        // per cache: experts in order, each one's stretch of the gate, up and down rows in parts as the tasks of `experts`
+        let mut parts: Vec<Vec<(&HostMat, usize, usize)>> = vec![Vec::new(); k];
+        for e in ex {
+            for (m, rows) in [(&e.g, GU_ROWS), (&e.u, GU_ROWS), (&e.d, DN_ROWS)] {
+                let n = m.n().div_ceil(rows);
+                for (s, v) in parts.iter_mut().enumerate() {
+                    v.extend((n * s / k..n * (s + 1) / k).map(|c| (m, c * rows, ((c + 1) * rows).min(m.n()))));
+                }
+            }
+        }
+        let next: Vec<AtomicUsize> = (0..k).map(|_| AtomicUsize::new(0)).collect();
+        let (read, share) = (AtomicUsize::new(0), sides().1);
+        pool.run(pool.threads(), &|_| {
+            let s = if k == 1 { 0 } else { (current_cpu() / share).min(k - 1) };
+            while let Some(&(m, r0, r1)) = parts[s].get(next[s].fetch_add(1, Ordering::Relaxed)) {
+                if !m.row_bytes(r0, r1).into_iter().all(|b| warm(b, stop)) {
+                    return;
+                }
+                read.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        read.into_inner()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_f32(w: &[i8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = w.len().min(x.len()) / 32 * 32;
+    let mut a = [_mm256_setzero_ps(); 4];
+    for i in (0..n).step_by(32) {
+        for (j, a) in a.iter_mut().enumerate() {
+            let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(w.as_ptr().add(i + j * 8).cast())));
+            *a = _mm256_fmadd_ps(c, _mm256_loadu_ps(x.as_ptr().add(i + j * 8)), *a);
+        }
+    }
+    sum8(_mm256_add_ps(_mm256_add_ps(a[0], a[1]), _mm256_add_ps(a[2], a[3])))
+        + w[n..].iter().zip(&x[n..]).map(|(&a, &b)| a as f32 * b).sum::<f32>()
+}
+
 /// out[t][h] = sum over `slots` (token, expert, routing weight) of w * down(silu(gate x) * up x). out is overwritten
 /// (zero for tokens without a slot). x: [t][h]. Slots are grouped by expert, so a prompt step decodes each weight
 /// block once per TILE tokens routed to that expert.
@@ -1929,10 +2190,11 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     {
         let gp = SyncPtr(gu.as_mut_ptr());
         let (gp, xq, xsc, tiles) = (&gp, xq.as_i8(), &xsc, &tiles);
-        pool.run(tiles.len() * 2 * gch, &|task| {
+        // numbered by rows first: a cache keeps the same rows of every expert (run_split)
+        run_split(pool, tiles.len() * 2 * gch, &|task| {
             let tt = std::time::Instant::now();
-            let (ti, rest) = (task / (2 * gch), task % (2 * gch));
-            let (part, ch) = (rest / gch, rest % gch);
+            let (ch, rest) = (task / (2 * tiles.len()), task % (2 * tiles.len()));
+            let (ti, part) = (rest / 2, rest % 2);
             let tile = tiles[ti];
             let ex = slots[tile[0]].1;
             let m = if part == 0 { &ex.g } else { &ex.u };
@@ -1974,7 +2236,7 @@ pub fn experts(pool: &Pool, x: &[f32], h: usize, inter: usize, t: usize, slots: 
     let dch = h.div_ceil(DN_ROWS);
     let op = SyncPtr(out.as_mut_ptr());
     let (op, aq, asc, tiles) = (&op, aq.as_i8(), &asc, &tiles);
-    pool.run(dch, &|ch| {
+    run_split(pool, dch, &|ch| {
         let (r0, r1) = (ch * DN_ROWS, ((ch + 1) * DN_ROWS).min(h));
         let w = r1 - r0;
         let mut y = [0f32; TILE * DN_ROWS];
@@ -2241,6 +2503,38 @@ mod tests {
     }
 
     /// Real 35B-A3B expert shapes: one decode step (4 cold slots) and one 512-token prompt chunk (~2,800 slots).
+    /// cargo test --release -p atse-runtime bench_read_ahead -- --ignored --nocapture: 12 experts of one step out of 1.5 GB, some of them read ahead.
+    #[test]
+    #[ignore]
+    fn bench_read_ahead() {
+        let (h, inter, n) = (2048usize, 512usize, 900usize);
+        let codes = |a: usize, b: usize, s: usize| -> HostMat {
+            let mut p: Vec<u8> = (0..a * b * 5 / 8).map(|i| (i * 31 + s * 7) as u8).collect();
+            p.extend((0..a * (b / 128)).flat_map(|_| half::f16::from_f32(0.01).to_le_bytes()));
+            HostMat::Q6(HostQ6::new(&p, a, b, 5).unwrap())
+        };
+        let ex: Vec<HostExpert> = (0..n).map(|i| HostExpert { g: codes(inter, h, i), u: codes(inter, h, i + 1), d: codes(h, inter, i + 2) }).collect();
+        let x: Vec<f32> = (0..4 * h).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
+        let (pool, mut out) = (pool(), vec![0f32; 4 * h]);
+        println!("L3 shared by {} CPUs, sides {:?}, {} threads", l3_share(), sides(), pool.threads());
+        for ahead in [0usize, 3, 6, 12, 0, 3, 6, 12] {
+            let (mut us, mut rd) = (Vec::new(), Vec::new());
+            for r in 0..n / 12 {
+                let pick: Vec<&HostExpert> = (0..12).map(|j| &ex[(r * 12 + j) % n]).collect();
+                let slots: Vec<(usize, &HostExpert, f32)> = pick.iter().enumerate().map(|(j, e)| (j % 4, *e, 0.1)).collect();
+                let t = std::time::Instant::now();
+                Guess::fetch(pool, &pick[..ahead], &|| false);
+                rd.push(t.elapsed().as_secs_f64() * 1e6);
+                let t = std::time::Instant::now();
+                experts(pool, &x, h, inter, 4, &slots, &mut out);
+                us.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            us.sort_by(f64::total_cmp);
+            rd.sort_by(f64::total_cmp);
+            println!("{ahead:2} of 12 read ahead in {:.0} us: the step takes {:.0} us", rd[rd.len() / 2], us[us.len() / 2]);
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_real_shapes() {

@@ -12,6 +12,7 @@ use atse_format::{Encoding, QuantParams};
 
 use super::{v, Engine, Linear, Loader, SeqState};
 use crate::config::{HyperCfg, ModelConfig, NgramCfg};
+use crate::pictures::{rope_at, LEAD};
 use crate::row_file::{Job, Part, RowFile};
 use crate::{Result, RuntimeError};
 
@@ -383,7 +384,6 @@ fn step_kernels() -> bool {
     *V.get_or_init(|| std::env::var("ATSE_HC_STEP").map_or(true, |v| v.trim() != "0"))
 }
 
-/// 12-28: ATSE_HC_FUSE=1: the stream mixers of prompt pieces with two kernels less (same bits). Off until measured.
 /// 12-29: prompt pieces keep the normalized streams and the gates as half-size numbers, so a pass of the same buffers holds twice the
 /// tokens: Qwen4 at 12K 6,600 -> 6,975 words/s, same loss. ATSE_HC_HALF=0: full size.
 fn half_streams() -> bool {
@@ -394,11 +394,6 @@ fn half_streams() -> bool {
 /// ATSE_LATE_ROWS=0: a prompt's first piece waits for its table rows before its first layer (comparison).
 fn late_rows() -> bool {
     std::env::var("ATSE_LATE_ROWS").map_or(true, |v| v.trim() != "0")
-}
-
-fn fused_kernels() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("ATSE_HC_FUSE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Tokens per pass of a stream mixer or the n-gram memory (12-24): their work rows, 32 KB a token, are written and read back
@@ -826,12 +821,315 @@ impl Engine {
     pub(super) fn read_pieces(&mut self, tokens: &[u32]) -> Result<()> {
         let n = self.opts.prefill_chunk;
         let after = self.hyper.as_ref().and_then(|h| h.ple.as_ref()).map_or(Vec::new(), |p| p.next.take());
-        for (i, piece) in tokens.chunks(n).enumerate() {
-            let rest = &tokens[((i + 1) * n).min(tokens.len())..];
-            self.tokens_ahead(if rest.is_empty() { &after } else { rest });
+        let mut group = self.layer_group();
+        let mut at = 0;
+        let mut back = false;
+        if tokens.len() > n && group > n {
+            back = self.layer_borrow(tokens.len().min(group))?;
+            let row = self.layer_row();
+            match &self.layer_keep {
+                // all of it at once, or as many whole pieces as fit
+                Some(b) if (b.bytes() as usize) < tokens.len().min(group) * row => group = b.bytes() as usize / row / n * n,
+                Some(_) => {}
+                // through system memory it pays only for small pieces (Qwen4 at 8 GB, 12K: 2,048 words 2,815 -> 3,568 words/s,
+                // 4,096 words 4,105 -> 2,947)
+                None if n > 2048 => group = n,
+                None => {}
+            }
+        }
+        let r = self.read_groups(tokens, &after, group, &mut at);
+        if self.layer_keep.is_some() {
+            let _ = self.ctx.synchronize();
+            self.layer_keep = None;
+            self.ctx.pool_trim()?;
+        }
+        if back && r.is_ok() {
+            self.moe_loans_fill()?;
+        }
+        r
+    }
+
+    /// Card memory a word takes while a prompt is read layer by layer: its streams, the experts' input, the streams' scales.
+    fn layer_row(&self) -> usize {
+        self.hyper.as_ref().map_or(1, |y| (y.streams * self.config.hidden + self.config.hidden + y.streams) * 4)
+    }
+
+    /// Card memory for the streams of `total` words: the free memory above the low mark, then lent blocks. At least two pieces, else
+    /// nothing is taken. True: blocks came back, to be lent again after the prompt.
+    fn layer_borrow(&mut self, total: usize) -> Result<bool> {
+        let (n, row) = (self.opts.prefill_chunk, self.layer_row());
+        let low = self.moe_loan_lv.get().0;
+        let room = |s: &Self| s.ctx.mem_free_now().map_or(0, |f| f.saturating_sub(low)) as usize;
+        let lent = self.moe_loans_now().1 as usize;
+        let mut free = room(self);
+        let fit = total.min((free + lent) / row / n * n);
+        if low == 0 || fit <= n {
+            return Ok(false);
+        }
+        let mut back = false;
+        while free < fit * row && self.moe_loan_return()? {
+            back = true;
+            free = room(self);
+        }
+        let fit = if fit <= free / row { fit } else { free / row / n * n };
+        if fit > n {
+            self.layer_keep = self.ctx.alloc((fit * row) as u64).ok();
+        }
+        if super::step_time_env() {
+            eprintln!("[layers] {total} words want {} MiB: {} MiB lent, {} MiB taken", (total * row) >> 20, lent >> 20,
+                      self.layer_keep.as_ref().map_or(0, |b| b.bytes() >> 20));
+        }
+        Ok(back)
+    }
+
+    fn read_groups(&mut self, tokens: &[u32], after: &[u32], group: usize, at: &mut usize) -> Result<()> {
+        let n = self.opts.prefill_chunk;
+        while *at < tokens.len() {
+            let left = &tokens[*at..];
+            if left.len() > n && group > n {
+                let g = &left[..left.len().min(group)];
+                let rest = &left[g.len()..];
+                if self.read_layers(g, if rest.is_empty() { after } else { rest })? {
+                    *at += g.len();
+                    continue;
+                }
+            }
+            let piece = &left[..left.len().min(n)];
+            let rest = &left[piece.len()..];
+            self.tokens_ahead(if rest.is_empty() { after } else { rest });
             self.step(piece, None)?;
+            *at += piece.len();
         }
         Ok(())
+    }
+
+    /// 12-31: tokens of a prompt that go through one layer before the next layer starts, so that a layer's experts are copied to
+    /// the card once and not once a piece. One piece: this model or setting reads piece by piece. ATSE_LAYER_READ=0: off;
+    /// another number: the tokens.
+    pub fn layer_group(&self) -> usize {
+        let n = self.opts.prefill_chunk;
+        let most = std::env::var("ATSE_LAYER_READ").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16384usize);
+        let ok = self.hyper.is_some() && self.by_layer_ok() && n > STEP;
+        if ok { (most / n * n).max(n) } else { n }
+    }
+
+    /// The pieces `tokens` at the active sequence's end, layer by layer; the result is that of [`Self::step`] on each piece in turn.
+    /// False: no memory for the streams between the layers, nothing done.
+    fn read_layers(&mut self, tokens: &[u32], after: &[u32]) -> Result<bool> {
+        let (a, n, h) = (self.seq_len, self.opts.prefill_chunk, self.config.hidden);
+        let total = tokens.len();
+        self.seq_fits(total)?;
+        let (row, ctx) = (self.hyper.as_ref().expect("checked by layer_group").streams * h * 4, self.ctx.clone());
+        let pieces: Vec<(usize, usize)> = (0..total).step_by(n).map(|r| (r, n.min(total - r))).collect();
+        // page-locked: positions, picture positions, then the streams if the card has no room for them
+        let on_card = self.layer_keep.as_ref().is_some_and(|b| b.bytes() >= (total * row) as u64);
+        let small = (total * 4 + (total + LEAD * pieces.len()) * 12).next_multiple_of(4096);
+        let need = small + if on_card { 0 } else { total * row };
+        if self.layer_host.as_ref().is_none_or(|b| b.len() < need) {
+            self.layer_host = None;
+            match ctx.pinned(need) {
+                Ok(b) => self.layer_host = Some(b),
+                Err(_) => return Ok(false),
+            }
+        } else {
+            ctx.synchronize()?;   // the last prompt's copies
+        }
+        let ts = std::time::Instant::now();
+        self.by_layer.set(true);
+        self.layer_joined.set(usize::MAX);
+        let r = self.read_layers_in(tokens, after, a, &pieces, on_card, small, row);
+        self.by_layer.set(false);
+        if r.is_err() {
+            // copies may still use the page-locked rows
+            let _ = ctx.synchronize();
+            self.seq_len = a;
+        }
+        r?;
+        if super::step_time_env() {
+            eprintln!("[layers] {total} at {a}: {} pieces, queued in {:.1} ms", pieces.len(), ts.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_layers_in(&mut self, tokens: &[u32], after: &[u32], a: usize, pieces: &[(usize, usize)], on_card: bool, small: usize,
+                      row: usize) -> Result<()> {
+        let (h, total) = (self.config.hidden, tokens.len());
+        let ctx = self.ctx.clone();
+        let words = self.words(tokens).into_owned();
+        let ids = self.input_ids(tokens.iter().copied());
+        let pos: Vec<i32> = (a..a + total).map(|p| p as i32).collect();
+        if a == 0 {
+            self.zero_states()?;
+        }
+        self.cache_reopen()?;
+        self.hyper_ahead(&words, a, pieces);
+        // the words of every piece, and what goes back to the card before each piece of each layer
+        let base = self.layer_host.as_ref().expect("allocated by read_layers").as_mut_ptr();
+        for (i, &(r, t)) in pieces.iter().enumerate() {
+            if let Some(p) = &self.pics {
+                p.note(&mut self.spans, a + r, &tokens[r..r + t]);
+            }
+            let ids = &ids[r..r + t];
+            self.gather_host_embed(ids)?;
+            self.upload_host_embed(ids)?;
+            self.work.ids.upload(&ids.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            let x = v(&self.work.x, t * h * 4)?;
+            self.enqueue_words(ids, x)?;
+            self.hyper_begin(x, t)?;
+            self.layer_streams(base, on_card, small, row, r, t, true)?;
+            let mut b: Vec<u8> = pos[r..r + t].iter().flat_map(|x| x.to_le_bytes()).collect();
+            // SAFETY: rows r .. r + t of the positions, inside the first `small` bytes; no copy reads them yet
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(r * 4), b.len()) };
+            if self.pics.is_some() {
+                b.clear();
+                (0..LEAD).map(|j| (a + r + j).checked_sub(LEAD).map_or([0; 3], |q| rope_at(&self.spans, q)))
+                    .chain((a + r..a + r + t).map(|q| rope_at(&self.spans, q)))
+                    .for_each(|x| x.iter().for_each(|y| b.extend_from_slice(&y.to_le_bytes())));
+                // SAFETY: as above; this piece's part behind all positions
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(total * 4 + (r + LEAD * i) * 12), b.len()) };
+            }
+        }
+        let aw = (self.config.heads * self.config.head_dim).max(self.config.hybrid.as_ref().map_or(0, |y| y.v_heads * y.v_dim));
+        let ple = self.hyper.as_ref().and_then(|y| y.ple.as_ref()).map(|p| p.layer);
+        let s = self.hyper.as_ref().map_or(1, |y| y.streams);
+        // behind the streams: the experts' input and the scales their output is added with, of all pieces
+        let keep = match &self.layer_keep {
+            Some(b) if on_card && b.bytes() >= (total * self.layer_row()) as u64 => {
+                let at = (total * row) as u64;
+                Some([b.view().slice(at, (total * h * 4) as u64)?, b.view().slice(at + (total * h * 4) as u64, (total * s * 4) as u64)?])
+            }
+            _ => None,
+        };
+        // ATSE_STEP_TIME: waits for the card after every layer and prints what each took
+        let timed = super::step_time_env();
+        let mut tl = vec![std::time::Instant::now()];
+        let mut lap = |ctx: &Context| -> Result<()> {
+            if timed {
+                ctx.synchronize()?;
+                tl.push(std::time::Instant::now());
+            }
+            Ok(())
+        };
+        lap(&ctx)?;
+        for (li, l) in self.layers.iter().enumerate() {
+            let miss = || RuntimeError::Unsupported("layer by layer: not a stream model with experts".into());
+            let (hc, m) = (l.hc.as_ref().ok_or_else(miss)?, l.moe.as_ref().ok_or_else(miss)?);
+            if keep.is_some() {
+                self.moe_stage_ahead(m, true)?;
+            }
+            for (i, &(r, t)) in pieces.iter().enumerate() {
+                let w = &self.work;
+                let (x, xn, o) = (v(&w.x, t * h * 4)?, v(&w.xn, t * h * 4)?, v(&w.o, t * h * 4)?);
+                let (attn, posv) = (v(&w.attn, t * aw * 4)?, v(&w.pos, t * 4)?);
+                if ple == Some(li) {
+                    if i + 1 == pieces.len() {
+                        self.tokens_ahead(after);
+                    }
+                    self.hyper_upload(&words[r..r + t], a + r)?;
+                }
+                self.layer_streams(base, on_card, small, row, r, t, false)?;
+                // SAFETY: written above, unchanged until the next prompt, which waits for the card first
+                unsafe {
+                    ctx.upload_into_nowait(posv, std::slice::from_raw_parts(base.add(r * 4), t * 4))?;
+                    if let Some(p) = &self.pics {
+                        let b = (t + LEAD) * 12;
+                        ctx.upload_into_nowait(p.rope_view().slice(0, b as u64)?,
+                                               std::slice::from_raw_parts(base.add(total * 4 + (r + LEAD * i) * 12), b))?;
+                    }
+                }
+                let seg = [super::SegState::active(l, t, self.kv_cap)];
+                self.hyper_in(li, hc, false, None, xn, t)?;
+                self.hyb_mixer(li, l, &seg, x, xn, attn, o, posv, &pos[r..r + t], t, None)?;
+                self.hyper_in(li, hc, true, Some(o), xn, t)?;
+                if let Some([kx, ki]) = keep {
+                    // the experts of all pieces come after the mixers of all pieces: their copy runs meanwhile
+                    self.layer_streams(base, on_card, small, row, r, t, true)?;
+                    ctx.copy(kx.slice((r * h * 4) as u64, (t * h * 4) as u64)?, xn)?;
+                    let inj = v(&self.hyper.as_ref().expect("a stream model").inj, t * s * 4)?;
+                    ctx.copy(ki.slice((r * s * 4) as u64, (t * s * 4) as u64)?, inj)?;
+                    continue;
+                }
+                self.moe_mlp(l, m, xn, o, t)?;
+                self.hyper_add(o, t)?;
+                self.layer_streams(base, on_card, small, row, r, t, true)?;
+            }
+            if let (Some([kx, ki]), Some(ks)) = (keep, &self.layer_keep) {
+                self.moe_stage_ahead(m, false)?;
+                for &(r, t) in pieces {
+                    let o = v(&self.work.o, t * h * 4)?;
+                    self.moe_mlp(l, m, kx.slice((r * h * 4) as u64, (t * h * 4) as u64)?, o, t)?;
+                    let (xs, inj) = (ks.view().slice((r * row) as u64, (t * row) as u64)?, ki.slice((r * s * 4) as u64, (t * s * 4) as u64)?);
+                    self.op("add", || Ok(ctx.hc_add(xs, o, inj, t, s, h)?))?;
+                }
+            }
+            lap(&ctx)?;
+        }
+        // the draft layer reads the pieces in the same order as after single steps
+        for &(r, t) in pieces {
+            self.mtp_pre(&tokens[r..r + t])?;
+            if r + t == total || self.mtp.as_ref().is_some_and(|m| m.track) {
+                self.layer_streams(base, on_card, small, row, r, t, false)?;
+            }
+            self.mtp_post(t)?;
+            super::kv8_note(&mut self.ring_from, self.seq_len, t);
+            self.seq_len += t;
+        }
+        if self.kvc8 {
+            self.kvc8_closed = self.seq_len / 128 * 128;
+        }
+        lap(&ctx)?;
+        if timed {
+            let ms: Vec<String> = tl.windows(2).map(|w| format!("{:.0}", (w[1] - w[0]).as_secs_f64() * 1e3)).collect();
+            eprintln!("[layers] ms: words, every layer, drafts: {}", ms.join(" "));
+        }
+        let t = pieces.last().expect("at least two pieces").1;
+        let xl = v(&self.work.xn, h * 4)?;
+        self.hyper_out(t - 1, 1, xl)?;
+        self.head_linear(xl, self.work.logits.view(), 1)
+    }
+
+    /// The streams of rows r .. r + t of a prompt read layer by layer: from the step's buffer to their place (`out`) or back.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_streams(&self, base: *mut u8, on_card: bool, small: usize, row: usize, r: usize, t: usize, out: bool) -> Result<()> {
+        let xs = self.hyper_streams(0, t)?;
+        let (at, n) = (r * row, t * row);
+        if on_card {
+            let p = self.layer_keep.as_ref().expect("checked by read_layers").view().slice(at as u64, n as u64)?;
+            return Ok(if out { self.ctx.copy(p, xs)? } else { self.ctx.copy(xs, p)? });
+        }
+        // SAFETY: read_layers made the buffer small + rows * row bytes long; only these copies touch the rows, in stream order
+        unsafe {
+            let p = base.add(small + at);
+            if out {
+                self.ctx.download_into_nowait(p, xs, n as u64)?;
+            } else {
+                self.ctx.upload_into_nowait(xs, std::slice::from_raw_parts(p, n))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start reading the n-gram rows of all pieces of a prompt.
+    fn hyper_ahead(&self, words: &[u32], pos0: usize, pieces: &[(usize, usize)]) {
+        let Some(p) = self.hyper.as_ref().and_then(|y| y.ple.as_ref()) else { return };
+        let (Some(f), RowFmt::Whole { .. }) = (&p.table.direct, p.table.fmt) else { return };
+        let toks = p.toks.borrow();
+        if toks.len() < pos0 || !late_rows() {
+            return;
+        }
+        // the hash looks back fewer tokens than this
+        let mut all = toks[pos0.saturating_sub(8)..pos0].to_vec();
+        let at = all.len();
+        all.extend_from_slice(words);
+        let mut ahead = p.ahead.borrow_mut();
+        for &(r, t) in pieces {
+            let mut rows = Vec::with_capacity(t * p.hash.heads());
+            (at + r..at + r + t).for_each(|q| p.hash.ids(&all, q, &mut rows));
+            if !ahead.iter().any(|x| x.rows[x.at..].starts_with(&rows)) {
+                ahead.push(Ahead { job: f.read(&rows, true), at: 0, rows });
+            }
+        }
     }
 
     /// Rows of the n-gram table for the tokens at positions pos0.. of the active sequence, to the device.
@@ -959,16 +1257,11 @@ impl Engine {
                 None => None,
             };
             let xs = part(xs, r, t, s * h * 4)?;
-            let fused = fused_kernels() && ctx.has_hc_fused(s, h);
             match add {
                 Some(o) => {
                     let (o, i) = (part(o, r, t, h * 4)?, part(hy.inj.view(), r, t, s * 4)?);
-                    if fused {
-                        ctx.hc_add_norm(xs, o, i, m.norm.view(), a, t, s, h, self.config.rms_eps)?;
-                    } else {
-                        self.op("streams.add", || Ok(ctx.hc_add(xs, o, i, t, s, h)?))?;
-                        self.op("streams.norm", || Ok(ctx.hc_norm(xs, m.norm.view(), a, t, s, h, self.config.rms_eps)?))?;
-                    }
+                    self.op("streams.add", || Ok(ctx.hc_add(xs, o, i, t, s, h)?))?;
+                    self.op("streams.norm", || Ok(ctx.hc_norm(xs, m.norm.view(), a, t, s, h, self.config.rms_eps)?))?;
                 }
                 None => ctx.hc_norm(xs, m.norm.view(), a, t, s, h, self.config.rms_eps)?,
             }
@@ -976,10 +1269,7 @@ impl Engine {
             ctx.hc_act(lo, t, hy.rank, s)?;
             self.op("streams.up", || self.linear(&m.up, lo, b, t))?;
             let out = part(out, r, t, h * 4)?;
-            self.op("streams.mix", || Ok(match inj {
-                Some((w, i)) if fused => ctx.hc_mix_inject(a, b, w, out, i, t, s, h)?,
-                _ => ctx.hc_mix(a, b, inj, out, t, s, h)?,
-            }))
+            self.op("streams.mix", || Ok(ctx.hc_mix(a, b, inj, out, t, s, h)?))
         })
     }
 

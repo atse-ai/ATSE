@@ -1,0 +1,17 @@
+[package]
+name = "atse-engine-cli"
+description = "atse-engine: the ATSE engine on the command line, and as a local server with OpenAI's interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "atse-engine"
+path = "src/main.rs"
+
+[dependencies]
+atse-engine = { path = "../rust" }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json.workspace = true
+tiny_http = "0.12"

@@ -55,6 +55,7 @@ void atse_cuda_ctx_destroy(atse_cuda_ctx* ctx) {
         cudaStreamSynchronize(ctx->side);
         cudaEventDestroy(ctx->side_ev_main);
         cudaEventDestroy(ctx->side_ev_done);
+        for (cudaEvent_t e : ctx->side_ev_half) if (e) cudaEventDestroy(e);
         cudaStreamDestroy(ctx->side);
     }
     delete ctx->pool;
@@ -153,6 +154,39 @@ atse_cuda_status atse_cuda_side_h2d(atse_cuda_ctx* ctx, uint64_t dst, const void
     ATSE_CUDA_TRY(cudaStreamWaitEvent(ctx->side, ctx->side_ev_main, 0));
     ATSE_CUDA_TRY(cudaMemcpyAsync(dptr<void>(dst), src, bytes, cudaMemcpyHostToDevice, ctx->side));
     ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_done, ctx->side));
+    return ATSE_CUDA_OK;
+}
+
+// 12-31: copies from a small page-locked ring beside work that is enqueued after side_mark: only the work before the mark has to
+// be done first (it may still read the destination).
+atse_cuda_status atse_cuda_side_mark(atse_cuda_ctx* ctx) {
+    ATSE_ENTER(ctx);
+    if (!ctx->side) {
+        ATSE_CUDA_TRY(cudaStreamCreateWithFlags(&ctx->side, cudaStreamNonBlocking));
+        ATSE_CUDA_TRY(cudaEventCreateWithFlags(&ctx->side_ev_main, cudaEventDisableTiming));
+        ATSE_CUDA_TRY(cudaEventCreateWithFlags(&ctx->side_ev_done, cudaEventDisableTiming));
+    }
+    for (cudaEvent_t& e : ctx->side_ev_half) {
+        if (!e) ATSE_CUDA_TRY(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    }
+    ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_main, ctx->stream));
+    ATSE_CUDA_TRY(cudaStreamWaitEvent(ctx->side, ctx->side_ev_main, 0));
+    return ATSE_CUDA_OK;
+}
+
+// `half` 0 or 1: the part of the ring `src` lies in; side_wait(half) waits on the host until it may be written again.
+atse_cuda_status atse_cuda_side_put(atse_cuda_ctx* ctx, uint64_t dst, const void* src, uint64_t bytes, int32_t half) {
+    ATSE_ENTER(ctx);
+    if (!ctx->side || !ctx->side_ev_half[half & 1]) { set_error("side_put without side_mark"); return ATSE_CUDA_ERR_INVALID_ARG; }
+    ATSE_CUDA_TRY(cudaMemcpyAsync(dptr<void>(dst), src, bytes, cudaMemcpyHostToDevice, ctx->side));
+    ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_half[half & 1], ctx->side));
+    ATSE_CUDA_TRY(cudaEventRecord(ctx->side_ev_done, ctx->side));
+    return ATSE_CUDA_OK;
+}
+
+atse_cuda_status atse_cuda_side_wait(atse_cuda_ctx* ctx, int32_t half) {
+    ATSE_ENTER(ctx);
+    if (ctx->side_ev_half[half & 1]) ATSE_CUDA_TRY(cudaEventSynchronize(ctx->side_ev_half[half & 1]));
     return ATSE_CUDA_OK;
 }
 

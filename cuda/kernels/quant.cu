@@ -332,7 +332,7 @@ atse_cuda_status check_q(int rows, int cols, int group, int bits) {
 
 
 // ---- Gen 1 (opt-in ATSE_DECODE=q8, chosen by the engine): single-token int8 x int8 GEMV for symmetric 8-bit quant
-// tensors (the int8 output layer of atse_nra.rehead), after llama.cpp's mmvq q8_0 path. x is quantized once to int8
+// tensors (e.g. an int8 output layer), after llama.cpp's mmvq q8_0 path. x is quantized once to int8
 // per 32-block (s = amax / 127, round to nearest even, as k_mmq_xq without column scales); each lane owns whole
 // 32-blocks of a row: two 128-bit weight loads, two 128-bit activation loads, 8 dp4a, one FMA with the weight scale
 // (f16, per group or per row) times the block scale. APPROXIMATE (int8 activations): measure before use.

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>CS1591</NoWarn>
+    <PackageId>AtseEngine</PackageId>
+    <Version>0.2.0</Version>
+    <Authors>ATSE</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/atse-ai/ATSE</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>llm;inference;cuda;local</PackageTags>
+    <Description>Run .atse language models on an NVIDIA card from .NET</Description>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- libraries/pack.py puts the engine's libraries here -->
+    <NativeFiles Condition="'$(NativeFiles)' == ''">native</NativeFiles>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="AtseEngine.cs" />
+    <None Include="LICENSE*;NOTICE*;README*" Pack="true" PackagePath="" />
+    <None Include="$(NativeFiles)/win-x64/*.dll" Pack="true" PackagePath="runtimes/win-x64/native" />
+    <None Include="$(NativeFiles)/linux-x64/*.so*" Pack="true" PackagePath="runtimes/linux-x64/native" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+{
+  "name": "atse-engine",
+  "version": "0.2.0",
+  "description": "Run .atse language models on an NVIDIA card from Node.js",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/atse-ai/ATSE.git", "directory": "libraries/js" },
+  "keywords": ["llm", "inference", "cuda", "local"],
+  "bin": { "atse-engine-prepare": "prepare.js" },
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "prepare.js", "native/", "LICENSE", "NOTICE.txt"],
+  "engines": { "node": ">=18" },
+  "os": ["win32", "linux"],
+  "cpu": ["x64"]
+}

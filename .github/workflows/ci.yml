@@ -34,12 +34,19 @@ jobs:
           workspaces: |
             .
             portable
+            libraries
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Rust tests
         run: cargo test --workspace --release
+
+      - name: Code libraries (the parts that need no GPU)
+        if: runner.os != 'macOS'
+        run: |
+          cargo test --locked --manifest-path libraries/Cargo.toml -p atse-engine-core
+          cargo check --locked --manifest-path libraries/Cargo.toml --all-targets
 
       - name: Portable engine builds
         run: cargo build --release --manifest-path portable/Cargo.toml

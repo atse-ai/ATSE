@@ -141,6 +141,7 @@ api! {
     embedding: "atse_cuda_embedding" => fn(Ctx, u64, u64, u64, i32, i32, i32) -> i32;
     argmax: "atse_cuda_argmax" => fn(Ctx, u64, u64, i32, i32) -> i32;
     lse_update: "atse_cuda_lse_update" => fn(Ctx, u64, i32, i32, i32, u64, u64) -> i32;
+    topk_update: "atse_cuda_topk_update" => fn(Ctx, u64, i32, i32, i32, i32, u64, u64) -> i32;
     dequant_bf16: "atse_cuda_dequant_bf16" => fn(Ctx, u64, u64, i32, i32, i32, i32, i32, i32, i32) -> i32;
     qgemv: "atse_cuda_qgemv" => fn(Ctx, u64, u64, u64, i32, i32, i32, i32, i32, i32) -> i32;
     graph_begin: "atse_cuda_graph_begin" => fn(Ctx) -> i32;
@@ -185,6 +186,9 @@ api! {
         moe_gemm: "atse_cuda_moe_gemm" => fn(Ctx) -> i32;
         side_h2d: "atse_cuda_side_h2d" => fn(Ctx, u64, *const c_void, u64) -> i32;
         side_join: "atse_cuda_side_join" => fn(Ctx) -> i32;
+        side_mark: "atse_cuda_side_mark" => fn(Ctx) -> i32;
+        side_put: "atse_cuda_side_put" => fn(Ctx, u64, *const c_void, u64, i32) -> i32;
+        side_wait: "atse_cuda_side_wait" => fn(Ctx, i32) -> i32;
         moe_post: "atse_cuda_moe_post" => fn(Ctx, u64, u64, u64, i32, i32, u64, u64) -> i32;
         fork: "atse_cuda_fork" => fn(Ctx, i32) -> i32;
         unfork: "atse_cuda_unfork" => fn(Ctx) -> i32;
@@ -271,8 +275,6 @@ api! {
         hc_act: "atse_cuda_hc_act" => fn(Ctx, u64, i32, i32, i32) -> i32;
         hc_mix: "atse_cuda_hc_mix" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32) -> i32;
         hc_add: "atse_cuda_hc_add" => fn(Ctx, u64, u64, u64, i32, i32, i32) -> i32;
-        hc_add_norm: "atse_cuda_hc_add_norm" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32, f32) -> i32;
-        hc_mix_inject: "atse_cuda_hc_mix_inject" => fn(Ctx, u64, u64, u64, u64, u64, i32, i32, i32) -> i32;
         hc_ple: "atse_cuda_hc_ple" => fn(Ctx, u64, u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32) -> i32;
         hc_ple_back: "atse_cuda_hc_ple_back" => fn(Ctx, u64, i32, i32) -> i32;
         hc_gated_norm: "atse_cuda_hc_gated_norm" => fn(Ctx, u64, u64, u64, i32, i32, i32, f32) -> i32;

@@ -174,6 +174,7 @@ struct atse_cuda_ctx {
     cudaStream_t side = nullptr;
     cudaEvent_t side_ev_main = nullptr;
     cudaEvent_t side_ev_done = nullptr;
+    cudaEvent_t side_ev_half[2] = {nullptr, nullptr};   // side_put: the last copy from each half of a ring
     // 12-29: branches of a launch graph (atse_cuda_fork): their streams, the main stream while launches go to one, and their ends
     static constexpr int kForks = 2;
     cudaStream_t fork_s[kForks] = {};

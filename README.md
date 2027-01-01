@@ -113,6 +113,18 @@ and the default models folder) override the settings.
 - **Ready-made models only:** ATSE runs ATSE model files downloaded from the
   [atse-ai Hugging Face page](https://huggingface.co/atse-ai); there is no converter in this package.
 
+## In your own program
+
+Python, JavaScript, C, C++, Rust and C# can run a model directly, without a server: [libraries/README.md](libraries/README.md). Free for up to 8 requests
+at the same time, also for companies. NVIDIA cards, Windows and Linux.
+
+```python
+from atse_engine import Model
+
+with Model("model.atse") as model:
+    print(model.complete(messages=[{"role": "user", "content": "Hello"}]).text)
+```
+
 ## Build from source
 
 Requirements: Rust (stable), Python 3.10+, and for NVIDIA GPUs the CUDA toolkit (12.8 or newer for RTX 50 cards).
@@ -154,6 +166,7 @@ engine is found.
 | `crates/atse-runtime` | CUDA inference engine, sampling, speculative decoding |
 | `crates/atse-python`, `python/atse` | Python bindings, package and `atse` CLI |
 | `python/atse_local` | ATSE Local: CLI, desktop app, model store, catalog, local server |
+| `libraries/` | The engine for your own programs: Python, JavaScript, C, C++, Rust, C# |
 | `portable/` | Any-GPU engine (wgpu), separate Cargo workspace |
 | `docs/` | Design decisions, brand files, screenshots |
 

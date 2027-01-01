@@ -493,7 +493,8 @@ impl Scheduler {
         }
         let mut ev = Vec::new();
         // 1. prompts, oldest first, within the token budget
-        let mut budget = self.prefill_budget;
+        // one reader alone: as many tokens as the engine takes layer by layer
+        let mut budget = if self.reqs.len() == 1 { self.prefill_budget.max(engine.layer_group()) } else { self.prefill_budget };
         let leaders: Vec<u64> = self.reqs.iter().filter(|r| r.fed < r.prompt.len() && r.parked.is_none()).map(|r| r.id).collect();
         let mut progressed = false;
         let first_k = if self.reqs.len() == 1 { self.spec_k } else { 1 };

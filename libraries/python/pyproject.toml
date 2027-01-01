@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atse-engine"
+version = "0.2.0"
+description = "Run .atse language models on an NVIDIA card from Python"
+requires-python = ">=3.9"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.txt"]
+# NVIDIA's cuBLAS, from NVIDIA
+dependencies = ["nvidia-cublas>=13,<14"]
+keywords = ["llm", "inference", "cuda", "local"]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/atse-ai/ATSE"
+
+[tool.setuptools]
+packages = ["atse_engine"]
+
+[tool.setuptools.package-data]
+atse_engine = ["py.typed", "lib/*"]
